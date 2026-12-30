@@ -170,7 +170,7 @@ export type RadioCategory =
   | 'WEATHER';
 
 /** シナリオ評価グレード */
-export type ScenarioGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+export type ScenarioGrade = 'S+' | 'S' | 'A' | 'B' | 'C' | 'D';
 
 /** 発車標表示ステータス */
 export type DepartureStatus =
@@ -431,6 +431,8 @@ export interface DepotRuntimeState {
   def: DepotDef;
   spareCount: number;
   dispatchedCount: number;
+  /** 次回臨時出区までのクールダウン残秒数（Upgrade v3） */
+  cooldownRemainingSec: number;
 }
 
 /** 駅間線区選択キー定義 */
@@ -599,13 +601,25 @@ export interface WeatherState {
 export type DispatchCommand =
   | { type: 'HOLD_TRAIN'; trainId: string }
   | { type: 'RESUME_TRAIN'; trainId: string; caution25?: boolean }
-  | { type: 'HOLD_STATION'; stationId: string }
-  | { type: 'RESUME_STATION'; stationId: string; caution25?: boolean }
+  | {
+      type: 'HOLD_STATION';
+      stationId: string;
+      lineId?: LineId;
+      direction?: DirectionId;
+    }
+  | {
+      type: 'RESUME_STATION';
+      stationId: string;
+      lineId?: LineId;
+      direction?: DirectionId;
+      caution25?: boolean;
+    }
   | {
       type: 'SUSPEND_SECTION';
       lineId: LineId;
       fromStationId: string;
       toStationId: string;
+      direction?: DirectionId;
       reason?: string;
     }
   | {
@@ -613,6 +627,7 @@ export type DispatchCommand =
       lineId: LineId;
       fromStationId: string;
       toStationId: string;
+      direction?: DirectionId;
       caution25?: boolean;
     }
   | {
@@ -620,6 +635,7 @@ export type DispatchCommand =
       lineId: LineId;
       fromStationId: string;
       toStationId: string;
+      direction?: DirectionId;
       speedKmh: number | null;
       reason?: string;
     }
@@ -723,6 +739,19 @@ export interface MissionChoice {
   crowdReliefPct?: number;
 }
 
+/** 手動対応ミッションの個別チェックリスト工程（Upgrade v3） */
+export interface ManualMissionStep {
+  id: string;
+  label: string;
+  commandTypes: Array<DispatchCommand['type']>;
+  targetStationId?: string;
+  targetLineId?: LineId;
+  targetDirection?: DirectionId;
+  requireCaution25?: boolean;
+  focusStationId?: string;
+  completed: boolean;
+}
+
 /** シナリオ内スクリプトミッション定義 */
 export interface ScriptedMissionDef {
   triggerOffsetSec: number;
@@ -738,6 +767,7 @@ export interface ScriptedMissionDef {
   timeLimitSec: number;
   choices: MissionChoice[];
   manualMatchCommands?: Array<DispatchCommand['type']>;
+  manualSteps?: ManualMissionStep[];
 }
 
 /** 実行中・履歴の指令要請ミッション */
@@ -759,6 +789,7 @@ export interface DispatchMission {
   selectedChoiceId: string | null;
   choices: MissionChoice[];
   manualMatchCommands?: Array<DispatchCommand['type']>;
+  manualSteps?: ManualMissionStep[];
   outcomeText?: string;
 }
 
@@ -812,6 +843,19 @@ export interface ScenarioGradeThreshold {
   minScore: number;
   minOnTimePct: number;
   maxAvgDelayMin: number;
+  minScorePoints?: number;
+  maxPeakCrowdPct?: number;
+  maxExpiredMissions?: number;
+  maxEntryRestrictions?: number;
+}
+
+/** シナリオ自己ベスト記録（Upgrade v3） */
+export interface ScenarioBestRecord {
+  scenarioId: string;
+  bestGrade: ScenarioGrade;
+  bestScorePoints: number;
+  bestReliability: number;
+  updatedAtIso: string;
 }
 
 /** シナリオ定義 */
@@ -908,6 +952,8 @@ export interface LiveRenderFrame {
   incidents: IncidentState[];
   throughServices: Record<ThroughServiceKey, boolean>;
   stationHeld: Record<string, boolean>;
+  /** 路線×方向スコープ付き駅抑止状態（キー形式: "${stationId}:${lineId}:${direction}"） */
+  scopedStationHolds: Record<string, boolean>;
   stationCrowds: Record<string, StationCrowdState>;
   scorePopups: ScorePopupEvent[];
   activeMissions: DispatchMission[];
@@ -921,6 +967,8 @@ export interface DepotSnapshotEntry {
   supportedLines: LineId[];
   spareCount: number;
   dispatchedCount: number;
+  /** 次回臨時出区までのクールダウン残秒数（Upgrade v3） */
+  cooldownRemainingSec: number;
 }
 
 /** React UI層向け低頻度スナップショット */
@@ -940,6 +988,8 @@ export interface SimulationSnapshot {
   incidents: IncidentState[];
   throughServices: Record<ThroughServiceKey, boolean>;
   stationHeld: Record<string, boolean>;
+  /** 路線×方向スコープ付き駅抑止状態（キー形式: "${stationId}:${lineId}:${direction}"） */
+  scopedStationHolds: Record<string, boolean>;
   depots: DepotSnapshotEntry[];
   junctionPriority: Record<string, JunctionPriorityMode>;
   stationLayouts: Record<string, StationLayout>;

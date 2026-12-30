@@ -53,6 +53,7 @@ export interface DispatchContext {
   network: TrackNetwork;
   trainsById: Record<string, TrainState>;
   stationHeld: Record<string, boolean>;
+  scopedStationHolds?: Record<string, boolean>;
   throughServices: Record<ThroughServiceKey, boolean>;
   simTimeSec: number;
   addLog: (
@@ -121,6 +122,21 @@ function getLineShortName(lineId: LineId): string {
   return LINES[lineId]?.shortName ?? lineId;
 }
 
+function getDirectionLabel(lineId: LineId, direction: DirectionId): string {
+  return LINES[lineId]?.directionLabels[direction] ?? direction;
+}
+
+function formatScopedStationLabel(
+  stationId: string,
+  lineId: LineId,
+  direction?: DirectionId,
+): string {
+  const stName = getStationName(stationId);
+  const lineShort = getLineShortName(lineId);
+  const dirLabel = direction ? getDirectionLabel(lineId, direction) : '全方向';
+  return `${stName}駅（${lineShort} ${dirLabel}）`;
+}
+
 function isActiveTrain(train: TrainState): boolean {
   return train.state !== 'FINISHED' && train.state !== 'CANCELLED';
 }
@@ -153,6 +169,74 @@ export function getSectionBlocksBothDirections(
         collected.set(blk.id, blk);
       }
       for (const blk of getSegmentBlocks(network, lineId, b, a, dir)) {
+        collected.set(blk.id, blk);
+      }
+    }
+  };
+
+  collectAdjacentPair(fromStationId, toStationId);
+  if (collected.size > 0) {
+    return Array.from(collected.values());
+  }
+
+  // 非隣接の2駅が渡された場合は路線配列上の最短経路を辿る
+  if (line) {
+    const stations = line.stations;
+    const n = stations.length;
+    const iA = stations.indexOf(fromStationId);
+    const iB = stations.indexOf(toStationId);
+    if (iA !== -1 && iB !== -1 && iA !== iB) {
+      if (line.isLoop) {
+        const cwSteps = (iB - iA + n) % n;
+        const ccwSteps = (iA - iB + n) % n;
+        if (cwSteps <= ccwSteps) {
+          for (let step = 0; step < cwSteps; step += 1) {
+            collectAdjacentPair(stations[(iA + step) % n], stations[(iA + step + 1) % n]);
+          }
+        } else {
+          for (let step = 0; step < ccwSteps; step += 1) {
+            collectAdjacentPair(stations[(iA - step + n) % n], stations[(iA - step - 1 + n) % n]);
+          }
+        }
+      } else {
+        const lo = Math.min(iA, iB);
+        const hi = Math.max(iA, iB);
+        for (let i = lo; i < hi; i += 1) {
+          collectAdjacentPair(stations[i], stations[i + 1]);
+        }
+      }
+    }
+  }
+
+  return Array.from(collected.values());
+}
+
+/**
+ * 路線上の2駅間（隣接・非隣接問わず）を結ぶ閉塞区間を取得する。
+ * `direction` 指定時はその進行方向の閉塞のみを返し、駅順が逆でも自動補完する。
+ */
+export function getSectionBlocksDirectional(
+  network: TrackNetwork,
+  lineId: LineId,
+  fromStationId: string,
+  toStationId: string,
+  direction?: DirectionId,
+): BlockSection[] {
+  if (!direction) {
+    return getSectionBlocksBothDirections(network, lineId, fromStationId, toStationId);
+  }
+
+  const line = LINES[lineId];
+  const collected = new Map<string, BlockSection>();
+
+  const collectAdjacentPair = (a: string, b: string): void => {
+    for (const blk of getSegmentBlocks(network, lineId, a, b, direction)) {
+      if (blk.direction === direction) {
+        collected.set(blk.id, blk);
+      }
+    }
+    for (const blk of getSegmentBlocks(network, lineId, b, a, direction)) {
+      if (blk.direction === direction) {
         collected.set(blk.id, blk);
       }
     }
@@ -275,6 +359,7 @@ function applyCaution25ToResumedSection(
   ctx: DispatchContext,
   blocks: BlockSection[],
   lineId: LineId,
+  direction?: DirectionId,
 ): TrainState[] {
   const blockSet = new Set(blocks.map((b) => b.id));
   const endpoints = new Set<string>();
@@ -287,6 +372,7 @@ function applyCaution25ToResumedSection(
 
   for (const train of Object.values(ctx.trainsById)) {
     if (!isActiveTrain(train)) continue;
+    if (direction && train.direction !== direction) continue;
     const curBlk = ctx.network.blocks[train.currentBlockId];
     const sharesLine = train.lineId === lineId || Boolean(curBlk?.lineIds.includes(lineId));
     if (!sharesLine) continue;
@@ -659,12 +745,47 @@ export function executeDispatchCommand(
     }
 
     // ------------------------------------------------------------------------
-    // 3. HOLD_STATION (駅抑止)
+    // 3. HOLD_STATION (駅抑止 / 路線・方向スコープ番線抑止)
     // ------------------------------------------------------------------------
     case 'HOLD_STATION': {
       if (!STATIONS[cmd.stationId] && !ctx.network.stationLayouts[cmd.stationId]) {
         return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が存在しません。`);
       }
+      if (cmd.lineId) {
+        const layout = ctx.network.stationLayouts[cmd.stationId];
+        const matchingPlatforms = layout
+          ? layout.platforms.filter(
+              (p) =>
+                p.lineIds.includes(cmd.lineId!) &&
+                (!cmd.direction || p.directions.includes(cmd.direction)),
+            )
+          : [];
+        for (const p of matchingPlatforms) {
+          p.held = true;
+        }
+        if (ctx.scopedStationHolds) {
+          const targetDirs: DirectionId[] = cmd.direction
+            ? [cmd.direction]
+            : LINES[cmd.lineId]
+              ? [...LINES[cmd.lineId].directions]
+              : [];
+          for (const dir of targetDirs) {
+            ctx.scopedStationHolds[`${cmd.stationId}:${cmd.lineId}:${dir}`] = true;
+          }
+        }
+        const stoppedCount = Object.values(ctx.trainsById).filter(
+          (t) =>
+            isActiveTrain(t) &&
+            t.currentStationId === cmd.stationId &&
+            t.lineId === cmd.lineId &&
+            (!cmd.direction || t.direction === cmd.direction),
+        ).length;
+        const scopeLabel = formatScopedStationLabel(cmd.stationId, cmd.lineId, cmd.direction);
+        const msg = `${scopeLabel}に発車抑止を設定しました（対象 ${matchingPlatforms.length} 番線・現在在線 ${stoppedCount} 編成）。`;
+        ctx.addLog('DISPATCH', cmd.lineId, cmd.stationId, null, msg);
+        return succeed(ctx, 'STATION_HELD', msg, 'CLICK_OK');
+      }
+
       ctx.stationHeld[cmd.stationId] = true;
       const stoppedCount = Object.values(ctx.trainsById).filter(
         (t) => isActiveTrain(t) && t.currentStationId === cmd.stationId,
@@ -675,22 +796,81 @@ export function executeDispatchCommand(
     }
 
     // ------------------------------------------------------------------------
-    // 4. RESUME_STATION (駅抑止解除)
+    // 4. RESUME_STATION (駅抑止解除 / 路線・方向スコープ番線抑止解除)
     // ------------------------------------------------------------------------
     case 'RESUME_STATION': {
       if (!STATIONS[cmd.stationId] && !ctx.network.stationLayouts[cmd.stationId]) {
         return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が存在しません。`);
       }
-      ctx.stationHeld[cmd.stationId] = false;
       const caution25 = getOptionalCaution25(cmd) === true;
 
-      let released = 0;
+      if (cmd.lineId) {
+        const layout = ctx.network.stationLayouts[cmd.stationId];
+        const matchingPlatforms = layout
+          ? layout.platforms.filter(
+              (p) =>
+                p.lineIds.includes(cmd.lineId!) &&
+                (!cmd.direction || p.directions.includes(cmd.direction)),
+            )
+          : [];
+        for (const p of matchingPlatforms) {
+          p.held = false;
+        }
+        if (ctx.scopedStationHolds) {
+          const targetDirs: DirectionId[] = cmd.direction
+            ? [cmd.direction]
+            : LINES[cmd.lineId]
+              ? [...LINES[cmd.lineId].directions]
+              : [];
+          for (const dir of targetDirs) {
+            delete ctx.scopedStationHolds[`${cmd.stationId}:${cmd.lineId}:${dir}`];
+          }
+        }
+
+        const seenDirLine = new Set<string>();
+        for (const train of Object.values(ctx.trainsById)) {
+          if (!isActiveTrain(train)) continue;
+          if (train.lineId !== cmd.lineId) continue;
+          if (cmd.direction && train.direction !== cmd.direction) continue;
+          if (train.holdStationId === cmd.stationId) {
+            train.holdStationId = null;
+          }
+          if (train.currentStationId === cmd.stationId) {
+            const key = `${train.lineId}:${train.direction}`;
+            if (caution25 && !seenDirLine.has(key)) {
+              train.cautionMode25 = true;
+              seenDirLine.add(key);
+            }
+          }
+        }
+        const cautionNote = caution25 ? '（一番列車25km/h安全確認運転）' : '';
+        const scopeLabel = formatScopedStationLabel(cmd.stationId, cmd.lineId, cmd.direction);
+        const msg = `${scopeLabel}の抑止を解除しました${cautionNote}。`;
+        ctx.addLog('DISPATCH', cmd.lineId, cmd.stationId, null, msg);
+        return succeed(ctx, 'STATION_RESUMED', msg, 'CLICK_OK');
+      }
+
+      ctx.stationHeld[cmd.stationId] = false;
+      const layout = ctx.network.stationLayouts[cmd.stationId];
+      if (layout) {
+        for (const p of layout.platforms) {
+          p.held = false;
+        }
+      }
+      if (ctx.scopedStationHolds) {
+        const prefix = `${cmd.stationId}:`;
+        for (const key of Object.keys(ctx.scopedStationHolds)) {
+          if (key.startsWith(prefix)) {
+            delete ctx.scopedStationHolds[key];
+          }
+        }
+      }
+
       const seenDirLine = new Set<string>();
       for (const train of Object.values(ctx.trainsById)) {
         if (!isActiveTrain(train)) continue;
         if (train.holdStationId === cmd.stationId) {
           train.holdStationId = null;
-          released += 1;
         }
         if (train.currentStationId === cmd.stationId) {
           const key = `${train.lineId}:${train.direction}`;
@@ -698,7 +878,6 @@ export function executeDispatchCommand(
             train.cautionMode25 = true;
             seenDirLine.add(key);
           }
-          released += 1;
         }
       }
       const cautionNote = caution25 ? '（一番列車25km/h安全確認運転）' : '';
@@ -711,11 +890,12 @@ export function executeDispatchCommand(
     // 5. SUSPEND_SECTION (区間運転見合わせ)
     // ------------------------------------------------------------------------
     case 'SUSPEND_SECTION': {
-      const blocks = getSectionBlocksBothDirections(
+      const blocks = getSectionBlocksDirectional(
         ctx.network,
         cmd.lineId,
         cmd.fromStationId,
         cmd.toStationId,
+        cmd.direction,
       );
       if (blocks.length === 0) {
         return reject(
@@ -731,8 +911,11 @@ export function executeDispatchCommand(
         blk.atcLimitKmh = 0;
       }
 
+      const scopeText = cmd.direction
+        ? `${getDirectionLabel(cmd.lineId, cmd.direction)}・${blocks.length} 閉塞`
+        : `上下 ${blocks.length} 閉塞`;
       const reasonStr = cmd.reason ? `【理由: ${cmd.reason}】` : '';
-      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間（上下 ${blocks.length} 閉塞）の運転を見合わせました。${reasonStr}`;
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間（${scopeText}）の運転を見合わせました。${reasonStr}`;
       ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
       return succeed(ctx, 'SECTION_SUSPENDED', msg, 'ALARM_EMERGENCY');
     }
@@ -741,11 +924,12 @@ export function executeDispatchCommand(
     // 6. RESUME_SECTION (区間運転再開)
     // ------------------------------------------------------------------------
     case 'RESUME_SECTION': {
-      const blocks = getSectionBlocksBothDirections(
+      const blocks = getSectionBlocksDirectional(
         ctx.network,
         cmd.lineId,
         cmd.fromStationId,
         cmd.toStationId,
+        cmd.direction,
       );
       if (blocks.length === 0) {
         return reject(
@@ -759,21 +943,34 @@ export function executeDispatchCommand(
       for (const blk of blocks) {
         blk.suspended = false;
       }
-      ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
+      if (!cmd.direction) {
+        ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
+      } else {
+        const bothDirBlocks = getSectionBlocksBothDirections(
+          ctx.network,
+          cmd.lineId,
+          cmd.fromStationId,
+          cmd.toStationId,
+        );
+        if (!bothDirBlocks.some((b) => b.suspended)) {
+          ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
+        }
+      }
 
       const explicitCaution = getOptionalCaution25(cmd);
       const shouldCaution = explicitCaution ?? wasSuspended;
       const flagged = shouldCaution
-        ? applyCaution25ToResumedSection(ctx, blocks, cmd.lineId)
+        ? applyCaution25ToResumedSection(ctx, blocks, cmd.lineId, cmd.direction)
         : [];
 
+      const dirSuffix = cmd.direction ? `（${getDirectionLabel(cmd.lineId, cmd.direction)}）` : '';
       const cautionText =
         flagged.length > 0
           ? ` 一番列車（${flagged.map((t) => t.trainNumber).join('・')}）は25km/h安全確認運転を実施します。`
           : shouldCaution
             ? ' 進入一番列車は25km/h注意運転で安全確認を行ってください。'
             : '';
-      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間の運転見合わせを解除しました。${cautionText}`;
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間${dirSuffix}の運転見合わせを解除しました。${cautionText}`;
       ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
       return succeed(ctx, 'SECTION_RESUMED', msg, 'CLICK_OK');
     }
@@ -782,11 +979,12 @@ export function executeDispatchCommand(
     // 7. SET_TSR (徐行規制設定・解除)
     // ------------------------------------------------------------------------
     case 'SET_TSR': {
-      const blocks = getSectionBlocksBothDirections(
+      const blocks = getSectionBlocksDirectional(
         ctx.network,
         cmd.lineId,
         cmd.fromStationId,
         cmd.toStationId,
+        cmd.direction,
       );
       if (blocks.length === 0) {
         return reject(
@@ -796,6 +994,7 @@ export function executeDispatchCommand(
         );
       }
 
+      const dirSuffix = cmd.direction ? `（${getDirectionLabel(cmd.lineId, cmd.direction)}）` : '';
       if (cmd.speedKmh !== null) {
         if (!Number.isFinite(cmd.speedKmh) || cmd.speedKmh < 5 || cmd.speedKmh > 130) {
           return reject(
@@ -809,7 +1008,7 @@ export function executeDispatchCommand(
           blk.tsrSpeedKmh = limit;
         }
         const reasonStr = cmd.reason ? `（${cmd.reason}）` : '';
-        const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間に ${limit}km/h 徐行規制を設定しました${reasonStr}。`;
+        const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間${dirSuffix}に ${limit}km/h 徐行規制を設定しました${reasonStr}。`;
         ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
         return succeed(ctx, 'TSR_SET', msg, 'CLICK_OK');
       }
@@ -817,7 +1016,7 @@ export function executeDispatchCommand(
       for (const blk of blocks) {
         blk.tsrSpeedKmh = null;
       }
-      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間の徐行規制を解除しました。`;
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間${dirSuffix}の徐行規制を解除しました。`;
       ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
       return succeed(ctx, 'TSR_CLEARED', msg, 'CLICK_OK');
     }
@@ -1070,6 +1269,15 @@ export function executeDispatchCommand(
     // 11. DISPATCH_EXTRA (臨時特発出区)
     // ------------------------------------------------------------------------
     case 'DISPATCH_EXTRA': {
+      const depot = ctx.network.depots[cmd.depotId];
+      if (depot && depot.spareCount > 0 && depot.cooldownRemainingSec > 0) {
+        return reject(
+          ctx,
+          'DEPOT_COOLDOWN',
+          `${depot.def.nameJa} は出区準備中です（残り ${Math.ceil(depot.cooldownRemainingSec)}秒）。`,
+          'BLOCK_REJECT',
+        );
+      }
       const spawnRes = ctx.spawnExtraTrain(cmd.depotId, cmd.lineId, cmd.direction, cmd.trainType);
       if (!spawnRes.ok || !spawnRes.train) {
         return reject(ctx, 'DEPOT_REJECT', spawnRes.message, 'BLOCK_REJECT');
@@ -1077,7 +1285,7 @@ export function executeDispatchCommand(
       if (cmd.destinationName) {
         spawnRes.train.destinationName = cmd.destinationName;
       }
-      const depotName = ctx.network.depots[cmd.depotId]?.def.nameJa ?? cmd.depotId;
+      const depotName = depot?.def.nameJa ?? cmd.depotId;
       const msg = `${depotName} より臨時特発 ${spawnRes.train.trainNumber}（${getLineShortName(cmd.lineId)}・${spawnRes.train.destinationName}行）を出区させました。`;
       ctx.addLog('DISPATCH', cmd.lineId, spawnRes.train.currentStationId, spawnRes.train.trainNumber, msg);
       return succeed(ctx, 'EXTRA_DISPATCHED', msg, 'ATOS_CHIME');

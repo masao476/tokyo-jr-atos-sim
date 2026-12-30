@@ -2480,6 +2480,7 @@ export function buildTrackNetwork(): TrackNetwork {
       },
       spareCount: def.initialSpareCount,
       dispatchedCount: 0,
+      cooldownRemainingSec: 0,
     };
   }
 

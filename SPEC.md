@@ -304,3 +304,21 @@
 ### 12.5 将来のキャリアモード拡張フック
 - `ScenarioDef` に任意フィールドとして `recommendedSpeed`（推奨進行倍率）、`activeLineIds`（対象有効路線限定）、`careerStage`（キャリア進行ステージ番号）、`scriptedMissions`（シナリオ固有ミッション群）を備え、単一路線から段階的に23区全11路線へ拡大する将来キャリアモードへ後方互換のまま拡張可能とする。
 
+---
+
+## 13. Upgrade v3（P0＋P1 7者座談会改善）
+
+7者座談会のレビュー結果に基づき、重大な体験阻害要因（P0）の解消とゲーム性・リアリティの強化（P1）を以下の通り実施する。
+
+### 13.1 P0 改善項目
+- **ログ即時描画**：指令実行・障害発生・ミッション通知などの `radioLogs` を遅延やスロットリングによる取りこぼしなく即時反映し、最新事象が即座に確認可能とする。
+- **副指令長誤報修正**：`assistantAdvice` の判定条件を実際の規制・抑止・残障害状態と厳密に整合させ、解除済み事象や無関係路線への誤誘導を防止する。
+- **UI被り解消**：ミッションカード・ログ・指令ドロワー・下部パネル間の重なりや操作遮蔽をレイアウト調整により解消する。
+- **手動チェックリスト化＆抜け穴封鎖**：`ManualMissionStep` による段階別チェックリストを `ScriptedMissionDef` / `DispatchMission` の `manualSteps` に導入し、対象駅・対象路線・方向（`targetStationId` / `targetLineId` / `targetDirection`）および 25 km/h 注意運転解除（`requireCaution25`）を厳密照合して、無関係コマンドや手順省略による誤達成を封鎖する。
+
+### 13.2 P1 改善項目
+- **絶対安全原則＆路線×方向規制**：`HOLD_STATION` / `RESUME_STATION` / `SUSPEND_SECTION` / `RESUME_SECTION` / `SET_TSR` に任意の `lineId` / `direction` スコープを追加し、`scopedStationHolds`（キー形式: `"${stationId}:${lineId}:${direction}"`）で上下線・別路線の巻き込み抑止を防ぎつつ、防護無線・障害未解消区間での安全原則を徹底する。
+- **真のトレードオフ2択＆ネタバレOFF**：ミッション選択肢を明確なメリット／デメリット（定時性・混雑緩和・信頼度・遅延波及）を伴う2択構成へ刷新し、選択前のネタバレ的な結果数値表示を抑えて指令判断の緊張感を高める。
+- **次事象早送り＆自動減速**：平常走行時のテンポを改善する次の障害／ミッション発生までの早送り機能と、重要事象・緊急要請発生時の自動減速（または一時停止）を導入する。
+- **予備編成ハード制約＆クールダウン**：車両基地（`DepotRuntimeState` / `DepotSnapshotEntry`）に `cooldownRemainingSec` を追加し、予備編成数0での臨時出区不可というハード制約と連続出区クールダウンを導入する。
+- **S+評価＆自己ベスト記録**：`ScenarioGrade` を `'S+' | 'S' | 'A' | 'B' | 'C' | 'D'` に拡張し、`ScenarioGradeThreshold` に `minScorePoints` / `maxPeakCrowdPct` / `maxExpiredMissions` / `maxEntryRestrictions` を任意追加して上位評価を定義する。あわせて `ScenarioBestRecord` によりシナリオごとの最高評価・最高スコア・最高信頼度をローカル記録する。

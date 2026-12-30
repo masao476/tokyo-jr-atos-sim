@@ -18,6 +18,8 @@ import type {
   LightingOverride,
   LineId,
   ManualIncidentInput,
+  ScenarioBestRecord,
+  ScenarioGrade,
   ScenarioResult,
   TimePeriod,
   WeatherCondition,
@@ -31,11 +33,16 @@ export interface IncidentControlModalProps {
   currentScenarioId: string | null;
   scenarioResult: ScenarioResult | null;
   currentWeather: WeatherState;
+  bestRecords?: Record<string, ScenarioBestRecord>;
   onClose: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onStartFreeMode: (config: FreeModeConfig) => void;
   onTriggerIncident: (input: ManualIncidentInput) => void;
   onApplyWeather: (condition: WeatherCondition, windSpeedMs: number) => void;
+}
+
+function gradeClassName(grade: ScenarioGrade): string {
+  return grade === 'S+' ? 'grade-S-plus' : `grade-${grade}`;
 }
 
 const PERIOD_OPTIONS: Array<{ value: TimePeriod; label: string }> = [
@@ -73,6 +80,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   currentScenarioId,
   scenarioResult,
   currentWeather,
+  bestRecords,
   onClose,
   onSelectScenario,
   onStartFreeMode,
@@ -193,6 +201,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               <div className="atos-scenario-grid">
                 {SCENARIOS.map((sc) => {
                   const isCurrent = sc.id === currentScenarioId;
+                  const bestRec = bestRecords?.[sc.id];
                   const diffTone =
                     sc.difficulty === '特級'
                       ? { color: 'var(--atos-danger-soft)', borderColor: 'var(--atos-danger-border)', backgroundColor: 'var(--atos-danger-bg)' }
@@ -220,9 +229,22 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                           </span>
                         </div>
 
-                        <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--atos-text-primary)' }}>
-                          {sc.title.replace(/^【[^】]+】/, '')}
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--atos-text-primary)' }}>
+                            {sc.title}
+                          </div>
                         </div>
+
+                        {bestRec && (
+                          <div className="atos-record-chip tabular" title={`自己ベスト記録（信頼評価 ${bestRec.bestReliability}点）`}>
+                            <span className={`atos-record-grade ${gradeClassName(bestRec.bestGrade)}`}>
+                              {bestRec.bestGrade}
+                            </span>
+                            <span className="atos-record-score">
+                              最高 {bestRec.bestScorePoints.toLocaleString('ja-JP')}pt
+                            </span>
+                          </div>
+                        )}
 
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
                           {sc.focusLineIds.map((lid) => (
@@ -569,19 +591,28 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                 シフト業務失敗（信頼度 0）
               </div>
             )}
-            <div className={`atos-result-hero${scenarioResult.failed ? ' is-failed' : ''}`}>
+            <div
+              className={`atos-result-hero${scenarioResult.failed ? ' is-failed' : ''}${
+                !scenarioResult.failed && scenarioResult.grade === 'S+' ? ' is-s-plus' : ''
+              }`}
+            >
               <div
                 className={`atos-grade-stamp ${
-                  scenarioResult.failed ? 'grade-FAIL' : `grade-${scenarioResult.grade}`
+                  scenarioResult.failed ? 'grade-FAIL' : gradeClassName(scenarioResult.grade)
                 }`}
               >
                 {scenarioResult.failed ? '!' : scenarioResult.grade}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ fontSize: 13.5, fontWeight: 800 }}>
-                  {scenarioResult.failed
-                    ? 'シフト業務失敗 — 信頼度低下により運行終了'
-                    : resultScenario?.title ?? 'シナリオ完了'}
+                <div style={{ fontSize: 13.5, fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span>
+                    {scenarioResult.failed
+                      ? 'シフト業務失敗 — 信頼度低下により運行終了'
+                      : resultScenario?.title ?? 'シナリオ完了'}
+                  </span>
+                  {!scenarioResult.failed && scenarioResult.grade === 'S+' && (
+                    <span className="atos-s-plus-tag">最高評価達成</span>
+                  )}
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--atos-text-secondary)', lineHeight: 1.5 }}>
                   {scenarioResult.summaryText}

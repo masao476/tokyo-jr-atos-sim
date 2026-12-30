@@ -3,7 +3,7 @@
  * Filterable monospace-timestamped feed with clickable station/train focus links.
  */
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
 import type { RadioCategory, RadioLogEntry } from '../sim/types';
@@ -46,15 +46,10 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const autoFollowRef = useRef(true);
 
-  const visibleLogs = useMemo(() => {
-    const filtered = filter === 'ALL' ? logs : logs.filter((entry) => entry.category === filter);
-    return filtered.slice(-140).reverse();
-  }, [logs, filter]);
-
-  const emergencyCount = useMemo(
-    () => logs.filter((e) => e.category === 'EMERGENCY').length,
-    [logs],
-  );
+  const filteredLogs = filter === 'ALL' ? logs : logs.filter((entry) => entry.category === filter);
+  const visibleLogs = filteredLogs.slice(-140).reverse();
+  const emergencyCount = logs.filter((e) => e.category === 'EMERGENCY').length;
+  const latestLogId = logs.length > 0 ? logs[logs.length - 1].id : '';
 
   // Keep newest entry in view when scrolled to top (since newest-first)
   useEffect(() => {
@@ -62,7 +57,7 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
     if (el && autoFollowRef.current) {
       el.scrollTop = 0;
     }
-  }, [logs.length]);
+  }, [latestLogId]);
 
   const handleScroll = () => {
     const el = scrollRef.current;

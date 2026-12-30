@@ -66,6 +66,7 @@ function isPlatformBlockId(blockId: string): boolean {
 interface CachedRoute {
   route: InterlockingRouteDef;
   conflictPeers: InterlockingRouteDef[];
+  originPlatform: PlatformTrack | null;
   targetPlatform: PlatformTrack | null;
   homeTargetBlockIndices: Int32Array;
   outgoingBlockIndices: Int32Array;
@@ -281,6 +282,7 @@ function buildSignalingCache(network: TrackNetwork): SignalingCache {
           if (peer) conflictPeers.push(peer);
         }
 
+        const originPlatform = platById.get(route.fromId) ?? null;
         const targetPlatform = platById.get(route.toId) ?? linkedPlatform;
         const targetPlatBlockId = targetPlatform?.blockId ?? `PLAT:${stationId}:${route.toId}`;
 
@@ -329,6 +331,7 @@ function buildSignalingCache(network: TrackNetwork): SignalingCache {
         cachedRoutes.push({
           route,
           conflictPeers,
+          originPlatform,
           targetPlatform,
           homeTargetBlockIndices: Int32Array.from(homeTargets),
           outgoingBlockIndices: Int32Array.from(outTargets),
@@ -681,8 +684,8 @@ export function evaluateAllBlockSignals(
       const tsr = effTsr[i];
       const tsrRank = aspectRankForTsr(tsr);
 
-      // 駅ホームが抑止中の場合、出発信号は停止(R)だが空ホームへの進入はYY(25km/h)で許可
-      if (isPlatform[i] === 1 && stationHeld[fromStationIds[i]]) {
+      // 駅ホームが抑止中（駅抑止または番線抑止）の場合、出発信号は停止(R)だが空ホームへの進入はYY(25km/h)で許可
+      if (isPlatform[i] === 1 && (stationHeld[fromStationIds[i]] || platformRefs[i]?.held)) {
         const nextRank = tsrRank < 1 ? tsrRank : 1;
         const dStop = Math.max(0, blocks[i].lengthM);
         if (aspectRank[i] !== nextRank || distToStop[i] !== dStop) {
@@ -770,7 +773,7 @@ export function evaluateAllBlockSignals(
       sig.aspect = 'R';
       continue;
     }
-    if (entry.kindCode === 1 && stationHeld[entry.stationId]) {
+    if (entry.kindCode === 1 && (stationHeld[entry.stationId] || entry.linkedPlatform?.held)) {
       sig.aspect = 'R';
       continue;
     }
@@ -778,7 +781,7 @@ export function evaluateAllBlockSignals(
     const routes = entry.routes;
     if (routes.length === 0) {
       const plat = entry.linkedPlatform;
-      if (!plat || plat.faulted || (entry.kindCode === 0 && plat.held)) {
+      if (!plat || plat.faulted) {
         sig.aspect = 'R';
         continue;
       }
@@ -810,9 +813,9 @@ export function evaluateAllBlockSignals(
       let routeRank = 4; // G
 
       if (entry.kindCode === 0) {
-        // HOME
+        // HOME（空ホーム抑止中は Pass 2 により aspectRank が YY 以下となり警戒進入を許可）
         const targetPlat = cr.targetPlatform;
-        if (targetPlat && (targetPlat.faulted || targetPlat.held)) {
+        if (targetPlat && targetPlat.faulted) {
           routeRank = 0;
         } else {
           const tIndices = cr.homeTargetBlockIndices;
@@ -827,19 +830,23 @@ export function evaluateAllBlockSignals(
           }
         }
       } else {
-        // STARTER / SHUNT
-        const outIndices = cr.outgoingBlockIndices;
-        if (outIndices.length === 0) {
-          routeRank = entry.kindCode === 2 ? 1 : 4; // SHUNT -> YY, STARTER -> G
+        // STARTER / SHUNT（番線抑止時は当該出発進路のみ停止）
+        if (entry.kindCode === 1 && cr.originPlatform?.held) {
+          routeRank = 0;
         } else {
-          let bestOut = 0;
-          for (let k = 0; k < outIndices.length; k += 1) {
-            const obIdx = outIndices[k];
-            if (suspended[obIdx] === 1 || occupied[obIdx] === 1) continue;
-            const r = aspectRank[obIdx];
-            if (r > bestOut) bestOut = r;
+          const outIndices = cr.outgoingBlockIndices;
+          if (outIndices.length === 0) {
+            routeRank = entry.kindCode === 2 ? 1 : 4; // SHUNT -> YY, STARTER -> G
+          } else {
+            let bestOut = 0;
+            for (let k = 0; k < outIndices.length; k += 1) {
+              const obIdx = outIndices[k];
+              if (suspended[obIdx] === 1 || occupied[obIdx] === 1) continue;
+              const r = aspectRank[obIdx];
+              if (r > bestOut) bestOut = r;
+            }
+            routeRank = bestOut;
           }
-          routeRank = bestOut;
         }
       }
 
@@ -959,12 +966,16 @@ export function getTrainEffectiveSignal(
     }
   }
 
-  // 駅ホーム進入時の場内信号抑止・ホーム故障判定
+  // 駅ホーム進入時の場内信号抑止・ホーム故障判定（空ホーム抑止中は YY / 25km/h で警戒進入を許可）
   if (nextIsPlat) {
     const arrPlat = cache.platformByBlockId.get(nextBlock.id);
     if (arrPlat) {
-      if (arrPlat.faulted || arrPlat.held) {
+      if (arrPlat.faulted) {
         return { aspect: 'R', limitKmh: 0, canProceed: false };
+      }
+      if (arrPlat.held) {
+        aspect = minAspect(aspect, 'YY');
+        limitKmh = Math.min(limitKmh, 25);
       }
       const homeList = cache.homeSignalsByPlatBlockId.get(nextBlock.id);
       if (homeList) {

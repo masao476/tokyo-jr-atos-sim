@@ -377,6 +377,7 @@ export function InterlockingView({
   stationCrowds,
 }: InterlockingViewProps): React.ReactElement {
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(null);
+  const [hoveredSignalId, setHoveredSignalId] = useState<string | null>(null);
   const [routeFilter, setRouteFilter] = useState<RouteFilterMode>('ALL');
   const [activeDepotPickerId, setActiveDepotPickerId] = useState<DepotId | null>(null);
   const [depotFormState, setDepotFormState] = useState<
@@ -404,70 +405,23 @@ export function InterlockingView({
 
   const selectedTrain = selectedTrainId ? trainById.get(selectedTrainId) ?? null : null;
 
-  const platformByBlockId = useMemo(() => {
-    const map = new Map<string, PlatformTrack>();
-    if (!layout) return map;
+  // Compute layout-derived lookups and interlocking state directly on every render
+  // so in-place simulation mutations (route locks, aspects, turnouts, holds) reflect immediately.
+  const platformByBlockId = new Map<string, PlatformTrack>();
+  const signalById = new Map<string, StationSignalDef>();
+  const routeById = new Map<string, InterlockingRouteDef>();
+  const turnoutById = new Map<string, TurnoutDef>();
+  const lockedBlockIds = new Set<string>();
+  const lockedSignalIds = new Set<string>();
+  const lockedRouteIds = new Set<string>();
+  const trainsByPlatformId = new Map<string, TrainState[]>();
+
+  if (layout) {
     for (const p of layout.platforms) {
-      map.set(p.blockId, p);
-    }
-    return map;
-  }, [layout]);
-
-  const signalById = useMemo(() => {
-    const map = new Map<string, StationSignalDef>();
-    if (!layout) return map;
-    for (const s of layout.signals) {
-      map.set(s.id, s);
-    }
-    return map;
-  }, [layout]);
-
-  const routeById = useMemo(() => {
-    const map = new Map<string, InterlockingRouteDef>();
-    if (!layout) return map;
-    for (const r of layout.routes) {
-      map.set(r.id, r);
-    }
-    return map;
-  }, [layout]);
-
-  const turnoutById = useMemo(() => {
-    const map = new Map<string, TurnoutDef>();
-    if (!layout) return map;
-    for (const to of layout.turnouts) {
-      map.set(to.id, to);
-    }
-    return map;
-  }, [layout]);
-
-  const lockedState = useMemo(() => {
-    const lockedBlockIds = new Set<string>();
-    const lockedSignalIds = new Set<string>();
-    const lockedRouteIds = new Set<string>();
-    if (!layout) {
-      return { lockedBlockIds, lockedSignalIds, lockedRouteIds };
-    }
-    for (const r of layout.routes) {
-      if (r.locked) {
-        lockedRouteIds.add(r.id);
-        lockedSignalIds.add(r.signalId);
-        for (const bid of r.blockIds) {
-          lockedBlockIds.add(bid);
-        }
-      }
-    }
-    for (const p of layout.platforms) {
+      platformByBlockId.set(p.blockId, p);
       if (p.lockedRouteId) {
         lockedBlockIds.add(p.blockId);
       }
-    }
-    return { lockedBlockIds, lockedSignalIds, lockedRouteIds };
-  }, [layout]);
-
-  const trainsByPlatformId = useMemo(() => {
-    const map = new Map<string, TrainState[]>();
-    if (!layout) return map;
-    for (const p of layout.platforms) {
       const list: TrainState[] = [];
       const seen = new Set<string>();
       const pushTrain = (tid: string | null | undefined): void => {
@@ -496,50 +450,64 @@ export function InterlockingView({
           pushTrain(tr.id);
         }
       }
-      map.set(p.id, list);
+      trainsByPlatformId.set(p.id, list);
     }
-    return map;
-  }, [layout, blocks, trains, trainById, stationId]);
 
-  const activePlatform = useMemo(() => {
-    if (!layout || !selectedPlatformId) return null;
-    return layout.platforms.find((p) => p.id === selectedPlatformId) ?? null;
-  }, [layout, selectedPlatformId]);
+    for (const s of layout.signals) {
+      signalById.set(s.id, s);
+    }
 
-  const filteredRoutes = useMemo(() => {
-    if (!layout) return [];
-    if (routeFilter === 'ALL') return layout.routes;
-    if (routeFilter === 'HOME') {
-      return layout.routes.filter((r) => signalById.get(r.signalId)?.kind === 'HOME');
+    for (const r of layout.routes) {
+      routeById.set(r.id, r);
+      if (r.locked) {
+        lockedRouteIds.add(r.id);
+        lockedSignalIds.add(r.signalId);
+        for (const bid of r.blockIds) {
+          lockedBlockIds.add(bid);
+        }
+      }
     }
-    if (routeFilter === 'STARTER') {
-      return layout.routes.filter((r) => signalById.get(r.signalId)?.kind === 'STARTER');
-    }
-    return layout.routes.filter(
-      (r) =>
-        r.locked ||
-        r.isDiamondCrossing ||
-        r.id.includes('EMERG') ||
-        r.id.includes('XOVER') ||
-        r.turnoutSettings.some((ts) => ts.position === 'REVERSE'),
-    );
-  }, [layout, routeFilter, signalById]);
 
-  const stats = useMemo(() => {
-    if (!layout) {
-      return { occupiedTrains: 0, lockedRoutes: 0, heldSignals: 0 };
+    for (const to of layout.turnouts) {
+      turnoutById.set(to.id, to);
     }
-    const trainIds = new Set<string>();
-    for (const list of trainsByPlatformId.values()) {
-      for (const t of list) trainIds.add(t.id);
-    }
-    const heldSignals = layout.signals.filter((s) => s.heldByDispatcher).length;
-    return {
-      occupiedTrains: trainIds.size,
-      lockedRoutes: lockedState.lockedRouteIds.size,
-      heldSignals,
-    };
-  }, [layout, trainsByPlatformId, lockedState]);
+  }
+
+  const lockedState = { lockedBlockIds, lockedSignalIds, lockedRouteIds };
+
+  const activePlatform =
+    layout && selectedPlatformId
+      ? layout.platforms.find((p) => p.id === selectedPlatformId) ?? null
+      : null;
+
+  const filteredRoutes: InterlockingRouteDef[] = !layout
+    ? []
+    : routeFilter === 'ALL'
+      ? layout.routes
+      : routeFilter === 'HOME'
+        ? layout.routes.filter((r) => signalById.get(r.signalId)?.kind === 'HOME')
+        : routeFilter === 'STARTER'
+          ? layout.routes.filter((r) => signalById.get(r.signalId)?.kind === 'STARTER')
+          : layout.routes.filter(
+              (r) =>
+                r.locked ||
+                r.isDiamondCrossing ||
+                r.id.includes('EMERG') ||
+                r.id.includes('XOVER') ||
+                r.turnoutSettings.some((ts) => ts.position === 'REVERSE'),
+            );
+
+  const occupiedTrainIds = new Set<string>();
+  for (const list of trainsByPlatformId.values()) {
+    for (const t of list) occupiedTrainIds.add(t.id);
+  }
+  const stats = layout
+    ? {
+        occupiedTrains: occupiedTrainIds.size,
+        lockedRoutes: lockedState.lockedRouteIds.size,
+        heldSignals: layout.signals.filter((s) => s.heldByDispatcher).length,
+      }
+    : { occupiedTrains: 0, lockedRoutes: 0, heldSignals: 0 };
 
   const getDepotForm = (dl: StationDepotLink): { lineId: LineId; direction: DirectionId } => {
     const existing = depotFormState[dl.depotId];
@@ -572,6 +540,10 @@ export function InterlockingView({
   };
 
   const handleDispatchExtra = (dl: StationDepotLink): void => {
+    const info = depotById.get(dl.depotId);
+    const spare = info?.spareCount ?? 0;
+    const cooldownSec = info?.cooldownRemainingSec ?? 0;
+    if (spare <= 0 || cooldownSec > 0) return;
     const { lineId, direction } = getDepotForm(dl);
     onDispatch({
       type: 'DISPATCH_EXTRA',
@@ -582,8 +554,12 @@ export function InterlockingView({
     setActiveDepotPickerId(null);
   };
 
-  const handleSvgDepotClick = (dl: StationDepotLink, spareCount: number): void => {
-    if (spareCount <= 0) return;
+  const handleSvgDepotClick = (
+    dl: StationDepotLink,
+    spareCount: number,
+    cooldownRemainingSec: number,
+  ): void => {
+    if (spareCount <= 0 || cooldownRemainingSec > 0) return;
     if (dl.supportedLines.length <= 1) {
       const lineId = dl.supportedLines[0];
       if (!lineId) return;
@@ -601,6 +577,7 @@ export function InterlockingView({
 
   const handleStationSwitch = (nextId: string): void => {
     setSelectedPlatformId(null);
+    setHoveredSignalId(null);
     setActiveDepotPickerId(null);
     setRouteFilter('ALL');
     onStationChange(nextId);
@@ -1764,17 +1741,24 @@ export function InterlockingView({
             {layout.depotLinks.map((dl) => {
               const info = depotById.get(dl.depotId);
               const spare = info?.spareCount ?? 0;
+              const cooldownSec = info?.cooldownRemainingSec ?? 0;
+              const isCoolingDown = cooldownSec > 0;
+              const cooldownCeil = Math.ceil(cooldownSec);
               const cardW = 148;
               const cardH = 44;
               const cardX = Math.max(8, Math.min(dl.x - 24, vbW - cardW - 8));
               const cardY = Math.max(8, Math.min(dl.y - 22, vbH - cardH - 8));
               const shortLabel =
                 dl.label.length > 12 ? `${dl.label.slice(0, 12)}…` : dl.label;
-              const canDispatch = spare > 0;
+              const canDispatch = spare > 0 && !isCoolingDown;
+              const btnW = isCoolingDown ? 64 : 54;
+              const btnX = cardX + cardW - btnW - 6;
               return (
                 <g key={dl.depotId} className="atos-il-depot">
                   <title>
-                    {`${dl.label} | 予備編成: ${spare}本 | 対応: ${dl.supportedLines.join('/')}`}
+                    {`${dl.label} | 予備編成: ${spare}本 | 対応: ${dl.supportedLines.join('/')}${
+                      isCoolingDown ? ` | 準備中 ${cooldownCeil}s` : ''
+                    }`}
                   </title>
                   <rect
                     x={cardX}
@@ -1783,7 +1767,13 @@ export function InterlockingView({
                     height={cardH}
                     rx={4}
                     fill="#101822"
-                    stroke={activeDepotPickerId === dl.depotId ? '#38BDF8' : '#334155'}
+                    stroke={
+                      activeDepotPickerId === dl.depotId
+                        ? '#38BDF8'
+                        : isCoolingDown
+                          ? '#F59E0B'
+                          : '#334155'
+                    }
                     strokeWidth={activeDepotPickerId === dl.depotId ? 1.6 : 1.1}
                   />
                   <rect
@@ -1808,43 +1798,51 @@ export function InterlockingView({
                     y={cardY + 32}
                     fontSize={9.5}
                     fontWeight={600}
-                    fill={spare > 0 ? '#34D399' : '#64748B'}
+                    fill={isCoolingDown ? '#F59E0B' : spare > 0 ? '#34D399' : '#64748B'}
                   >
                     {`予備: ${spare}本`}
                   </text>
                   <g
                     role="button"
                     tabIndex={canDispatch ? 0 : -1}
-                    aria-label={`${dl.label} 臨時出区`}
+                    aria-label={
+                      isCoolingDown
+                        ? `${dl.label} 臨時出区 準備中 ${cooldownCeil}s`
+                        : `${dl.label} 臨時出区`
+                    }
                     aria-disabled={!canDispatch}
-                    onClick={() => handleSvgDepotClick(dl, spare)}
+                    onClick={() => handleSvgDepotClick(dl, spare, cooldownSec)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         e.preventDefault();
-                        handleSvgDepotClick(dl, spare);
+                        handleSvgDepotClick(dl, spare, cooldownSec);
                       }
                     }}
                     style={{ cursor: canDispatch ? 'pointer' : 'not-allowed' }}
                   >
                     <rect
-                      x={cardX + cardW - 60}
+                      x={btnX}
                       y={cardY + 21}
-                      width={54}
+                      width={btnW}
                       height={18}
                       rx={3}
-                      fill={canDispatch ? '#064E3B' : '#1E293B'}
-                      stroke={canDispatch ? '#34D399' : '#475569'}
+                      fill={isCoolingDown ? '#2B1D07' : canDispatch ? '#064E3B' : '#1E293B'}
+                      stroke={isCoolingDown ? '#F59E0B' : canDispatch ? '#34D399' : '#475569'}
                       strokeWidth={0.9}
                     />
                     <text
-                      x={cardX + cardW - 33}
+                      x={btnX + btnW / 2}
                       y={cardY + 33}
                       textAnchor="middle"
-                      fontSize={9}
+                      fontSize={isCoolingDown ? 8.5 : 9}
                       fontWeight={700}
-                      fill={canDispatch ? '#ECFDF5' : '#64748B'}
+                      fill={isCoolingDown ? '#F59E0B' : canDispatch ? '#ECFDF5' : '#64748B'}
                     >
-                      {dl.supportedLines.length > 1 ? '出区…' : '臨時出区'}
+                      {isCoolingDown
+                        ? `準備中 ${cooldownCeil}s`
+                        : dl.supportedLines.length > 1
+                          ? '出区…'
+                          : '臨時出区'}
                     </text>
                   </g>
                 </g>
@@ -1859,27 +1857,39 @@ export function InterlockingView({
               const lampColor = SIGNAL_ASPECT_COLORS[displayAspect];
               const isShunt = sig.kind === 'SHUNT';
               const isLockedSig = lockedState.lockedSignalIds.has(sig.id);
+              const isHovered = hoveredSignalId === sig.id;
               const r = isShunt ? 4.2 : 5;
               const housingW = isShunt ? 12 : 14;
               const housingH = isShunt ? 10 : 12;
               return (
                 <g
                   key={sig.id}
-                  className={`atos-il-signal${sig.heldByDispatcher ? ' atos-il-signal--held' : ''}`}
+                  className={`atos-il-signal${sig.heldByDispatcher ? ' atos-il-signal--held' : ''}${
+                    isHovered ? ' atos-il-signal--hovered' : ''
+                  }`}
                   transform={`translate(${sig.x}, ${sig.y})`}
                   role="button"
                   tabIndex={0}
                   aria-label={`${sig.label} 信号 ${SIGNAL_ASPECT_LABELS[displayAspect]}${
                     sig.heldByDispatcher ? ' 手動抑止中' : ''
                   }`}
-                  onClick={() =>
+                  onMouseEnter={() => setHoveredSignalId(sig.id)}
+                  onMouseLeave={() =>
+                    setHoveredSignalId((prev) => (prev === sig.id ? null : prev))
+                  }
+                  onFocus={() => setHoveredSignalId(sig.id)}
+                  onBlur={() =>
+                    setHoveredSignalId((prev) => (prev === sig.id ? null : prev))
+                  }
+                  onClick={(e) => {
+                    e.stopPropagation();
                     onDispatch({
                       type: 'MANUAL_TOGGLE_SIGNAL_HOLD',
                       stationId,
                       signalId: sig.id,
                       held: !sig.heldByDispatcher,
-                    })
-                  }
+                    });
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
@@ -1899,7 +1909,26 @@ export function InterlockingView({
                     } — クリックで抑止切替`}
                   </title>
                   {/* Expanded hit target */}
-                  <circle cx={0} cy={0} r={9.5} fill="transparent" />
+                  <circle cx={0} cy={0} r={14} fill="transparent" pointerEvents="all" />
+                  {/* Hover feedback ring */}
+                  {isHovered && (
+                    <rect
+                      className="atos-il-signal-hover-ring"
+                      x={-housingW / 2 - 3.5}
+                      y={-housingH / 2 - 3.5}
+                      width={housingW + 7}
+                      height={housingH + 7}
+                      rx={isShunt ? 4.5 : 8}
+                      fill={
+                        sig.heldByDispatcher
+                          ? 'rgba(239, 68, 68, 0.14)'
+                          : 'rgba(103, 232, 249, 0.14)'
+                      }
+                      stroke={sig.heldByDispatcher ? '#FCA5A5' : '#67E8F9'}
+                      strokeWidth={1.3}
+                      pointerEvents="none"
+                    />
+                  )}
                   {/* Locked route halo */}
                   {isLockedSig && !sig.heldByDispatcher && (
                     <circle
@@ -1910,6 +1939,7 @@ export function InterlockingView({
                       stroke="#34D399"
                       strokeWidth={1.2}
                       strokeOpacity={0.85}
+                      pointerEvents="none"
                     />
                   )}
                   {/* Signal housing */}
@@ -1921,14 +1951,29 @@ export function InterlockingView({
                     height={housingH}
                     rx={isShunt ? 2 : 5}
                     fill="#070A0E"
-                    stroke={sig.heldByDispatcher ? '#EF4444' : '#64748B'}
-                    strokeWidth={sig.heldByDispatcher ? 1.4 : 0.9}
+                    stroke={
+                      isHovered
+                        ? '#E2E8F0'
+                        : sig.heldByDispatcher
+                          ? '#EF4444'
+                          : '#64748B'
+                    }
+                    strokeWidth={isHovered || sig.heldByDispatcher ? 1.5 : 0.9}
+                    pointerEvents="none"
                   />
                   {/* Lamp */}
-                  <circle cx={0} cy={0} r={r - 1.2} fill={lampColor} />
+                  <circle cx={0} cy={0} r={r - 1.2} fill={lampColor} pointerEvents="none" />
                   {/* Subtle mast tick for starter/home clarity */}
                   {sig.kind === 'HOME' && (
-                    <line x1={0} y1={housingH / 2} x2={0} y2={housingH / 2 + 3.5} stroke="#64748B" strokeWidth={1.2} />
+                    <line
+                      x1={0}
+                      y1={housingH / 2}
+                      x2={0}
+                      y2={housingH / 2 + 3.5}
+                      stroke="#64748B"
+                      strokeWidth={1.2}
+                      pointerEvents="none"
+                    />
                   )}
                   {/* Held 'H' Marker */}
                   {sig.heldByDispatcher && (
@@ -2106,6 +2151,10 @@ export function InterlockingView({
           {layout.depotLinks.map((dl) => {
             const info = depotById.get(dl.depotId);
             const spare = info?.spareCount ?? 0;
+            const cooldownSec = info?.cooldownRemainingSec ?? 0;
+            const isCoolingDown = cooldownSec > 0;
+            const cooldownCeil = Math.ceil(cooldownSec);
+            const canDispatch = spare > 0 && !isCoolingDown;
             const form = getDepotForm(dl);
             const dirs = LINES[form.lineId]?.directions ?? ['DOWN', 'UP'];
             const isHighlighted = activeDepotPickerId === dl.depotId;
@@ -2121,13 +2170,17 @@ export function InterlockingView({
                   padding: '3px 7px',
                   borderRadius: 4,
                   backgroundColor: isHighlighted ? '#132234' : '#0B1016',
-                  border: isHighlighted ? '1px solid #38BDF8' : '1px solid #263344',
+                  border: isHighlighted
+                    ? '1px solid #38BDF8'
+                    : isCoolingDown
+                      ? '1px solid #F59E0B'
+                      : '1px solid #263344',
                 }}
               >
                 <span style={{ color: '#E2E8F0', fontWeight: 600 }}>{dl.label}</span>
                 <span
                   style={{
-                    color: spare > 0 ? '#34D399' : '#64748B',
+                    color: isCoolingDown ? '#F59E0B' : spare > 0 ? '#34D399' : '#64748B',
                     fontWeight: 700,
                   }}
                 >
@@ -2194,21 +2247,29 @@ export function InterlockingView({
                 </select>
                 <button
                   type="button"
-                  disabled={spare <= 0}
+                  disabled={!canDispatch}
                   className="atos-il-action-btn"
                   onClick={() => handleDispatchExtra(dl)}
                   style={{
                     padding: '2px 8px',
                     fontSize: 10,
                     fontWeight: 700,
-                    color: spare > 0 ? '#ECFDF5' : '#64748B',
-                    backgroundColor: spare > 0 ? '#065F46' : '#1E293B',
-                    border: spare > 0 ? '1px solid #34D399' : '1px solid #334155',
+                    color: isCoolingDown ? '#F59E0B' : canDispatch ? '#ECFDF5' : '#64748B',
+                    backgroundColor: isCoolingDown
+                      ? '#2B1D07'
+                      : canDispatch
+                        ? '#065F46'
+                        : '#1E293B',
+                    border: isCoolingDown
+                      ? '1px solid #F59E0B'
+                      : canDispatch
+                        ? '1px solid #34D399'
+                        : '1px solid #334155',
                     borderRadius: 3,
-                    cursor: spare > 0 ? 'pointer' : 'not-allowed',
+                    cursor: canDispatch ? 'pointer' : 'not-allowed',
                   }}
                 >
-                  臨時出区
+                  {isCoolingDown ? `準備中 ${cooldownCeil}s` : '臨時出区'}
                 </button>
               </div>
             );

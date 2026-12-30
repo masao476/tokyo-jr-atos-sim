@@ -570,3 +570,294 @@ describe('All 16 Dispatch Commands & Safety Validation', () => {
     ).toBe(false);
   });
 });
+
+describe('Upgrade v3: Scoped Holds, Directional Restrictions & Depot 60s Cooldown', () => {
+  it('scopes HOLD_STATION and RESUME_STATION by lineId + direction and clears all on whole-station RESUME_STATION', () => {
+    const engine = createFreshMorningEngine();
+
+    for (const stationId of ['yoyogi', 'shinjuku'] as const) {
+      const holdRes = engine.dispatch({
+        type: 'HOLD_STATION',
+        stationId,
+        lineId: 'JY',
+        direction: 'CW',
+      });
+      expect(holdRes.ok).toBe(true);
+      expect(holdRes.code).toBe('STATION_HELD');
+
+      const snap = engine.getSnapshot();
+      expect(snap.stationHeld[stationId]).toBeFalsy();
+      expect(snap.scopedStationHolds[`${stationId}:JY:CW`]).toBe(true);
+      expect(snap.scopedStationHolds[`${stationId}:JY:CCW`]).toBeUndefined();
+      expect(snap.scopedStationHolds[`${stationId}:JB:UP`]).toBeUndefined();
+      expect(snap.scopedStationHolds[`${stationId}:JB:DOWN`]).toBeUndefined();
+
+      const layout = snap.stationLayouts[stationId];
+      const jyCwPlats = layout.platforms.filter(
+        (p) => p.lineIds.includes('JY') && p.directions.includes('CW'),
+      );
+      const jyCcwOnlyPlats = layout.platforms.filter(
+        (p) => p.lineIds.includes('JY') && p.directions.includes('CCW') && !p.directions.includes('CW'),
+      );
+      const jbOtherPlats = layout.platforms.filter(
+        (p) => p.lineIds.includes('JB') && !p.lineIds.includes('JY'),
+      );
+
+      expect(jyCwPlats.length).toBeGreaterThan(0);
+      expect(jyCcwOnlyPlats.length).toBeGreaterThan(0);
+      expect(jbOtherPlats.length).toBeGreaterThan(0);
+      expect(jyCwPlats.every((p) => p.held)).toBe(true);
+      expect(jyCcwOnlyPlats.every((p) => !p.held)).toBe(true);
+      expect(jbOtherPlats.every((p) => !p.held)).toBe(true);
+    }
+
+    // Add a second scoped hold at shinjuku (JB UP), then selectively resume only JY CW
+    expect(
+      engine.dispatch({
+        type: 'HOLD_STATION',
+        stationId: 'shinjuku',
+        lineId: 'JB',
+        direction: 'UP',
+      }).ok,
+    ).toBe(true);
+    expect(
+      engine.dispatch({
+        type: 'RESUME_STATION',
+        stationId: 'shinjuku',
+        lineId: 'JY',
+        direction: 'CW',
+        caution25: true,
+      }).ok,
+    ).toBe(true);
+
+    const afterScopedResume = engine.getSnapshot();
+    expect(afterScopedResume.scopedStationHolds['shinjuku:JY:CW']).toBeUndefined();
+    expect(afterScopedResume.scopedStationHolds['shinjuku:JB:UP']).toBe(true);
+    const shinjukuAfterScoped = afterScopedResume.stationLayouts['shinjuku'];
+    expect(
+      shinjukuAfterScoped.platforms
+        .filter((p) => p.lineIds.includes('JY') && p.directions.includes('CW'))
+        .every((p) => !p.held),
+    ).toBe(true);
+    expect(
+      shinjukuAfterScoped.platforms
+        .filter((p) => p.lineIds.includes('JB') && p.directions.includes('UP'))
+        .every((p) => p.held),
+    ).toBe(true);
+
+    // Line-only hold at yoyogi (sets both CW and CCW), then whole-station RESUME_STATION clears all
+    expect(engine.dispatch({ type: 'HOLD_STATION', stationId: 'yoyogi', lineId: 'JY' }).ok).toBe(true);
+    expect(engine.getSnapshot().scopedStationHolds['yoyogi:JY:CW']).toBe(true);
+    expect(engine.getSnapshot().scopedStationHolds['yoyogi:JY:CCW']).toBe(true);
+    expect(engine.getSnapshot().scopedStationHolds['yoyogi:JB:UP']).toBeUndefined();
+
+    expect(engine.dispatch({ type: 'RESUME_STATION', stationId: 'yoyogi' }).ok).toBe(true);
+    expect(engine.dispatch({ type: 'RESUME_STATION', stationId: 'shinjuku' }).ok).toBe(true);
+
+    const afterFullResume = engine.getSnapshot();
+    for (const stationId of ['yoyogi', 'shinjuku'] as const) {
+      expect(afterFullResume.stationHeld[stationId]).toBe(false);
+      expect(
+        Object.keys(afterFullResume.scopedStationHolds).filter((k) =>
+          k.startsWith(`${stationId}:`),
+        ),
+      ).toHaveLength(0);
+      expect(afterFullResume.stationLayouts[stationId].platforms.every((p) => !p.held)).toBe(true);
+    }
+  });
+
+  it('applies directional SET_TSR, SUSPEND_SECTION, and RESUME_SECTION strictly to the targeted direction', () => {
+    const engine = createFreshMorningEngine();
+    const net = engine.getNetwork();
+    const cwBlocks = getSegmentBlocks(net, 'JY', 'yoyogi', 'shinjuku', 'CW');
+    const ccwBlocks = getSegmentBlocks(net, 'JY', 'shinjuku', 'yoyogi', 'CCW');
+    expect(cwBlocks.length).toBeGreaterThan(0);
+    expect(ccwBlocks.length).toBeGreaterThan(0);
+
+    // Directional SET_TSR on CW only (also verify reversed endpoint order works)
+    const setCwTsr = engine.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JY',
+      fromStationId: 'shinjuku',
+      toStationId: 'yoyogi',
+      direction: 'CW',
+      speedKmh: 45,
+      reason: '外回り徐行テスト',
+    });
+    expect(setCwTsr.ok).toBe(true);
+    expect(cwBlocks.every((b) => b.tsrSpeedKmh === 45)).toBe(true);
+    expect(ccwBlocks.every((b) => b.tsrSpeedKmh === null)).toBe(true);
+
+    // Set a distinct TSR on CCW, then clear only CW
+    expect(
+      engine.dispatch({
+        type: 'SET_TSR',
+        lineId: 'JY',
+        fromStationId: 'shinjuku',
+        toStationId: 'yoyogi',
+        direction: 'CCW',
+        speedKmh: 35,
+      }).ok,
+    ).toBe(true);
+    expect(
+      engine.dispatch({
+        type: 'SET_TSR',
+        lineId: 'JY',
+        fromStationId: 'yoyogi',
+        toStationId: 'shinjuku',
+        direction: 'CW',
+        speedKmh: null,
+      }).ok,
+    ).toBe(true);
+    expect(cwBlocks.every((b) => b.tsrSpeedKmh === null)).toBe(true);
+    expect(ccwBlocks.every((b) => b.tsrSpeedKmh === 35)).toBe(true);
+
+    // Directional SUSPEND_SECTION on CW only
+    const suspCw = engine.dispatch({
+      type: 'SUSPEND_SECTION',
+      lineId: 'JY',
+      fromStationId: 'yoyogi',
+      toStationId: 'shinjuku',
+      direction: 'CW',
+      reason: '外回り見合わせ',
+    });
+    expect(suspCw.ok).toBe(true);
+    expect(cwBlocks.every((b) => b.suspended && b.aspect === 'R' && b.atcLimitKmh === 0)).toBe(true);
+    expect(ccwBlocks.every((b) => !b.suspended)).toBe(true);
+
+    // Suspend CCW as well, then resume ONLY CW and confirm CCW stays suspended
+    expect(
+      engine.dispatch({
+        type: 'SUSPEND_SECTION',
+        lineId: 'JY',
+        fromStationId: 'shinjuku',
+        toStationId: 'yoyogi',
+        direction: 'CCW',
+      }).ok,
+    ).toBe(true);
+    expect(
+      engine.dispatch({
+        type: 'RESUME_SECTION',
+        lineId: 'JY',
+        fromStationId: 'yoyogi',
+        toStationId: 'shinjuku',
+        direction: 'CW',
+        caution25: true,
+      }).ok,
+    ).toBe(true);
+    expect(cwBlocks.every((b) => !b.suspended)).toBe(true);
+    expect(ccwBlocks.every((b) => b.suspended)).toBe(true);
+
+    // Resume CCW cleanly
+    expect(
+      engine.dispatch({
+        type: 'RESUME_SECTION',
+        lineId: 'JY',
+        fromStationId: 'shinjuku',
+        toStationId: 'yoyogi',
+        direction: 'CCW',
+      }).ok,
+    ).toBe(true);
+    expect(ccwBlocks.every((b) => !b.suspended)).toBe(true);
+  });
+
+  it('enforces the 60s depot cooldown on consecutive DISPATCH_EXTRA requests and allows dispatch again after 60s', () => {
+    const engine = createFreshMorningEngine();
+    engine.setAutoSlowdownEnabled(false);
+    engine.setSpeedMultiplier(20);
+
+    const candidates: Array<{
+      depotId: 'depot-kamata' | 'depot-nakano' | 'depot-osaki' | 'depot-oku';
+      lineId: 'JK' | 'JC' | 'JY' | 'JT';
+      direction: 'UP' | 'DOWN' | 'CW';
+    }> = [
+      { depotId: 'depot-kamata', lineId: 'JK', direction: 'UP' },
+      { depotId: 'depot-nakano', lineId: 'JC', direction: 'UP' },
+      { depotId: 'depot-osaki', lineId: 'JY', direction: 'CW' },
+      { depotId: 'depot-oku', lineId: 'JT', direction: 'DOWN' },
+    ];
+
+    let chosen: (typeof candidates)[number] | null = null;
+    let firstExtraId: string | null = null;
+    let initialSpare = 0;
+
+    for (const c of candidates) {
+      const before = engine.getSnapshot().depots.find((d) => d.id === c.depotId)!;
+      const beforeTrainIds = new Set(engine.getSnapshot().trains.map((t) => t.id));
+      const res = engine.dispatch({
+        type: 'DISPATCH_EXTRA',
+        depotId: c.depotId,
+        lineId: c.lineId,
+        direction: c.direction,
+      });
+      if (res.ok) {
+        chosen = c;
+        initialSpare = before.spareCount;
+        firstExtraId =
+          engine.getSnapshot().trains.find((t) => !beforeTrainIds.has(t.id))?.id ?? null;
+        break;
+      }
+    }
+    expect(chosen).not.toBeNull();
+    expect(firstExtraId).not.toBeNull();
+
+    // Immediately verify cooldownRemainingSec === 60 and second dispatch is rejected
+    const afterFirst = engine.getSnapshot().depots.find((d) => d.id === chosen!.depotId)!;
+    expect(afterFirst.spareCount).toBe(initialSpare - 1);
+    expect(afterFirst.cooldownRemainingSec).toBe(60);
+
+    const immediateRetry = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: chosen!.depotId,
+      lineId: chosen!.lineId,
+      direction: chosen!.direction,
+    });
+    expect(immediateRetry.ok).toBe(false);
+    expect(immediateRetry.code).toBe('DEPOT_COOLDOWN');
+    expect(immediateRetry.soundCue).toBe('BLOCK_REJECT');
+
+    // Cancel first extra train so its platform is guaranteed free once cooldown expires;
+    // also confirms cancelling does NOT reset the depot cooldown.
+    expect(engine.dispatch({ type: 'CANCEL_TRAIN', trainId: firstExtraId! }).ok).toBe(true);
+
+    // Advance 30s -> still cooling down
+    for (let i = 0; i < 6; i += 1) {
+      engine.tick(0.25); // 5s sim each
+    }
+    const midCooldown = engine.getSnapshot().depots.find((d) => d.id === chosen!.depotId)!;
+    expect(midCooldown.cooldownRemainingSec).toBeGreaterThan(0);
+    expect(midCooldown.cooldownRemainingSec).toBeLessThanOrEqual(30);
+
+    const midRetry = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: chosen!.depotId,
+      lineId: chosen!.lineId,
+      direction: chosen!.direction,
+    });
+    expect(midRetry.ok).toBe(false);
+    expect(midRetry.code).toBe('DEPOT_COOLDOWN');
+    expect(engine.getSnapshot().depots.find((d) => d.id === chosen!.depotId)!.spareCount).toBe(
+      initialSpare - 1,
+    );
+
+    // Advance another 35s (65s total >= 60s) -> cooldown cleared and dispatch succeeds again
+    for (let i = 0; i < 7; i += 1) {
+      engine.tick(0.25);
+    }
+    const readyDepot = engine.getSnapshot().depots.find((d) => d.id === chosen!.depotId)!;
+    expect(readyDepot.cooldownRemainingSec).toBe(0);
+
+    const afterCooldownRes = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: chosen!.depotId,
+      lineId: chosen!.lineId,
+      direction: chosen!.direction,
+    });
+    expect(afterCooldownRes.ok).toBe(true);
+    const afterSecond = engine.getSnapshot().depots.find((d) => d.id === chosen!.depotId)!;
+    expect(afterSecond.spareCount).toBe(initialSpare - 2);
+    expect(afterSecond.dispatchedCount).toBe(2);
+    expect(afterSecond.cooldownRemainingSec).toBe(60);
+  });
+});
+

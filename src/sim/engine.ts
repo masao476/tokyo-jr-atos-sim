@@ -41,6 +41,7 @@ import type {
   SimulationSnapshot,
   SpeechQueueItem,
   StationDepartureEntry,
+  StationLayout,
   ThroughServiceKey,
   TimePeriod,
   TimetableStop,
@@ -87,6 +88,7 @@ const MAX_SCORE_POPUPS = 24;
 const DEFAULT_POPUP_DURATION_REAL_SEC = 3.2;
 const ON_TIME_THRESHOLD_SEC = 120;
 const DELAYED_KPI_THRESHOLD_SEC = 60;
+const DEPOT_COOLDOWN_SEC = 60;
 const FREE_MODE_HORIZON_SEC = 14400; // 4 hours of rolling timetable
 
 const PERIOD_START_SEC: Record<TimePeriod, number> = {
@@ -298,6 +300,7 @@ export class AtosSimulationEngine {
   private scheduledQueue: ScheduledTrain[] = [];
   private cancelledEntries: Array<{ train: ScheduledTrain; cancelledAtSec: number }> = [];
   private stationHeld: Record<string, boolean> = {};
+  private scopedStationHolds: Record<string, boolean> = {};
   private throughServices: Record<ThroughServiceKey, boolean> = { ...DEFAULT_THROUGH_SERVICES };
   private incidentManager: IncidentManager;
   private crowdManager = new CrowdManager();
@@ -318,6 +321,8 @@ export class AtosSimulationEngine {
   private simTimeSec = 28800;
   private paused = false;
   private speedMultiplier = 1;
+  private autoSlowdownEnabled = true;
+  private autoSlowdownEvent: string | null = null;
 
   private completedTrains = 0;
   private completedOnTimeTrains = 0;
@@ -494,6 +499,7 @@ export class AtosSimulationEngine {
     this.scheduledQueue = [];
     this.cancelledEntries = [];
     this.stationHeld = {};
+    this.scopedStationHolds = {};
     this.throughServices = { ...DEFAULT_THROUGH_SERVICES };
     this.radioLogs = [];
     this.audioQueue = [];
@@ -501,6 +507,7 @@ export class AtosSimulationEngine {
     this.scorePopups = [];
     this.popupRemainingRealSec.clear();
     this.prevActiveIncidentIds.clear();
+    this.autoSlowdownEvent = null;
     this.simTimeSec = startTimeSec;
     this.period = period;
     this.paused = false;
@@ -613,6 +620,20 @@ export class AtosSimulationEngine {
     this.speedMultiplier = Math.max(0.5, Math.min(20, mult));
   }
 
+  setAutoSlowdownEnabled(enabled: boolean): void {
+    this.autoSlowdownEnabled = enabled;
+  }
+
+  isAutoSlowdownEnabled(): boolean {
+    return this.autoSlowdownEnabled;
+  }
+
+  drainAutoSlowdownEvent(): string | null {
+    const ev = this.autoSlowdownEvent;
+    this.autoSlowdownEvent = null;
+    return ev;
+  }
+
   setLightingOverride(override: LightingOverride): void {
     this.incidentManager.setLightingOverride(override, this.simTimeSec);
   }
@@ -673,6 +694,7 @@ export class AtosSimulationEngine {
       network: this.network,
       trainsById: this.trainsById,
       stationHeld: this.stationHeld,
+      scopedStationHolds: this.scopedStationHolds,
       throughServices: this.throughServices,
       simTimeSec: this.simTimeSec,
       addLog: this.addLog,
@@ -718,16 +740,36 @@ export class AtosSimulationEngine {
         this.pushPopup({
           x: st.x,
           y: st.y - 22,
-          text: '駅抑止設定',
+          text: cmd.lineId ? `${getLineShortName(cmd.lineId)}抑止設定` : '駅抑止設定',
           tone: 'WARN',
           durationRealSec: 2.2,
         });
       }
     }
 
-    const mRes = this.missionManager.onManualDispatch(cmd, result, this.simTimeSec, this.combo);
+    const mRes = this.missionManager.onManualDispatch(
+      cmd,
+      result,
+      this.simTimeSec,
+      this.combo,
+      this.trainsById,
+    );
     if (mRes) {
-      this.applyMissionOutcome(mRes, 'lineId' in cmd ? cmd.lineId : null, 'stationId' in cmd ? cmd.stationId : null);
+      const lineId = 'lineId' in cmd ? (cmd.lineId ?? null) : null;
+      const stationId = 'stationId' in cmd ? (cmd.stationId ?? null) : null;
+      if (mRes.code === 'MANUAL_STEP_PROGRESS') {
+        this.scorePoints += mRes.scoreDelta;
+        for (const p of mRes.popups) {
+          this.pushPopup(p);
+        }
+        this.emitAudio(mRes.audioCue);
+        this.appendLog('DISPATCH', lineId, stationId, null, mRes.message, false);
+        return {
+          ...result,
+          message: mRes.message,
+        };
+      }
+      this.applyMissionOutcome(mRes, lineId, stationId);
       return {
         ok: true,
         code: mRes.code,
@@ -1068,6 +1110,12 @@ export class AtosSimulationEngine {
         message: `${depot.def.nameJa} に出区可能な予備編成がありません（残 0 編成）。`,
       };
     }
+    if (depot.cooldownRemainingSec > 0) {
+      return {
+        ok: false,
+        message: `${depot.def.nameJa} は出区準備中です（残り ${Math.ceil(depot.cooldownRemainingSec)}秒）。`,
+      };
+    }
 
     const line = LINES[lineId];
     if (!line || !line.directions.includes(direction)) {
@@ -1195,6 +1243,7 @@ export class AtosSimulationEngine {
     this.extraSeq += 1;
     depot.spareCount -= 1;
     depot.dispatchedCount += 1;
+    depot.cooldownRemainingSec = DEPOT_COOLDOWN_SEC;
     this.rebuildTrainsCache();
 
     return {
@@ -1269,7 +1318,9 @@ export class AtosSimulationEngine {
     train.routeStations = revRoute;
     train.routeStationIndex = 0;
     train.stops = buildSimpleStops(train.lineId, revRoute, effectiveType, train.rollingStockId, this.period);
-    train.scheduledDepartureSec = Math.round(this.simTimeSec + 25);
+    const carriedDelay = Math.max(0, Math.round(train.delaySec * 0.5));
+    train.delaySec = carriedDelay;
+    train.scheduledDepartureSec = Math.round(this.simTimeSec + 25 - carriedDelay);
     train.originName = STATIONS[stationId]?.nameJa ?? stationId;
     train.destinationName = resolveDefaultDestination(
       train.lineId,
@@ -1285,7 +1336,6 @@ export class AtosSimulationEngine {
     train.dwellRemainingSec = 25;
     train.speedKmh = 0;
     train.targetSpeedKmh = 0;
-    train.delaySec = 0;
     train.cautionMode25 = false;
 
     recomputeTrainCoordinates(train, this.network);
@@ -1302,6 +1352,304 @@ export class AtosSimulationEngine {
   // --------------------------------------------------------------------------
   // Main Fixed-Step Tick Loop
   // --------------------------------------------------------------------------
+
+  private stepSubstep(dt: number): {
+    autoSlowdownReason: string | null;
+    skipStopReason: string | null;
+  } {
+    const callbacks = { addLog: this.addLog, emitAudio: this.emitAudio };
+    let autoSlowdownReason: string | null = null;
+    let skipStopReason: string | null = null;
+
+    this.simTimeSec += dt;
+
+    // 車両基地の臨時出区クールダウン減算（全8基地）
+    for (const depot of Object.values(this.network.depots)) {
+      if (depot.cooldownRemainingSec > 0) {
+        depot.cooldownRemainingSec = Math.max(0, depot.cooldownRemainingSec - dt);
+      }
+    }
+
+    // フリーモードでダイヤ末尾に近づいたら自動補充
+    if (this.mode === 'FREE' && this.simTimeSec + 1800 >= this.freeModeEndSec) {
+      const extra = generateTimetable(this.period, this.freeModeEndSec, FREE_MODE_HORIZON_SEC);
+      const freshOnly = extra.filter((st) => st.startStationIndex === undefined);
+      this.scheduledQueue.push(...freshOnly);
+      this.scheduledQueue.sort((a, b) => a.departureTimeSec - b.departureTimeSec);
+      this.freeModeEndSec += FREE_MODE_HORIZON_SEC;
+    }
+
+    this.drainDueSpawns();
+    this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
+
+    const activeIncidents = this.incidentManager.getActiveIncidents();
+    const currentActiveIds = new Set<string>();
+    for (const inc of activeIncidents) {
+      currentActiveIds.add(inc.id);
+      if (!this.prevActiveIncidentIds.has(inc.id)) {
+        if (inc.stationId) {
+          const spike = inc.severity === 'CRITICAL' ? 22 : inc.severity === 'HIGH' ? 16 : 10;
+          this.crowdManager.applyCrowdSpike(inc.stationId, spike);
+        }
+        if (!skipStopReason) {
+          skipStopReason = `新規障害発生：${inc.title}`;
+        }
+        if (
+          !autoSlowdownReason &&
+          (inc.severity === 'MEDIUM' || inc.severity === 'HIGH' || inc.severity === 'CRITICAL')
+        ) {
+          autoSlowdownReason = `新規障害発生：${inc.title}`;
+        }
+      }
+    }
+    this.prevActiveIncidentIds = currentActiveIds;
+
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      activeIncidents,
+    );
+
+    let listDirty = false;
+    const pendingTurnbacks: TrainState[] = [];
+
+    const onPhysicsEvent = (evt: PhysicsEvent): void => {
+      if (evt.type === 'ARRIVED_STATION') {
+        const train = this.trainsById[evt.trainId];
+        if (train) {
+          const crowdEvt = this.crowdManager.onTrainArrive(
+            evt.stationId,
+            train.carCount,
+            train.isExtra,
+            this.simTimeSec,
+          );
+          train.dwellRemainingSec += crowdEvt.extraDwellSec;
+          if (crowdEvt.bonusScore > 0) {
+            this.scorePoints += crowdEvt.bonusScore;
+            const st = STATIONS[evt.stationId];
+            this.pushPopup({
+              x: st ? st.x : train.mapX,
+              y: (st ? st.y : train.mapY) - 24,
+              text: `+${crowdEvt.bonusScore} ${train.isExtra ? '臨時増発緩和' : '混雑解消'}`,
+              tone: 'GOOD',
+              durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+            });
+          }
+        }
+      } else if (evt.type === 'CAUTION_CHECK_COMPLETE') {
+        const train = this.trainsById[evt.trainId];
+        if (train) {
+          const stName = STATIONS[evt.stationId]?.nameJa ?? evt.stationId;
+          this.addLog(
+            'DRIVER',
+            train.lineId,
+            evt.stationId,
+            train.trainNumber,
+            `一番列車 ${train.trainNumber}（${getLineShortName(train.lineId)}）が ${stName} 駅まで25km/h安全確認運転を完了。異常なし。`,
+          );
+        }
+      } else if (evt.type === 'FINISHED') {
+        this.completedTrains += 1;
+        if (evt.delaySec < ON_TIME_THRESHOLD_SEC) {
+          this.completedOnTimeTrains += 1;
+        }
+        this.completedDelaySumSec += evt.delaySec;
+        listDirty = true;
+      } else if (evt.type === 'TURNBACK_TRIGGERED') {
+        const t = this.trainsById[evt.trainId];
+        if (t) pendingTurnbacks.push(t);
+      } else if (evt.type === 'SAFETY_VIOLATION') {
+        this.safetyViolations += 1;
+        this.addLog(
+          'EMERGENCY',
+          this.trainsById[evt.trainId]?.lineId ?? null,
+          null,
+          this.trainsById[evt.trainId]?.trainNumber ?? null,
+          `【保安違反検知】${evt.reason}`,
+        );
+        this.emitAudio('ALARM_EMERGENCY');
+      }
+    };
+
+    for (const train of this.trainsListCache) {
+      if (train.state === 'FINISHED' || train.state === 'CANCELLED') continue;
+      stepTrainPhysics(
+        train,
+        dt,
+        this.simTimeSec,
+        this.network,
+        this.trainsById,
+        this.stationHeld,
+        onPhysicsEvent,
+      );
+    }
+
+    for (const t of pendingTurnbacks) {
+      this.executeTurnback(t);
+    }
+
+    if (listDirty) {
+      this.rebuildTrainsCache();
+    }
+
+    // 駅ホーム混雑シミュレーション
+    const crowdRes = this.crowdManager.step(
+      dt,
+      this.simTimeSec,
+      this.period,
+      this.network,
+      this.stationHeld,
+      activeIncidents,
+    );
+    for (const sid of crowdRes.newlyCriticalStationIds) {
+      const st = STATIONS[sid];
+      const stName = st ? `${st.nameJa}駅` : sid;
+      this.emitAudio('CROWD_WARNING');
+      this.appendLog(
+        'STATION',
+        null,
+        sid,
+        null,
+        `【混雑注意】${stName}ホーム混雑率が80%を超えました。遅延回復・臨時特発を検討してください。`,
+        false,
+      );
+      if (st) {
+        this.pushPopup({
+          x: st.x,
+          y: st.y - 26,
+          text: '混雑注意',
+          tone: 'WARN',
+          durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+        });
+      }
+    }
+    for (const sid of crowdRes.newlyRestrictedStationIds) {
+      const st = STATIONS[sid];
+      const stName = st ? `${st.nameJa}駅` : sid;
+      this.emitAudio('CROWD_WARNING');
+      this.appendLog(
+        'EMERGENCY',
+        null,
+        sid,
+        null,
+        `【入場規制】${stName}ホームが混雑上限に達したため入場規制を実施します！`,
+        false,
+      );
+      this.pushSpeech({
+        category: 'EMERGENCY',
+        priority: 'EMERGENCY',
+        speakerRole: 'EMERGENCY',
+        text: `注意。${stName}、ホーム混雑のため入場規制を実施します。`,
+      });
+      if (st) {
+        this.pushPopup({
+          x: st.x,
+          y: st.y - 26,
+          text: '入場規制',
+          tone: 'BAD',
+          durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+        });
+      }
+    }
+    if (crowdRes.newlyRestrictedStationIds.length > 0) {
+      const firstId = crowdRes.newlyRestrictedStationIds[0];
+      const stName = STATIONS[firstId]?.nameJa ?? firstId;
+      const reason = `入場規制発生：${stName}駅`;
+      if (!skipStopReason) skipStopReason = reason;
+      if (!autoSlowdownReason) autoSlowdownReason = reason;
+    }
+    if (crowdRes.trustDrainDelta > 0) {
+      this.trustScore = Math.max(0, this.trustScore - crowdRes.trustDrainDelta);
+    }
+
+    // 指令要請ミッション進行・期限判定
+    const missionRes = this.missionManager.step(
+      dt,
+      this.simTimeSec,
+      this.crowdManager,
+      this.trainsById,
+      activeIncidents,
+      this.network,
+    );
+    for (const cue of missionRes.audioEvents) {
+      this.emitAudio(cue);
+    }
+    for (const sp of missionRes.speechItems) {
+      this.pushSpeech(sp);
+    }
+    for (const p of missionRes.popups) {
+      this.pushPopup(p);
+    }
+    for (const lg of missionRes.logs) {
+      this.appendLog(lg.category, lg.lineId, lg.stationId, null, lg.text, false);
+    }
+    if (missionRes.newMissions.length > 0) {
+      const reason = `新規指令要請：${missionRes.newMissions[0].title}`;
+      if (!skipStopReason) skipStopReason = reason;
+      if (!autoSlowdownReason) autoSlowdownReason = reason;
+    }
+    if (missionRes.expiredMissions.length > 0) {
+      this.combo = 0;
+    }
+    if (missionRes.trustDelta !== 0) {
+      this.trustScore = Math.max(0, Math.min(100, this.trustScore + missionRes.trustDelta));
+    }
+    if (missionRes.scoreDelta !== 0) {
+      this.scorePoints += missionRes.scoreDelta;
+    }
+
+    // 健全運行時の緩やかな信頼度回復
+    if (
+      crowdRes.crowdedCount === 0 &&
+      crowdRes.restrictedCount === 0 &&
+      activeIncidents.length === 0 &&
+      this.missionManager.getActiveMissions().length === 0
+    ) {
+      this.trustScore = Math.min(100, this.trustScore + 0.02 * dt);
+    }
+
+    // ゲームオーバー判定（シナリオモードで信頼度 0% 到達）
+    if (this.mode === 'SCENARIO' && this.trustScore <= 0) {
+      this.trustScore = 0;
+      this.gameOver = true;
+      this.scenarioCompleted = true;
+      this.scenarioResult = this.buildScenarioResult(true);
+      this.emitAudio('MISSION_FAIL');
+      this.appendLog(
+        'EMERGENCY',
+        this.scenario?.focusLineIds[0] ?? null,
+        this.scenario?.focusStationId ?? null,
+        null,
+        '【業務中断】指令信頼度が 0% に到達したため、総合指令業務は打ち切りとなりました。',
+        false,
+      );
+      this.pushSpeech({
+        category: 'EMERGENCY',
+        priority: 'EMERGENCY',
+        speakerRole: 'EMERGENCY',
+        text: '指令信頼度がゼロに達しました。シナリオ失敗です。',
+      });
+      return {
+        autoSlowdownReason,
+        skipStopReason: '業務中断（信頼度0%）',
+      };
+    }
+
+    if (
+      this.mode === 'SCENARIO' &&
+      this.scenario &&
+      this.simTimeSec >= this.scenario.startTimeSec + this.scenario.durationSec
+    ) {
+      this.completeScenario();
+      return {
+        autoSlowdownReason,
+        skipStopReason: 'シナリオ完了',
+      };
+    }
+
+    return { autoSlowdownReason, skipStopReason };
+  }
 
   tick(realDeltaSec: number): void {
     if (!Number.isFinite(realDeltaSec) || realDeltaSec <= 0) return;
@@ -1330,248 +1678,57 @@ export class AtosSimulationEngine {
     const substeps = Math.max(1, Math.min(MAX_SUBSTEPS_PER_TICK, rawSubsteps));
     const dt = simDelta / substeps;
 
-    const callbacks = { addLog: this.addLog, emitAudio: this.emitAudio };
-
     for (let s = 0; s < substeps; s += 1) {
-      this.simTimeSec += dt;
-
-      // フリーモードでダイヤ末尾に近づいたら自動補充
-      if (this.mode === 'FREE' && this.simTimeSec + 1800 >= this.freeModeEndSec) {
-        const extra = generateTimetable(this.period, this.freeModeEndSec, FREE_MODE_HORIZON_SEC);
-        const freshOnly = extra.filter((st) => st.startStationIndex === undefined);
-        this.scheduledQueue.push(...freshOnly);
-        this.scheduledQueue.sort((a, b) => a.departureTimeSec - b.departureTimeSec);
-        this.freeModeEndSec += FREE_MODE_HORIZON_SEC;
-      }
-
-      this.drainDueSpawns();
-      this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
-
-      const activeIncidents = this.incidentManager.getActiveIncidents();
-      const currentActiveIds = new Set<string>();
-      for (const inc of activeIncidents) {
-        currentActiveIds.add(inc.id);
-        if (!this.prevActiveIncidentIds.has(inc.id) && inc.stationId) {
-          const spike = inc.severity === 'CRITICAL' ? 22 : inc.severity === 'HIGH' ? 16 : 10;
-          this.crowdManager.applyCrowdSpike(inc.stationId, spike);
-        }
-      }
-      this.prevActiveIncidentIds = currentActiveIds;
-
-      evaluateAllBlockSignals(
-        this.network,
-        this.trainsById,
-        this.stationHeld,
-        activeIncidents,
-      );
-
-      let listDirty = false;
-      const pendingTurnbacks: TrainState[] = [];
-
-      const onPhysicsEvent = (evt: PhysicsEvent): void => {
-        if (evt.type === 'ARRIVED_STATION') {
-          const train = this.trainsById[evt.trainId];
-          if (train) {
-            const crowdEvt = this.crowdManager.onTrainArrive(
-              evt.stationId,
-              train.carCount,
-              train.isExtra,
-              this.simTimeSec,
-            );
-            train.dwellRemainingSec += crowdEvt.extraDwellSec;
-            if (crowdEvt.bonusScore > 0) {
-              this.scorePoints += crowdEvt.bonusScore;
-              const st = STATIONS[evt.stationId];
-              this.pushPopup({
-                x: st ? st.x : train.mapX,
-                y: (st ? st.y : train.mapY) - 24,
-                text: `+${crowdEvt.bonusScore} ${train.isExtra ? '臨時増発緩和' : '混雑解消'}`,
-                tone: 'GOOD',
-                durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
-              });
-            }
-          }
-        } else if (evt.type === 'FINISHED') {
-          this.completedTrains += 1;
-          if (evt.delaySec < ON_TIME_THRESHOLD_SEC) {
-            this.completedOnTimeTrains += 1;
-          }
-          this.completedDelaySumSec += evt.delaySec;
-          listDirty = true;
-        } else if (evt.type === 'TURNBACK_TRIGGERED') {
-          const t = this.trainsById[evt.trainId];
-          if (t) pendingTurnbacks.push(t);
-        } else if (evt.type === 'SAFETY_VIOLATION') {
-          this.safetyViolations += 1;
-          this.addLog(
-            'EMERGENCY',
-            this.trainsById[evt.trainId]?.lineId ?? null,
-            null,
-            this.trainsById[evt.trainId]?.trainNumber ?? null,
-            `【保安違反検知】${evt.reason}`,
-          );
-          this.emitAudio('ALARM_EMERGENCY');
-        }
-      };
-
-      for (const train of this.trainsListCache) {
-        if (train.state === 'FINISHED' || train.state === 'CANCELLED') continue;
-        stepTrainPhysics(
-          train,
-          dt,
-          this.simTimeSec,
-          this.network,
-          this.trainsById,
-          this.stationHeld,
-          onPhysicsEvent,
-        );
-      }
-
-      for (const t of pendingTurnbacks) {
-        this.executeTurnback(t);
-      }
-
-      if (listDirty) {
-        this.rebuildTrainsCache();
-      }
-
-      // 駅ホーム混雑シミュレーション
-      const crowdRes = this.crowdManager.step(
-        dt,
-        this.simTimeSec,
-        this.period,
-        this.network,
-        this.stationHeld,
-        activeIncidents,
-      );
-      for (const sid of crowdRes.newlyCriticalStationIds) {
-        const st = STATIONS[sid];
-        const stName = st ? `${st.nameJa}駅` : sid;
-        this.emitAudio('CROWD_WARNING');
-        this.appendLog(
-          'STATION',
-          null,
-          sid,
-          null,
-          `【混雑注意】${stName}ホーム混雑率が80%を超えました。遅延回復・臨時特発を検討してください。`,
-          false,
-        );
-        if (st) {
-          this.pushPopup({
-            x: st.x,
-            y: st.y - 26,
-            text: '混雑注意',
-            tone: 'WARN',
-            durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
-          });
-        }
-      }
-      for (const sid of crowdRes.newlyRestrictedStationIds) {
-        const st = STATIONS[sid];
-        const stName = st ? `${st.nameJa}駅` : sid;
-        this.emitAudio('CROWD_WARNING');
-        this.appendLog(
-          'EMERGENCY',
-          null,
-          sid,
-          null,
-          `【入場規制】${stName}ホームが混雑上限に達したため入場規制を実施します！`,
-          false,
-        );
-        this.pushSpeech({
-          category: 'EMERGENCY',
-          priority: 'EMERGENCY',
-          speakerRole: 'EMERGENCY',
-          text: `注意。${stName}、ホーム混雑のため入場規制を実施します。`,
-        });
-        if (st) {
-          this.pushPopup({
-            x: st.x,
-            y: st.y - 26,
-            text: '入場規制',
-            tone: 'BAD',
-            durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
-          });
-        }
-      }
-      if (crowdRes.trustDrainDelta > 0) {
-        this.trustScore = Math.max(0, this.trustScore - crowdRes.trustDrainDelta);
-      }
-
-      // 指令要請ミッション進行・期限判定
-      const missionRes = this.missionManager.step(
-        dt,
-        this.simTimeSec,
-        this.crowdManager,
-        this.trainsById,
-        activeIncidents,
-        this.network,
-      );
-      for (const cue of missionRes.audioEvents) {
-        this.emitAudio(cue);
-      }
-      for (const sp of missionRes.speechItems) {
-        this.pushSpeech(sp);
-      }
-      for (const p of missionRes.popups) {
-        this.pushPopup(p);
-      }
-      for (const lg of missionRes.logs) {
-        this.appendLog(lg.category, lg.lineId, lg.stationId, null, lg.text, false);
-      }
-      if (missionRes.expiredMissions.length > 0) {
-        this.combo = 0;
-      }
-      if (missionRes.trustDelta !== 0) {
-        this.trustScore = Math.max(0, Math.min(100, this.trustScore + missionRes.trustDelta));
-      }
-      if (missionRes.scoreDelta !== 0) {
-        this.scorePoints += missionRes.scoreDelta;
-      }
-
-      // 健全運行時の緩やかな信頼度回復
-      if (
-        crowdRes.crowdedCount === 0 &&
-        crowdRes.restrictedCount === 0 &&
-        activeIncidents.length === 0 &&
-        this.missionManager.getActiveMissions().length === 0
-      ) {
-        this.trustScore = Math.min(100, this.trustScore + 0.02 * dt);
-      }
-
-      // ゲームオーバー判定（シナリオモードで信頼度 0% 到達）
-      if (this.mode === 'SCENARIO' && this.trustScore <= 0) {
-        this.trustScore = 0;
-        this.gameOver = true;
-        this.scenarioCompleted = true;
-        this.scenarioResult = this.buildScenarioResult(true);
-        this.emitAudio('MISSION_FAIL');
-        this.appendLog(
-          'EMERGENCY',
-          this.scenario?.focusLineIds[0] ?? null,
-          this.scenario?.focusStationId ?? null,
-          null,
-          '【業務中断】指令信頼度が 0% に到達したため、総合指令業務は打ち切りとなりました。',
-          false,
-        );
-        this.pushSpeech({
-          category: 'EMERGENCY',
-          priority: 'EMERGENCY',
-          speakerRole: 'EMERGENCY',
-          text: '指令信頼度がゼロに達しました。シナリオ失敗です。',
-        });
+      const ev = this.stepSubstep(dt);
+      if (this.autoSlowdownEnabled && this.speedMultiplier > 2 && ev.autoSlowdownReason) {
+        this.speedMultiplier = 1;
+        this.autoSlowdownEvent = ev.autoSlowdownReason;
         break;
       }
-
-      if (
-        this.mode === 'SCENARIO' &&
-        this.scenario &&
-        this.simTimeSec >= this.scenario.startTimeSec + this.scenario.durationSec
-      ) {
-        this.completeScenario();
+      if (this.scenarioCompleted || this.gameOver) {
         break;
       }
     }
+  }
+
+  /**
+   * 次の重要イベント（新規指令要請・新規障害・入場規制・シナリオ終了）まで
+   * 固定 0.25s サブステップで早送りし、イベント到達時は 1x 速度へ戻す。
+   */
+  public skipToNextEvent(maxJumpSec = 360): { jumpedSec: number; reason: string } {
+    if (this.scenarioCompleted || this.gameOver) {
+      return { jumpedSec: 0, reason: 'シナリオはすでに終了しています。' };
+    }
+
+    const safeMax = Number.isFinite(maxJumpSec) ? Math.max(0, maxJumpSec) : 360;
+    let jumpedSec = 0;
+
+    while (jumpedSec < safeMax && !this.scenarioCompleted && !this.gameOver) {
+      const dt = Math.min(FIXED_SUBSTEP_SEC, safeMax - jumpedSec);
+      if (dt <= 0) break;
+      const ev = this.stepSubstep(dt);
+      jumpedSec += dt;
+
+      if (this.scenarioCompleted || this.gameOver) {
+        this.speedMultiplier = 1;
+        return {
+          jumpedSec: Math.round(jumpedSec),
+          reason: this.gameOver ? '業務中断（信頼度0%）' : 'シナリオ完了',
+        };
+      }
+      if (ev.skipStopReason) {
+        this.speedMultiplier = 1;
+        return {
+          jumpedSec: Math.round(jumpedSec),
+          reason: ev.skipStopReason,
+        };
+      }
+    }
+
+    return {
+      jumpedSec: Math.round(jumpedSec),
+      reason: `${Math.round(jumpedSec)}秒進めました（新規イベントなし）。`,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -1702,27 +1859,42 @@ export class AtosSimulationEngine {
     const kpi = this.computeKpi();
     const incidentsResolved = this.incidentManager.getResolvedCount();
     const missionStats = this.missionManager.getStats();
+    const entryRestrictionCount = this.crowdManager.getEntryRestrictionCount();
+    const peakCrowdPct = this.crowdManager.getPeakCrowdPct();
 
     let grade: ScenarioGrade = 'D';
     if (!failed && this.scenario) {
-      const grades: readonly ScenarioGrade[] = ['S', 'A', 'B', 'C', 'D'];
+      const grades: readonly ScenarioGrade[] = ['S+', 'S', 'A', 'B', 'C', 'D'];
       for (const g of grades) {
         const th = this.scenario.gradeThresholds[g];
-        if (
+        if (!th) continue;
+        const baseOk =
           kpi.reliabilityScore >= th.minScore &&
           kpi.onTimeRatePct >= th.minOnTimePct &&
-          kpi.avgDelayMin <= th.maxAvgDelayMin
-        ) {
+          kpi.avgDelayMin <= th.maxAvgDelayMin;
+        const scorePointsOk =
+          th.minScorePoints === undefined || this.scorePoints >= th.minScorePoints;
+        const peakCrowdOk =
+          th.maxPeakCrowdPct === undefined || peakCrowdPct <= th.maxPeakCrowdPct;
+        const expiredOk =
+          th.maxExpiredMissions === undefined || missionStats.expired <= th.maxExpiredMissions;
+        const entryRestOk =
+          th.maxEntryRestrictions === undefined || entryRestrictionCount <= th.maxEntryRestrictions;
+        if (baseOk && scorePointsOk && peakCrowdOk && expiredOk && entryRestOk) {
           grade = g;
           break;
         }
       }
-      if (kpi.safetyViolations > 0 && (grade === 'S' || grade === 'A' || grade === 'B')) {
+      if (
+        kpi.safetyViolations > 0 &&
+        (grade === 'S+' || grade === 'S' || grade === 'A' || grade === 'B')
+      ) {
         grade = 'C';
       }
     }
 
     const gradeComment: Record<ScenarioGrade, string> = {
+      'S+': '伝説級の総合指令長！保安違反ゼロ・混雑抑制・全要請達成の完全なダイヤ統制です。',
       S: '模範的な総合指令判断です。首都圏の過密ダイヤと顧客信頼を高精度で維持しました。',
       A: '優れた指令さばきで障害波及と混雑悪化を最小限に抑え込みました。',
       B: '安定した運行管理で完走しました。さらに早い要請対応と折り返し判断で S 評価が狙えます。',
@@ -1748,8 +1920,8 @@ export class AtosSimulationEngine {
       maxCombo: this.maxCombo,
       missionsResolved: missionStats.resolved,
       missionsTotal: missionStats.totalTriggered,
-      entryRestrictionCount: this.crowdManager.getEntryRestrictionCount(),
-      peakCrowdPct: this.crowdManager.getPeakCrowdPct(),
+      entryRestrictionCount,
+      peakCrowdPct,
     };
   }
 
@@ -1788,6 +1960,20 @@ export class AtosSimulationEngine {
     return drained;
   }
 
+  private cloneStationLayoutsForSnapshot(): Record<string, StationLayout> {
+    const out: Record<string, StationLayout> = {};
+    for (const [stationId, layout] of Object.entries(this.network.stationLayouts)) {
+      out[stationId] = {
+        ...layout,
+        platforms: layout.platforms.map((p) => ({ ...p })),
+        turnouts: layout.turnouts.map((t) => ({ ...t })),
+        signals: layout.signals.map((s) => ({ ...s })),
+        routes: layout.routes.map((r) => ({ ...r })),
+      };
+    }
+    return out;
+  }
+
   getLiveRenderFrame(): LiveRenderFrame {
     return {
       simTimeSec: this.simTimeSec,
@@ -1798,6 +1984,7 @@ export class AtosSimulationEngine {
       incidents: this.incidentManager.getIncidents(),
       throughServices: this.throughServices,
       stationHeld: this.stationHeld,
+      scopedStationHolds: { ...this.scopedStationHolds },
       stationCrowds: this.crowdManager.getStates(),
       scorePopups: this.scorePopups,
       activeMissions: this.missionManager.getActiveMissions(),
@@ -1816,8 +2003,16 @@ export class AtosSimulationEngine {
         LOW: 1,
       };
       const top = [...activeIncidents].sort((a, b) => rank[b.severity] - rank[a.severity])[0];
-      const remMin = Math.max(1, Math.ceil(top.remainingSec / 60));
-      activeAlertText = `${top.protectionRadioActive ? '【防護無線】' : ''}${top.title}（残り約${remMin}分）`;
+      let etaText: string;
+      if (top.remainingSec <= 60) {
+        etaText = 'まもなく復旧見込み';
+      } else {
+        const remMin = top.remainingSec / 60;
+        const min = Math.max(1, Math.floor(remMin * 0.8));
+        const max = Math.max(min + 1, Math.ceil(remMin * 1.25));
+        etaText = `残り約${min}〜${max}分見込み`;
+      }
+      activeAlertText = `${top.protectionRadioActive ? '【防護無線】' : ''}${top.title}（${etaText}）`;
     }
 
     const depots: DepotSnapshotEntry[] = Object.values(this.network.depots).map((d) => ({
@@ -1827,6 +2022,7 @@ export class AtosSimulationEngine {
       supportedLines: [...d.def.supportedLines],
       spareCount: d.spareCount,
       dispatchedCount: d.dispatchedCount,
+      cooldownRemainingSec: Math.ceil(d.cooldownRemainingSec),
     }));
 
     return {
@@ -1845,11 +2041,12 @@ export class AtosSimulationEngine {
       incidents: this.incidentManager.getIncidents(),
       throughServices: { ...this.throughServices },
       stationHeld: { ...this.stationHeld },
+      scopedStationHolds: { ...this.scopedStationHolds },
       depots,
       junctionPriority: { ...this.network.junctionPriority },
-      stationLayouts: this.network.stationLayouts,
+      stationLayouts: this.cloneStationLayoutsForSnapshot(),
       blocks: this.network.blocks,
-      radioLogs: this.radioLogs,
+      radioLogs: [...this.radioLogs],
       activeAlertText,
       stationCrowds: { ...this.crowdManager.getStates() },
       missions: this.missionManager.getMissions().map((m) => ({ ...m })),

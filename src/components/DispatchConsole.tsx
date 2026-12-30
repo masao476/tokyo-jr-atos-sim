@@ -6,7 +6,7 @@
  */
 
 import React, { useEffect, useMemo, useState } from 'react';
-import { LINES } from '../sim/data/lines';
+import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
 import type {
   BlockSection,
@@ -31,6 +31,7 @@ export interface DispatchConsoleProps {
   blocks: Record<string, BlockSection>;
   stationLayouts: Record<string, StationLayout>;
   stationHeld: Record<string, boolean>;
+  scopedStationHolds?: Record<string, boolean>;
   throughServices: Record<ThroughServiceKey, boolean>;
   depots: DepotSnapshotEntry[];
   junctionPriority: Record<string, JunctionPriorityMode>;
@@ -181,6 +182,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   blocks,
   stationLayouts,
   stationHeld,
+  scopedStationHolds,
   throughServices,
   depots,
   junctionPriority,
@@ -193,6 +195,8 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   const [autoTurnbackChecked, setAutoTurnbackChecked] = useState(true);
   const [targetPlatStationId, setTargetPlatStationId] = useState('');
   const [targetPlatformId, setTargetPlatformId] = useState('');
+  const [stationScope, setStationScope] = useState('');
+  const [sectionDirection, setSectionDirection] = useState<'ALL' | DirectionId>('ALL');
   const [depotSelections, setDepotSelections] = useState<
     Partial<Record<DepotId, { lineId: LineId; direction: DirectionId }>>
   >({});
@@ -203,6 +207,16 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
       setTab('OPS');
     }
   }, [selection]);
+
+  const selectedStationKey = selection.kind === 'STATION' ? selection.stationId : '';
+  useEffect(() => {
+    setStationScope('');
+  }, [selectedStationKey]);
+
+  const selectedSectionKey = selection.kind === 'SECTION' ? selection.sectionKey : '';
+  useEffect(() => {
+    setSectionDirection('ALL');
+  }, [selectedSectionKey]);
 
   const selectedTrain = useMemo(() => {
     if (selection.kind !== 'TRAIN') return null;
@@ -324,7 +338,8 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
       (b) =>
         b.lineIds.includes(selection.lineId) &&
         ((b.fromStationId === selection.fromStationId && b.toStationId === selection.toStationId) ||
-          (b.fromStationId === selection.toStationId && b.toStationId === selection.fromStationId)),
+          (b.fromStationId === selection.toStationId && b.toStationId === selection.fromStationId)) &&
+        (sectionDirection === 'ALL' || b.direction === sectionDirection),
     );
     const suspended = segBlocks.some((b) => b.suspended);
     const signalFailed = segBlocks.some((b) => b.signalFailed);
@@ -334,7 +349,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     }, null);
     const occCount = segBlocks.reduce((acc, b) => acc + b.occupiedByTrainIds.length, 0);
     return { segBlocks, suspended, signalFailed, minTsr, occCount };
-  }, [selection, blocks]);
+  }, [selection, blocks, sectionDirection]);
 
   const abnormalThroughCount = THROUGH_SERVICES_META.filter(
     (m) => throughServices[m.key] !== m.normalIsTrue,
@@ -722,6 +737,36 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           const stoppedCount = trains.filter((t) => t.currentStationId === st.id).length;
           const isHebikubo = st.id === 'hebikubo-jn';
           const jnMode = junctionPriority['hebikubo-jn'] ?? 'FIFO';
+          const servingLines = LINE_ORDER.filter(
+            (lid) =>
+              LINES[lid].stations.includes(st.id) ||
+              Boolean(st.numbers[lid]) ||
+              Boolean(stationLayouts[st.id]?.platforms.some((p) => p.lineIds.includes(lid))),
+          );
+
+          let scopedLineId: LineId | undefined;
+          let scopedDirection: DirectionId | undefined;
+          if (stationScope) {
+            const [lidRaw, dirRaw] = stationScope.split(':');
+            if (lidRaw && lidRaw in LINES) {
+              scopedLineId = lidRaw as LineId;
+              if (dirRaw && dirRaw !== 'ALL') {
+                scopedDirection = dirRaw as DirectionId;
+              }
+            }
+          }
+          const scopePayload: { lineId?: LineId; direction?: DirectionId } = scopedLineId
+            ? scopedDirection
+              ? { lineId: scopedLineId, direction: scopedDirection }
+              : { lineId: scopedLineId }
+            : {};
+
+          const activeScopedHolds = Object.entries(scopedStationHolds ?? {})
+            .filter(([key, val]) => Boolean(val) && key.startsWith(`${st.id}:`))
+            .map(([key]) => {
+              const [, lid, dir] = key.split(':');
+              return { key, lineId: lid as LineId, direction: dir as DirectionId };
+            });
 
           return (
             <div className="atos-console-section">
@@ -770,6 +815,39 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </button>
               </div>
 
+              {activeScopedHolds.length > 0 && (
+                <div className="atos-scoped-holds" aria-label="路線・方向別の抑止状態">
+                  {activeScopedHolds.map((h) => {
+                    const lineDef = LINES[h.lineId];
+                    const lineShort = lineDef?.shortName ?? h.lineId;
+                    const dirText = lineDef?.directionLabels[h.direction] ?? h.direction;
+                    return (
+                      <span key={h.key} className="atos-scoped-hold-pill">
+                        <span>
+                          {lineShort} {dirText} 抑止中
+                        </span>
+                        <button
+                          type="button"
+                          className="atos-scoped-hold-release"
+                          title={`${lineShort} ${dirText}の抑止を解除`}
+                          aria-label={`${lineShort} ${dirText}の抑止を解除`}
+                          onClick={() =>
+                            onDispatch({
+                              type: 'RESUME_STATION',
+                              stationId: st.id,
+                              lineId: h.lineId,
+                              direction: h.direction,
+                            })
+                          }
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
               <div className="atos-entity-sub">
                 折返対応路線:{' '}
                 {st.canTurnbackLines.length > 0
@@ -777,20 +855,59 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   : 'なし'}
               </div>
 
+              <div className="atos-scope-row">
+                <label className="atos-scope-label" htmlFor="atos-station-scope-select">
+                  抑止対象
+                </label>
+                <select
+                  id="atos-station-scope-select"
+                  className="atos-select"
+                  value={stationScope}
+                  onChange={(e) => setStationScope(e.target.value)}
+                >
+                  <option value="">全路線・両方向</option>
+                  {servingLines.map((lid) => {
+                    const lDef = LINES[lid];
+                    return (
+                      <optgroup key={lid} label={`${lDef.id} ${lDef.nameJa}`}>
+                        <option value={`${lid}:ALL`}>{lDef.shortName}（全方向）</option>
+                        {lDef.directions.map((dir) => (
+                          <option key={`${lid}:${dir}`} value={`${lid}:${dir}`}>
+                            {lDef.shortName} {lDef.directionLabels[dir] ?? dir}
+                          </option>
+                        ))}
+                      </optgroup>
+                    );
+                  })}
+                </select>
+              </div>
+
               <div className="atos-btn-grid">
                 <button
                   type="button"
                   className="atos-btn atos-btn--sm atos-btn--warn"
-                  onClick={() => onDispatch({ type: 'HOLD_STATION', stationId: st.id })}
+                  onClick={() =>
+                    onDispatch({
+                      type: 'HOLD_STATION',
+                      stationId: st.id,
+                      ...scopePayload,
+                    })
+                  }
                 >
-                  駅抑止
+                  {scopedLineId ? '選択範囲を抑止' : '駅抑止'}
                 </button>
                 <button
                   type="button"
                   className="atos-btn atos-btn--sm atos-btn--ok"
-                  onClick={() => onDispatch({ type: 'RESUME_STATION', stationId: st.id })}
+                  onClick={() =>
+                    onDispatch({
+                      type: 'RESUME_STATION',
+                      stationId: st.id,
+                      ...scopePayload,
+                    })
+                  }
                 >
-                  駅抑止解除
+                  {scopedLineId ? '選択範囲を解除' : '駅抑止解除'}
                 </button>
               </div>
               <button
@@ -800,11 +917,12 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   onDispatch({
                     type: 'RESUME_STATION',
                     stationId: st.id,
+                    ...scopePayload,
                     caution25: true,
-                  } as DispatchCommand)
+                  })
                 }
               >
-                安全確認 25km/h 再開
+                {scopedLineId ? '選択範囲 安全確認 25km/h 再開' : '安全確認 25km/h 再開'}
               </button>
 
               {isHebikubo && (
@@ -847,6 +965,8 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           const line = LINES[selection.lineId];
           const fromName = STATIONS[selection.fromStationId]?.nameJa ?? selection.fromStationId;
           const toName = STATIONS[selection.toStationId]?.nameJa ?? selection.toStationId;
+          const dirPayload: { direction?: DirectionId } =
+            sectionDirection !== 'ALL' ? { direction: sectionDirection } : {};
 
           return (
             <div className="atos-console-section">
@@ -871,6 +991,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                   <div className="atos-entity-sub">
                     {line.nameJa} · 閉塞 {sectionInfo.segBlocks.length}区間 / 在線 {sectionInfo.occCount}本
+                    {sectionInfo.suspended ? ' · 見合わせ中' : ''}
                     {sectionInfo.signalFailed ? ' · 信号故障中' : ''}
                   </div>
                 </div>
@@ -883,6 +1004,25 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </button>
               </div>
 
+              <div className="atos-scope-row">
+                <label className="atos-scope-label" htmlFor="atos-section-dir-select">
+                  対象方向
+                </label>
+                <select
+                  id="atos-section-dir-select"
+                  className="atos-select"
+                  value={sectionDirection}
+                  onChange={(e) => setSectionDirection(e.target.value as 'ALL' | DirectionId)}
+                >
+                  <option value="ALL">上下両方向</option>
+                  {line.directions.map((dir) => (
+                    <option key={dir} value={dir}>
+                      {line.directionLabels[dir] ?? dir}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
               <div className="atos-btn-grid">
                 <button
                   type="button"
@@ -893,6 +1033,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                       lineId: selection.lineId,
                       fromStationId: selection.fromStationId,
                       toStationId: selection.toStationId,
+                      ...dirPayload,
                       reason: '指令による区間抑止',
                     })
                   }
@@ -908,8 +1049,9 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                       lineId: selection.lineId,
                       fromStationId: selection.fromStationId,
                       toStationId: selection.toStationId,
+                      ...dirPayload,
                       caution25: true,
-                    } as DispatchCommand)
+                    })
                   }
                 >
                   運転再開 (25km確認)
@@ -933,6 +1075,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                         lineId: selection.lineId,
                         fromStationId: selection.fromStationId,
                         toStationId: selection.toStationId,
+                        ...dirPayload,
                         speedKmh: null,
                       })
                     }
@@ -950,6 +1093,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                           lineId: selection.lineId,
                           fromStationId: selection.fromStationId,
                           toStationId: selection.toStationId,
+                          ...dirPayload,
                           speedKmh: spd,
                           reason: `${spd}km/h 徐行手配`,
                         })
@@ -1018,14 +1162,26 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
               const { lineId, direction } = getDepotForm(depot);
               const validDirs = getValidDirectionsForDepot(depot, lineId);
               const isEmpty = depot.spareCount <= 0;
+              const coolingSec = Math.ceil(depot.cooldownRemainingSec ?? 0);
+              const isCooling = coolingSec > 0;
 
               return (
                 <div key={depot.id} className="atos-depot-card">
                   <div className="atos-depot-head">
                     <span className="atos-depot-name">{depot.nameJa}</span>
-                    <span className={`atos-depot-spare${isEmpty ? ' is-empty' : ''}`}>
-                      予備: {depot.spareCount}本
-                    </span>
+                    <div className="atos-depot-badges">
+                      {isCooling && (
+                        <span
+                          className="atos-depot-cooldown tabular"
+                          title={`次回臨時出区まで残り約${coolingSec}秒`}
+                        >
+                          準備中 {coolingSec}s
+                        </span>
+                      )}
+                      <span className={`atos-depot-spare${isEmpty ? ' is-empty' : ''}`}>
+                        予備: {depot.spareCount}本
+                      </span>
+                    </div>
                   </div>
                   <div className="atos-field-row">
                     <select
@@ -1056,8 +1212,17 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     </select>
                     <button
                       type="button"
-                      className="atos-btn atos-btn--sm atos-btn--active"
-                      disabled={isEmpty}
+                      className={`atos-btn atos-btn--sm tabular ${
+                        isCooling ? 'atos-btn--warn' : 'atos-btn--active'
+                      }`}
+                      disabled={isEmpty || isCooling}
+                      title={
+                        isEmpty
+                          ? '予備編成が枯渇しています'
+                          : isCooling
+                            ? `出区準備中（残り ${coolingSec}秒）`
+                            : `${depot.nameJa}から臨時特発を出区`
+                      }
                       onClick={() =>
                         onDispatch({
                           type: 'DISPATCH_EXTRA',
@@ -1067,7 +1232,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                         })
                       }
                     >
-                      臨時出区
+                      {isCooling ? `準備中 ${coolingSec}s` : '臨時出区'}
                     </button>
                   </div>
                 </div>

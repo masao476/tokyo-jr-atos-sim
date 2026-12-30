@@ -76,6 +76,11 @@ export type PhysicsEvent =
       trainId: string;
       stationId: string;
       routeId: string;
+    }
+  | {
+      type: 'CAUTION_CHECK_COMPLETE';
+      trainId: string;
+      stationId: string;
     };
 
 /** 1ステップあたりの最大 dt クランプ（大スパイク時のトンネリング防止） */
@@ -807,6 +812,7 @@ function handleStationArrival(
   train.nextStationId = train.routeStations[train.routeStationIndex + 1] ?? null;
 
   // 25km/h 警戒運転モードは次駅到着・確認完了で解除
+  const clearedCautionCheck = train.cautionMode25;
   train.cautionMode25 = false;
 
   const stop = getStopForStationIndex(train, train.routeStationIndex);
@@ -829,6 +835,13 @@ function handleStationArrival(
     platformId: train.assignedPlatformId,
     delaySec: train.delaySec,
   });
+  if (clearedCautionCheck) {
+    onEvent?.({
+      type: 'CAUTION_CHECK_COMPLETE',
+      trainId: train.id,
+      stationId,
+    });
+  }
 }
 
 // ============================================================================
@@ -1000,10 +1013,12 @@ export function stepTrainPhysics(
       return;
     }
 
-    // 駅抑止・個別駅抑止・番線抑止中は発車見送り
-    const plat = train.assignedPlatformId
-      ? cache.platformByBlockId.get(`PLAT:${stationId}:${train.assignedPlatformId}`)
-      : undefined;
+    // 駅抑止・個別駅抑止・番線抑止中は発車見送り（他番線の運行は継続）
+    const plat =
+      cache.platformByBlockId.get(train.currentBlockId) ??
+      (train.assignedPlatformId
+        ? cache.platformByBlockId.get(`PLAT:${stationId}:${train.assignedPlatformId}`)
+        : undefined);
     if (stationHeld[stationId] || train.holdStationId === stationId || plat?.held) {
       train.aspect = 'R';
       return;
@@ -1036,7 +1051,7 @@ export function stepTrainPhysics(
     const effSig = getTrainEffectiveSignal(train, network, stationHeld, nextBlock);
     if (
       !effSig.canProceed ||
-      !canEnterBlock(nextBlock, train.id, Boolean(stationHeld[stationId])) ||
+      !canEnterBlock(nextBlock, train.id, Boolean(stationHeld[stationId] || plat?.held)) ||
       !occupyBlockExclusive(nextBlock, train.id)
     ) {
       train.aspect = 'R';
@@ -1237,7 +1252,8 @@ export function stepTrainPhysics(
       }
     }
 
-    const isExitHeld = curBlkIsPlat && Boolean(stationHeld[curBlk.fromStationId]);
+    const curPlat = curBlkIsPlat ? cache.platformByBlockId.get(curBlk.id) : undefined;
+    const isExitHeld = curBlkIsPlat && Boolean(stationHeld[curBlk.fromStationId] || curPlat?.held);
     if (
       !routeAllowed ||
       !canEnterBlock(nb, train.id, isExitHeld) ||
@@ -1276,7 +1292,14 @@ export function stepTrainPhysics(
           train.routeStationIndex += 1;
         }
         train.nextStationId = train.routeStations[train.routeStationIndex + 1] ?? null;
-        train.cautionMode25 = false;
+        if (train.cautionMode25) {
+          train.cautionMode25 = false;
+          onEvent?.({
+            type: 'CAUTION_CHECK_COMPLETE',
+            trainId: train.id,
+            stationId: arrStId,
+          });
+        }
       }
     } else if (exitingPassPlatform) {
       train.assignedPlatformId = null;

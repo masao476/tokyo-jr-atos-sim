@@ -10,7 +10,13 @@
 import React, { useState } from 'react';
 import { LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
-import type { DispatchMission, MissionUrgency, SpeechQueueItem } from '../sim/types';
+import type {
+  DepotSnapshotEntry,
+  DispatchCommand,
+  DispatchMission,
+  MissionUrgency,
+  SpeechQueueItem,
+} from '../sim/types';
 
 export interface MissionOverlayProps {
   missions: DispatchMission[];
@@ -21,6 +27,7 @@ export interface MissionOverlayProps {
   onFocusStation: (stationId: string) => void;
   onSpeakText: (text: string, role?: SpeechQueueItem['speakerRole']) => void;
   voiceEnabled: boolean;
+  depots?: DepotSnapshotEntry[];
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
   hideNavBar?: boolean;
@@ -83,6 +90,84 @@ function formatTrustDelta(delta: number): string {
   return '信頼±0';
 }
 
+interface ChoiceDepotStatus {
+  depotId: DepotSnapshotEntry['id'];
+  label: string;
+  tone: 'DEPLETED' | 'COOLING' | 'READY';
+  tooltip: string;
+}
+
+const DEPOT_STATUS_META: Record<
+  ChoiceDepotStatus['tone'],
+  { bg: string; border: string; color: string }
+> = {
+  DEPLETED: {
+    bg: '#2B1216',
+    border: '#8F262E',
+    color: '#FCA5A5',
+  },
+  COOLING: {
+    bg: '#2A1E09',
+    border: '#875912',
+    color: '#FCD34D',
+  },
+  READY: {
+    bg: '#0D241C',
+    border: '#1E5C45',
+    color: '#6EE7B7',
+  },
+};
+
+function getChoiceDepotStatuses(
+  commands: DispatchCommand[],
+  depots?: DepotSnapshotEntry[],
+): ChoiceDepotStatus[] {
+  if (!depots || depots.length === 0) return [];
+  const uniqueDepotIds: DepotSnapshotEntry['id'][] = [];
+  for (const cmd of commands) {
+    if (cmd.type === 'DISPATCH_EXTRA' && !uniqueDepotIds.includes(cmd.depotId)) {
+      uniqueDepotIds.push(cmd.depotId);
+    }
+  }
+  if (uniqueDepotIds.length === 0) return [];
+
+  const showDepotName = uniqueDepotIds.length > 1;
+  const statuses: ChoiceDepotStatus[] = [];
+
+  for (const depotId of uniqueDepotIds) {
+    const depot = depots.find((d) => d.id === depotId);
+    if (!depot) continue;
+    const shortName = STATIONS[depot.stationId]?.nameJa ?? depot.nameJa;
+    const prefix = showDepotName ? `${shortName} ` : '';
+
+    if (depot.spareCount <= 0) {
+      statuses.push({
+        depotId,
+        label: `${prefix}予備枯渇`,
+        tone: 'DEPLETED',
+        tooltip: `${depot.nameJa}：予備編成枯渇のため臨時出区不可`,
+      });
+    } else if (depot.cooldownRemainingSec > 0) {
+      const waitSec = Math.ceil(depot.cooldownRemainingSec);
+      statuses.push({
+        depotId,
+        label: `${prefix}準備中 ${waitSec}s`,
+        tone: 'COOLING',
+        tooltip: `${depot.nameJa}：臨時出区準備中（残り約${waitSec}秒）`,
+      });
+    } else {
+      statuses.push({
+        depotId,
+        label: `${prefix}予備 ${depot.spareCount}本`,
+        tone: 'READY',
+        tooltip: `${depot.nameJa}：出区可能（予備 ${depot.spareCount}本）`,
+      });
+    }
+  }
+
+  return statuses;
+}
+
 const FONT_MONO =
   '"SFMono-Regular", Consolas, "Liberation Mono", "DejaVu Sans Mono", ui-monospace, monospace';
 
@@ -95,13 +180,21 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
   onFocusStation,
   onSpeakText,
   voiceEnabled,
+  depots,
   collapsed,
   onToggleCollapsed,
   hideNavBar = false,
 }) => {
   const [internalCollapsed, setInternalCollapsed] = useState(false);
+  const [openHintIds, setOpenHintIds] = useState<Record<string, boolean>>({});
 
   const isCollapsed = collapsed ?? internalCollapsed;
+  const handleToggleHint = (missionId: string): void => {
+    setOpenHintIds((prev) => ({
+      ...prev,
+      [missionId]: !prev[missionId],
+    }));
+  };
   const handleToggleCollapsed = (): void => {
     if (onToggleCollapsed) {
       onToggleCollapsed();
@@ -333,6 +426,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                       : '#CBD5E1';
                   const barColor = isLowTime ? '#EF4444' : meta.stripe;
                   const isTracking = mission.status === 'MANUAL_TRACKING';
+                  const hasHint = Boolean(mission.assistantHint?.trim());
+                  const isHintOpen = Boolean(openHintIds[mission.id]);
                   const speechRole: SpeechQueueItem['speakerRole'] =
                     mission.urgency === 'CRITICAL' ? 'EMERGENCY' : 'STATION';
 
@@ -418,7 +513,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                               overflow: 'hidden',
                               textOverflow: 'ellipsis',
                               whiteSpace: 'nowrap',
-                              maxWidth: 140,
+                              maxWidth: 112,
                             }}
                             title={
                               stationDef
@@ -434,6 +529,36 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                           className="atos-mission-head-actions"
                           style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
                         >
+                          {!isTracking && hasHint && (
+                            <button
+                              type="button"
+                              className={`atos-mission-icon-btn atos-mission-hint-toggle-btn ${
+                                isHintOpen ? 'is-open' : ''
+                              }`}
+                              onClick={() => handleToggleHint(mission.id)}
+                              aria-expanded={isHintOpen}
+                              aria-label={isHintOpen ? 'ヒントを閉じる' : '判断のヒントを表示'}
+                              title={
+                                isHintOpen
+                                  ? '判断の視点を閉じる'
+                                  : '判断の視点（ヒント）を表示'
+                              }
+                              style={{
+                                padding: '2px 5px',
+                                borderRadius: 3,
+                                backgroundColor: isHintOpen ? '#0F2536' : '#0E151E',
+                                border: `1px solid ${isHintOpen ? '#38BDF8' : '#253244'}`,
+                                color: isHintOpen ? '#BAE6FD' : '#90A4B8',
+                                fontSize: 9.5,
+                                fontWeight: 700,
+                                lineHeight: 1.2,
+                                whiteSpace: 'nowrap',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              ヒント
+                            </button>
+                          )}
                           <button
                             type="button"
                             className={`atos-mission-icon-btn atos-mission-speak-btn ${
@@ -560,8 +685,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                         {mission.situationSummary}
                       </div>
 
-                      {/* Optional Assistant Hint */}
-                      {assistantEnabled && mission.assistantHint && (
+                      {/* Optional Spoiler-Free Assistant Hint (hidden by default; never shown in MANUAL_TRACKING) */}
+                      {!isTracking && hasHint && isHintOpen && (
                         <div
                           className="atos-mission-hint"
                           style={{
@@ -593,7 +718,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                               lineHeight: '15px',
                             }}
                           >
-                            副指令長ヒント
+                            判断ヒント
                           </span>
                           <span className="atos-mission-hint-text" style={{ minWidth: 0 }}>
                             {mission.assistantHint}
@@ -601,39 +726,210 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                         </div>
                       )}
 
-                      {/* Choices or Manual Tracking Banner */}
+                      {/* Choices or Live Manual Tracking Checklist */}
                       {isTracking ? (
-                        <div
-                          className="atos-mission-tracking-banner"
-                          role="status"
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 6,
-                            padding: '6px 8px',
-                            borderRadius: 3,
-                            backgroundColor: '#0F2536',
-                            border: '1px solid #1E5A82',
-                            borderLeft: '2px solid #38BDF8',
-                            color: '#BAE6FD',
-                            fontSize: 10.5,
-                            fontWeight: 700,
-                            lineHeight: 1.35,
-                          }}
-                        >
-                          <span
-                            className="atos-mission-tracking-dot"
-                            aria-hidden="true"
-                            style={{
-                              width: 6,
-                              height: 6,
-                              borderRadius: '50%',
-                              backgroundColor: '#38BDF8',
-                              flexShrink: 0,
-                            }}
-                          />
-                          <span>手動対応追跡中：対象へ直接指令を実行するとボーナス獲得！</span>
-                        </div>
+                        (() => {
+                          const steps = mission.manualSteps ?? [];
+                          const totalSteps = steps.length;
+                          const doneSteps = steps.filter((s) => s.completed).length;
+                          const allDone = totalSteps > 0 && doneSteps === totalSteps;
+
+                          return (
+                            <div
+                              className="atos-mission-tracking-panel"
+                              style={{ display: 'flex', flexDirection: 'column', gap: 5 }}
+                            >
+                              <div
+                                className="atos-mission-tracking-banner"
+                                role="status"
+                                style={{
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  justifyContent: 'space-between',
+                                  gap: 6,
+                                  padding: '5px 8px',
+                                  borderRadius: 3,
+                                  backgroundColor: allDone ? '#0D241C' : '#0F2536',
+                                  border: `1px solid ${allDone ? '#1E5C45' : '#1E5A82'}`,
+                                  borderLeft: `2px solid ${allDone ? '#34D399' : '#38BDF8'}`,
+                                  color: allDone ? '#A7F3D0' : '#BAE6FD',
+                                  fontSize: 10.5,
+                                  fontWeight: 700,
+                                  lineHeight: 1.35,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                    minWidth: 0,
+                                  }}
+                                >
+                                  <span
+                                    className="atos-mission-tracking-dot"
+                                    aria-hidden="true"
+                                    style={{
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: '50%',
+                                      backgroundColor: allDone ? '#34D399' : '#38BDF8',
+                                      flexShrink: 0,
+                                    }}
+                                  />
+                                  <span>
+                                    {totalSteps > 0
+                                      ? '手動対応チェックリスト'
+                                      : '手動対応追跡中：対象へ直接指令を実行'}
+                                  </span>
+                                </div>
+                                {totalSteps > 0 && (
+                                  <span
+                                    className="atos-mission-progress-badge"
+                                    style={{
+                                      padding: '1px 5px',
+                                      borderRadius: 2,
+                                      backgroundColor: allDone ? '#0B1A14' : '#0B1824',
+                                      border: `1px solid ${allDone ? '#2A7A5B' : '#25648D'}`,
+                                      color: allDone ? '#6EE7B7' : '#BAE6FD',
+                                      fontSize: 9.5,
+                                      fontWeight: 700,
+                                      fontFamily: FONT_MONO,
+                                      fontVariantNumeric: 'tabular-nums',
+                                      whiteSpace: 'nowrap',
+                                      flexShrink: 0,
+                                    }}
+                                  >
+                                    達成 {doneSteps}/{totalSteps}
+                                  </span>
+                                )}
+                              </div>
+
+                              {totalSteps > 0 && (
+                                <ul
+                                  className="atos-mission-checklist"
+                                  style={{
+                                    listStyle: 'none',
+                                    margin: 0,
+                                    padding: 0,
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    gap: 3,
+                                  }}
+                                >
+                                  {steps.map((step) => {
+                                    const targetStationId =
+                                      step.focusStationId ?? mission.stationId;
+                                    const targetStation = targetStationId
+                                      ? STATIONS[targetStationId]
+                                      : undefined;
+
+                                    return (
+                                      <li
+                                        key={step.id}
+                                        className={`atos-mission-step-row ${
+                                          step.completed ? 'is-completed' : 'is-pending'
+                                        }`}
+                                        aria-label={`${step.completed ? '達成済み' : '未達成'}: ${
+                                          step.label
+                                        }`}
+                                        style={{
+                                          display: 'flex',
+                                          alignItems: 'flex-start',
+                                          justifyContent: 'space-between',
+                                          gap: 6,
+                                          padding: '4px 6px',
+                                          borderRadius: 3,
+                                          backgroundColor: step.completed
+                                            ? '#0C141C'
+                                            : '#0E151E',
+                                          border: `1px solid ${
+                                            step.completed ? '#1A2F28' : '#253244'
+                                          }`,
+                                        }}
+                                      >
+                                        <div
+                                          style={{
+                                            display: 'flex',
+                                            alignItems: 'flex-start',
+                                            gap: 5,
+                                            minWidth: 0,
+                                            flex: '1 1 auto',
+                                          }}
+                                        >
+                                          <span
+                                            className="atos-mission-step-check"
+                                            aria-hidden="true"
+                                            style={{
+                                              color: step.completed
+                                                ? '#34D399'
+                                                : '#94A3B8',
+                                              fontSize: 11,
+                                              lineHeight: 1.3,
+                                              flexShrink: 0,
+                                            }}
+                                          >
+                                            {step.completed ? '☑' : '☐'}
+                                          </span>
+                                          <span
+                                            className="atos-mission-step-label"
+                                            style={{
+                                              fontSize: 10,
+                                              lineHeight: 1.35,
+                                              color: step.completed
+                                                ? '#94A3B8'
+                                                : '#F8FAFC',
+                                              textDecoration: step.completed
+                                                ? 'line-through'
+                                                : 'none',
+                                              minWidth: 0,
+                                              wordBreak: 'break-word',
+                                            }}
+                                          >
+                                            {step.label}
+                                          </span>
+                                        </div>
+                                        {targetStationId && (
+                                          <button
+                                            type="button"
+                                            className="atos-mission-icon-btn atos-mission-step-focus-btn"
+                                            onClick={() => onFocusStation(targetStationId)}
+                                            title={
+                                              targetStation
+                                                ? `${targetStation.nameJa}駅へ移動`
+                                                : '対象駅へ移動'
+                                            }
+                                            style={{
+                                              padding: '1px 5px',
+                                              borderRadius: 2,
+                                              backgroundColor: step.completed
+                                                ? '#0B1016'
+                                                : '#0F2536',
+                                              border: `1px solid ${
+                                                step.completed ? '#253244' : '#1E5A82'
+                                              }`,
+                                              color: step.completed
+                                                ? '#65798D'
+                                                : '#BAE6FD',
+                                              fontSize: 9.5,
+                                              fontWeight: 700,
+                                              lineHeight: 1.3,
+                                              whiteSpace: 'nowrap',
+                                              flexShrink: 0,
+                                              cursor: 'pointer',
+                                            }}
+                                          >
+                                            移動
+                                          </button>
+                                        )}
+                                      </li>
+                                    );
+                                  })}
+                                </ul>
+                              )}
+                            </div>
+                          );
+                        })()
                       ) : (
                         <div
                           className="atos-mission-choices"
@@ -704,25 +1000,52 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                             }
 
                             const trustText = formatTrustDelta(choice.trustDelta);
+                            const depotStatuses = getChoiceDepotStatuses(
+                              choice.commands,
+                              depots,
+                            );
+                            const isDepleted = depotStatuses.some(
+                              (s) => s.tone === 'DEPLETED',
+                            );
+                            const isCooling =
+                              !isDepleted &&
+                              depotStatuses.some((s) => s.tone === 'COOLING');
+                            const statusTooltipNotes = depotStatuses
+                              .filter((s) => s.tone !== 'READY')
+                              .map((s) => s.tooltip);
+                            const buttonTitle = [choice.description, ...statusTooltipNotes]
+                              .filter(Boolean)
+                              .join('\n');
+
                             return (
                               <button
                                 key={choice.id}
                                 type="button"
-                                className="atos-mission-choice-btn"
+                                className={`atos-mission-choice-btn${
+                                  isDepleted
+                                    ? ' is-depot-depleted'
+                                    : isCooling
+                                      ? ' is-depot-cooling'
+                                      : ''
+                                }`}
                                 onClick={() => onSelectChoice(mission.id, choice.id)}
-                                title={choice.description}
+                                aria-disabled={isDepleted || undefined}
+                                title={buttonTitle || undefined}
                                 style={{
                                   display: 'flex',
                                   flexDirection: 'column',
                                   alignItems: 'stretch',
-                                  gap: 2,
+                                  gap: 3,
                                   width: '100%',
                                   padding: '5px 8px',
                                   borderRadius: 3,
                                   backgroundColor: '#0E151E',
-                                  border: '1px solid #253244',
+                                  border: `1px solid ${
+                                    isDepleted ? '#5C262B' : '#253244'
+                                  }`,
                                   color: '#E5ECF3',
                                   textAlign: 'left',
+                                  opacity: isDepleted ? 0.72 : 1,
                                   cursor: 'pointer',
                                 }}
                               >
@@ -735,73 +1058,101 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                                     gap: 6,
                                   }}
                                 >
-                                  <div
-                                    className="atos-mission-choice-title-wrap"
+                                  <span
+                                    className="atos-mission-choice-label"
                                     style={{
-                                      display: 'flex',
-                                      alignItems: 'center',
-                                      gap: 4,
+                                      fontSize: 11,
+                                      fontWeight: 700,
+                                      color: '#E5ECF3',
+                                      lineHeight: 1.25,
                                       minWidth: 0,
+                                      flex: '1 1 auto',
                                     }}
                                   >
-                                    <span
-                                      className="atos-mission-choice-label"
-                                      style={{
-                                        fontSize: 11,
-                                        fontWeight: 700,
-                                        color: '#E5ECF3',
-                                        lineHeight: 1.25,
-                                      }}
-                                    >
-                                      {choice.label}
-                                    </span>
-                                    <span
-                                      className="atos-mission-choice-tag"
-                                      style={{
-                                        padding: '0 4px',
-                                        borderRadius: 2,
-                                        backgroundColor: '#182230',
-                                        border: '1px solid #384A62',
-                                        color: '#CBD5E1',
-                                        fontSize: 9,
-                                        fontWeight: 700,
-                                        whiteSpace: 'nowrap',
-                                        flexShrink: 0,
-                                      }}
-                                    >
-                                      {choice.tag}
-                                    </span>
-                                  </div>
-                                  <div
-                                    className="atos-mission-choice-rewards"
+                                    {choice.label}
+                                  </span>
+                                  <span
+                                    className="atos-mission-choice-tag"
                                     style={{
-                                      display: 'inline-flex',
-                                      alignItems: 'center',
-                                      gap: 4,
-                                      fontFamily: FONT_MONO,
-                                      fontVariantNumeric: 'tabular-nums',
-                                      fontSize: 9.5,
+                                      padding: '0 4px',
+                                      borderRadius: 2,
+                                      backgroundColor: '#182230',
+                                      border: '1px solid #384A62',
+                                      color: '#CBD5E1',
+                                      fontSize: 9,
                                       fontWeight: 700,
                                       whiteSpace: 'nowrap',
                                       flexShrink: 0,
                                     }}
                                   >
-                                    <span style={{ color: '#6EE7B7' }}>
-                                      +{choice.rewardScore}pt
-                                    </span>
-                                    <span
-                                      style={{
-                                        color:
-                                          choice.trustDelta > 0
-                                            ? '#93C5FD'
-                                            : choice.trustDelta < 0
-                                              ? '#FCA5A5'
-                                              : '#90A4B8',
-                                      }}
-                                    >
-                                      {trustText}
-                                    </span>
-                                  </div>
+                                    {choice.tag}
+                                  </span>
+                                </div>
+                                <div
+                                  className="atos-mission-choice-rewards atos-mission-choice-metrics"
+                                  style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    flexWrap: 'wrap',
+                                    gap: 5,
+                                    fontFamily: FONT_MONO,
+                                    fontVariantNumeric: 'tabular-nums',
+                                    fontSize: 9.5,
+                                    fontWeight: 700,
+                                    lineHeight: 1.25,
+                                  }}
+                                >
+                                  <span
+                                    className="atos-mission-choice-score"
+                                    style={{ color: '#6EE7B7' }}
+                                  >
+                                    +{choice.rewardScore}pt
+                                  </span>
+                                  <span
+                                    className="atos-mission-choice-trust"
+                                    style={{
+                                      color:
+                                        choice.trustDelta > 0
+                                          ? '#93C5FD'
+                                          : choice.trustDelta < 0
+                                            ? '#FCA5A5'
+                                            : '#90A4B8',
+                                    }}
+                                  >
+                                    {trustText}
+                                  </span>
+                                  {typeof choice.crowdReliefPct === 'number' &&
+                                    choice.crowdReliefPct > 0 && (
+                                      <span
+                                        className="atos-mission-choice-crowd"
+                                        style={{ color: '#5EEAD4' }}
+                                      >
+                                        混雑 -{choice.crowdReliefPct}%
+                                      </span>
+                                    )}
+                                  {depotStatuses.map((ds) => {
+                                    const dsMeta = DEPOT_STATUS_META[ds.tone];
+                                    return (
+                                      <span
+                                        key={ds.depotId}
+                                        className={`atos-mission-depot-pill tone-${ds.tone.toLowerCase()}`}
+                                        title={ds.tooltip}
+                                        style={{
+                                          padding: '0 4px',
+                                          borderRadius: 2,
+                                          backgroundColor: dsMeta.bg,
+                                          border: `1px solid ${dsMeta.border}`,
+                                          color: dsMeta.color,
+                                          fontSize: 9,
+                                          fontWeight: 700,
+                                          lineHeight: '14px',
+                                          whiteSpace: 'nowrap',
+                                        }}
+                                      >
+                                        {ds.label}
+                                      </span>
+                                    );
+                                  })}
                                 </div>
                                 {choice.description && (
                                   <div

@@ -40,6 +40,9 @@ export interface TopCommandBarProps {
   voiceSettings?: VoiceSettingsView;
   onTogglePause: () => void;
   onSetSpeed: (mult: number) => void;
+  autoSlowdownEnabled?: boolean;
+  onToggleAutoSlowdown?: (enabled: boolean) => void;
+  onSkipToNextEvent?: () => void;
   onSetLighting: (override: LightingOverride) => void;
   onToggleMute: () => void;
   onSetVolume: (volume: number) => void;
@@ -90,6 +93,9 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   voiceSettings,
   onTogglePause,
   onSetSpeed,
+  autoSlowdownEnabled = true,
+  onToggleAutoSlowdown,
+  onSkipToNextEvent,
   onSetLighting,
   onToggleMute,
   onSetVolume,
@@ -164,9 +170,12 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         ? 'is-warn'
         : '';
 
-  const scenarioShortTitle = scenario
-    ? scenario.title.replace(/^【[^】]+】/, '')
+  const scenarioBadgeText = scenario
+    ? `${scenario.code} ${scenario.title}`
     : '全11路線 フリー運行';
+  const scenarioBadgeTooltip = scenario
+    ? `${scenario.code} ${scenario.title} — ${scenario.subtitle}`
+    : 'クリックしてシナリオ・フリーモードを切替';
 
   return (
     <div className="atos-topbar-wrap">
@@ -182,12 +191,12 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             type="button"
             className="atos-scenario-badge"
             onClick={onOpenScenarioModal}
-            title="クリックしてシナリオ・フリーモードを切替"
+            title={scenarioBadgeTooltip}
           >
             <span className={`atos-scenario-diff ${mode === 'FREE' ? 'is-free' : ''}`}>
               {mode === 'SCENARIO' ? scenario?.difficulty ?? '業務' : 'フリー'}
             </span>
-            <span className="atos-scenario-title-clip">{scenarioShortTitle}</span>
+            <span className="atos-scenario-title-clip">{scenarioBadgeText}</span>
           </button>
         </div>
 
@@ -237,6 +246,32 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                 {spd}x
               </button>
             ))}
+          </div>
+
+          <div className="atos-seg-group" role="group" aria-label="イベント進行支援">
+            <button
+              type="button"
+              className="atos-seg-btn atos-skip-btn"
+              onClick={() => onSkipToNextEvent?.()}
+              disabled={!onSkipToNextEvent}
+              title="次のイベントまで早送り (F)"
+            >
+              ⏭ 次事象
+            </button>
+            <button
+              type="button"
+              className={`atos-seg-btn atos-autoslow-btn ${autoSlowdownEnabled ? 'is-active' : ''}`}
+              aria-pressed={autoSlowdownEnabled}
+              onClick={() => onToggleAutoSlowdown?.(!autoSlowdownEnabled)}
+              disabled={!onToggleAutoSlowdown}
+              title="倍速時に要請・障害・規制が発生したら自動で1xへ減速"
+            >
+              <span
+                className={`atos-autoslow-dot ${autoSlowdownEnabled ? 'is-on' : ''}`}
+                aria-hidden="true"
+              />
+              自動減速
+            </button>
           </div>
         </div>
 

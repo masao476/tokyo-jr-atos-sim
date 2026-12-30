@@ -43,6 +43,8 @@ import type {
   ManualIncidentInput,
   RadioCategory,
   RadioLogEntry,
+  ScenarioBestRecord,
+  ScenarioGrade,
   SelectionState,
   SimulationSnapshot,
   SpeechQueueItem,
@@ -52,8 +54,59 @@ import type {
 
 type CenterViewMode = 'NETWORK' | 'LINE_STRIP' | 'INTERLOCKING' | 'SPLIT';
 type RightBottomTab = 'RADIO' | 'BOARD';
+type ToastTone = 'ok' | 'err' | 'warn' | 'info';
 
 const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
+const BEST_RECORDS_STORAGE_KEY = 'tokyo-atos-23-records-v1';
+
+const GRADE_RANK: Record<ScenarioGrade, number> = {
+  'S+': 6,
+  S: 5,
+  A: 4,
+  B: 3,
+  C: 2,
+  D: 1,
+};
+
+function loadBestRecords(): Record<string, ScenarioBestRecord> {
+  try {
+    const raw = window.localStorage.getItem(BEST_RECORDS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean: Record<string, ScenarioBestRecord> = {};
+    for (const [id, entry] of Object.entries(parsed as Record<string, unknown>)) {
+      if (!entry || typeof entry !== 'object') continue;
+      const rec = entry as Partial<ScenarioBestRecord>;
+      if (
+        typeof rec.scenarioId === 'string' &&
+        typeof rec.bestGrade === 'string' &&
+        rec.bestGrade in GRADE_RANK &&
+        typeof rec.bestScorePoints === 'number' &&
+        typeof rec.bestReliability === 'number'
+      ) {
+        clean[id] = {
+          scenarioId: rec.scenarioId,
+          bestGrade: rec.bestGrade as ScenarioGrade,
+          bestScorePoints: rec.bestScorePoints,
+          bestReliability: rec.bestReliability,
+          updatedAtIso: typeof rec.updatedAtIso === 'string' ? rec.updatedAtIso : '',
+        };
+      }
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+function saveBestRecords(records: Record<string, ScenarioBestRecord>): void {
+  try {
+    window.localStorage.setItem(BEST_RECORDS_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
 
 function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speakerRole'] {
   switch (category) {
@@ -110,11 +163,17 @@ export function App(): React.ReactElement {
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [assistantEnabled, setAssistantEnabled] = useState(true);
   const [missionCollapsed, setMissionCollapsed] = useState(false);
+  const [autoSlowdownEnabled, setAutoSlowdownEnabled] = useState(true);
+  const [bestRecords, setBestRecords] = useState<Record<string, ScenarioBestRecord>>(() =>
+    loadBestRecords(),
+  );
 
   const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [lastResult, setLastResult] = useState<DispatchResult | null>(null);
-  const [toast, setToast] = useState<{ result: DispatchResult; id: number } | null>(null);
+  const [toast, setToast] = useState<{ result: DispatchResult; id: number; tone: ToastTone } | null>(
+    null,
+  );
   const toastTimerRef = useRef<number | null>(null);
   const toastSeqRef = useRef(1);
 
@@ -138,6 +197,48 @@ export function App(): React.ReactElement {
     }
   }, [snapshot.speedMultiplier, soundSettings.muted]);
 
+  // Sync auto-slowdown preference to engine
+  useEffect(() => {
+    engineRef.current?.setAutoSlowdownEnabled(autoSlowdownEnabled);
+  }, [autoSlowdownEnabled]);
+
+  const recordBestIfImproved = useCallback((next: SimulationSnapshot) => {
+    if (
+      !next.scenarioCompleted ||
+      !next.scenarioResult ||
+      next.scenarioResult.failed ||
+      !next.scenario
+    ) {
+      return;
+    }
+    const res = next.scenarioResult;
+    const scenarioId = next.scenario.id;
+    setBestRecords((prev) => {
+      const existing = prev[scenarioId];
+      const improved =
+        !existing ||
+        GRADE_RANK[res.grade] > GRADE_RANK[existing.bestGrade] ||
+        (GRADE_RANK[res.grade] === GRADE_RANK[existing.bestGrade] &&
+          res.scorePoints > existing.bestScorePoints) ||
+        (GRADE_RANK[res.grade] === GRADE_RANK[existing.bestGrade] &&
+          res.scorePoints === existing.bestScorePoints &&
+          res.score > existing.bestReliability);
+      if (!improved) return prev;
+      const updated: Record<string, ScenarioBestRecord> = {
+        ...prev,
+        [scenarioId]: {
+          scenarioId,
+          bestGrade: res.grade,
+          bestScorePoints: res.scorePoints,
+          bestReliability: res.score,
+          updatedAtIso: new Date().toISOString(),
+        },
+      };
+      saveBestRecords(updated);
+      return updated;
+    });
+  }, []);
+
   const syncSnapshot = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -145,14 +246,18 @@ export function App(): React.ReactElement {
     setSnapshot(next);
     if (next.scenarioCompleted && next.scenarioResult && !resultShownRef.current) {
       resultShownRef.current = true;
+      recordBestIfImproved(next);
       setModalMode('SCENARIO_RESULT');
     }
-  }, []);
+  }, [recordBestIfImproved]);
 
-  const showToast = useCallback((result: DispatchResult) => {
-    setLastResult(result);
+  const showToast = useCallback((result: DispatchResult, toneOverride?: ToastTone) => {
+    const tone: ToastTone = toneOverride ?? (result.ok ? 'ok' : 'err');
+    if (tone === 'ok' || tone === 'err') {
+      setLastResult(result);
+    }
     toastSeqRef.current += 1;
-    setToast({ result, id: toastSeqRef.current });
+    setToast({ result, id: toastSeqRef.current, tone });
     if (toastTimerRef.current !== null) {
       window.clearTimeout(toastTimerRef.current);
     }
@@ -161,7 +266,7 @@ export function App(): React.ReactElement {
         setToast(null);
         toastTimerRef.current = null;
       },
-      result.ok ? 4000 : 5800,
+      tone === 'err' ? 5800 : 4200,
     );
   }, []);
 
@@ -229,6 +334,21 @@ export function App(): React.ReactElement {
       if (engine) {
         engine.tick(dtSec);
         drainAndPlayAudio();
+        const slowReason = engine.drainAutoSlowdownEvent();
+        if (slowReason) {
+          voiceRef.current?.setSpeedMultiplier(1);
+          showToast(
+            {
+              ok: true,
+              code: 'AUTO_SLOWDOWN',
+              message: `自動減速 (1x): ${slowReason}`,
+              soundCue: 'CLICK_OK',
+            },
+            'warn',
+          );
+          syncSnapshot();
+          accumUiMs = 0;
+        }
       }
 
       accumUiMs += dtMs;
@@ -240,7 +360,7 @@ export function App(): React.ReactElement {
 
     rafId = window.requestAnimationFrame(frame);
     return () => window.cancelAnimationFrame(rafId);
-  }, [drainAndPlayAudio, syncSnapshot]);
+  }, [drainAndPlayAudio, showToast, syncSnapshot]);
 
   const getFrame = useCallback(() => engineRef.current!.getLiveRenderFrame(), []);
 
@@ -301,6 +421,36 @@ export function App(): React.ReactElement {
     },
     [syncSnapshot],
   );
+
+  const handleToggleAutoSlowdown = useCallback((enabled: boolean) => {
+    setAutoSlowdownEnabled(enabled);
+    engineRef.current?.setAutoSlowdownEnabled(enabled);
+  }, []);
+
+  const handleSkipToNextEvent = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    soundRef.current?.unlock();
+    const { jumpedSec, reason } = engine.skipToNextEvent();
+    voiceRef.current?.setSpeedMultiplier(engine.getSnapshot().speedMultiplier);
+    drainAndPlayAudio();
+    syncSnapshot();
+    const isEnded = reason.includes('終了しています');
+    const noNewEvent = reason.includes('新規イベントなし');
+    showToast(
+      {
+        ok: true,
+        code: noNewEvent ? 'SKIP_NO_EVENT' : 'SKIP_EVENT',
+        message: isEnded
+          ? reason
+          : noNewEvent
+            ? 'この先に新規イベントはありません'
+            : `早送り完了 (+${jumpedSec}s): ${reason}`,
+        soundCue: 'CLICK_OK',
+      },
+      'info',
+    );
+  }, [drainAndPlayAudio, showToast, syncSnapshot]);
 
   const handleSetLighting = useCallback(
     (override: LightingOverride) => {
@@ -493,6 +643,7 @@ export function App(): React.ReactElement {
     (stationId: string) => {
       setSelectedStationId(stationId);
       setCenterMode((prev) => (prev === 'SPLIT' ? 'SPLIT' : 'INTERLOCKING'));
+      setMissionCollapsed(true);
     },
     [],
   );
@@ -621,10 +772,18 @@ export function App(): React.ReactElement {
       } else if (lower === 'l') {
         setCenterMode('LINE_STRIP');
         if (selectedLineId === 'ALL') setSelectedLineId('JY');
+      } else if (lower === 'f') {
+        e.preventDefault();
+        handleSkipToNextEvent();
       } else if (lower === 'i') {
         setCenterMode('INTERLOCKING');
+        setMissionCollapsed(true);
       } else if (lower === 'd') {
-        setCenterMode((prev) => (prev === 'SPLIT' ? 'NETWORK' : 'SPLIT'));
+        setCenterMode((prev) => {
+          const next = prev === 'SPLIT' ? 'NETWORK' : 'SPLIT';
+          if (next === 'SPLIT') setMissionCollapsed(true);
+          return next;
+        });
       } else if (lower === 's') {
         setRightCollapsed(false);
         setRightBottomTab((prev) => (prev === 'RADIO' ? 'BOARD' : 'RADIO'));
@@ -635,6 +794,7 @@ export function App(): React.ReactElement {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     handleSetSpeed,
+    handleSkipToNextEvent,
     handleTogglePause,
     modalMode,
     selectedLineId,
@@ -690,6 +850,9 @@ export function App(): React.ReactElement {
         voiceSettings={voiceSettings}
         onTogglePause={handleTogglePause}
         onSetSpeed={handleSetSpeed}
+        autoSlowdownEnabled={autoSlowdownEnabled}
+        onToggleAutoSlowdown={handleToggleAutoSlowdown}
+        onSkipToNextEvent={handleSkipToNextEvent}
         onSetLighting={handleSetLighting}
         onToggleMute={handleToggleMute}
         onSetVolume={handleSetVolume}
@@ -752,14 +915,20 @@ export function App(): React.ReactElement {
               <button
                 type="button"
                 className={`atos-view-tab ${centerMode === 'INTERLOCKING' ? 'is-active' : ''}`}
-                onClick={() => setCenterMode('INTERLOCKING')}
+                onClick={() => {
+                  setCenterMode('INTERLOCKING');
+                  setMissionCollapsed(true);
+                }}
               >
                 電子連動盤 <span className="atos-kbd">I</span>
               </button>
               <button
                 type="button"
                 className={`atos-view-tab ${centerMode === 'SPLIT' ? 'is-active' : ''}`}
-                onClick={() => setCenterMode('SPLIT')}
+                onClick={() => {
+                  setCenterMode('SPLIT');
+                  setMissionCollapsed(true);
+                }}
               >
                 分割表示 <span className="atos-kbd">D</span>
               </button>
@@ -864,8 +1033,9 @@ export function App(): React.ReactElement {
               onFocusStation={handleFocusStation}
               onSpeakText={handleSpeakText}
               voiceEnabled={voiceSettings.enabled && !soundSettings.muted}
-              collapsed={centerMode === 'INTERLOCKING' ? true : missionCollapsed}
-              hideNavBar={centerMode === 'INTERLOCKING'}
+              depots={snapshot.depots}
+              collapsed={missionCollapsed}
+              hideNavBar={centerMode === 'INTERLOCKING' || centerMode === 'SPLIT'}
               onToggleCollapsed={() => setMissionCollapsed((prev) => !prev)}
             />
           </div>
@@ -881,6 +1051,7 @@ export function App(): React.ReactElement {
                 blocks={snapshot.blocks}
                 stationLayouts={snapshot.stationLayouts}
                 stationHeld={snapshot.stationHeld}
+                scopedStationHolds={snapshot.scopedStationHolds}
                 throughServices={snapshot.throughServices}
                 depots={snapshot.depots}
                 junctionPriority={snapshot.junctionPriority}
@@ -958,6 +1129,7 @@ export function App(): React.ReactElement {
         currentScenarioId={snapshot.scenario?.id ?? null}
         scenarioResult={snapshot.scenarioResult}
         currentWeather={snapshot.weather}
+        bestRecords={bestRecords}
         onClose={() => setModalMode(null)}
         onSelectScenario={handleSelectScenario}
         onStartFreeMode={handleStartFreeMode}
@@ -967,16 +1139,28 @@ export function App(): React.ReactElement {
 
       <TutorialOverlay open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
 
-      {/* Dispatch Feedback Toast */}
+      {/* Dispatch Feedback Toast (Top-Center to keep bottom nav & interlocking buttons unobstructed) */}
       {toast && (
-        <div className="atos-toast-container">
+        <div
+          className={`atos-toast-container${
+            snapshot.activeAlertText || snapshot.incidents.some((inc) => inc.active && !inc.resolved)
+              ? ' has-ticker'
+              : ''
+          }`}
+        >
           <div
-            className={`atos-toast ${toast.result.ok ? 'is-ok' : 'is-err'}`}
+            className={`atos-toast is-${toast.tone}`}
             role="status"
             aria-live="polite"
           >
             <span className="atos-toast-status">
-              {toast.result.ok ? '✓ 指令完了' : '✕ 連動拒否'}
+              {toast.tone === 'ok'
+                ? '✓ 指令完了'
+                : toast.tone === 'err'
+                  ? '✕ 連動拒否'
+                  : toast.tone === 'warn'
+                    ? '⚠ 速度制御'
+                    : '⏭ 早送り'}
             </span>
             <span className="atos-toast-msg">{toast.result.message}</span>
             <button

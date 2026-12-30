@@ -2,7 +2,7 @@
  * TOKYO ATOS-23 — Dispatch Mission & Assistant Advice System (src/sim/missions.ts)
  *
  * シナリオ内スクリプト指令要請・主要ハブ混雑緊急要請の生成、制限時間管理、
- * 選択肢実行（車両基地フォールバック含む）、手動対応モードと手動指令マッチング、
+ * 選択肢実行（車両基地ハード制約含む）、手動対応モードと manualSteps チェックリスト追跡、
  * コンボスコア計算、および初心者向け状況別アドバイス生成を純粋 TypeScript で実装する。
  *
  * NOTE: ZERO DOM / React / window / AudioContext imports.
@@ -11,7 +11,6 @@
 import type {
   AudioEvent,
   DepotDef,
-  DepotId,
   DirectionId,
   DispatchCommand,
   DispatchMission,
@@ -19,6 +18,7 @@ import type {
   IncidentState,
   KpiSnapshot,
   LineId,
+  ManualMissionStep,
   MissionChoice,
   MissionKind,
   MissionUrgency,
@@ -86,6 +86,9 @@ export const MANUAL_MODE_EXTRA_TIME_SEC = 30;
 /** 手動指令マッチング成功時のプロボーナススコア */
 export const MANUAL_RESOLUTION_BONUS_SCORE = 150;
 
+/** 手動手順（manualSteps）1工程達成ごとの部分スコア */
+export const MANUAL_STEP_PROGRESS_SCORE = 40;
+
 /** コンボ1段あたりの報酬スコア加算率 */
 export const COMBO_SCORE_STEP = 0.2;
 
@@ -95,14 +98,14 @@ export const EXPIRED_CROWD_SPIKE_PCT = 14;
 
 /** 動的混雑緊急要請の選択肢パラメータ */
 export const DYNAMIC_CROWD_MISSION_REWARDS = {
-  EXTRA_DISPATCH_SCORE: 260,
-  EXTRA_DISPATCH_TRUST: 6,
-  EXTRA_DISPATCH_RELIEF_PCT: 22,
-  GUIDE_SCORE: 160,
-  GUIDE_TRUST: 3,
-  GUIDE_RELIEF_PCT: 18,
-  MANUAL_SCORE: 320,
-  MANUAL_TRUST: 8,
+  EXTRA_DISPATCH_SCORE: 210,
+  EXTRA_DISPATCH_TRUST: 5,
+  EXTRA_DISPATCH_RELIEF_PCT: 24,
+  GUIDE_SCORE: 180,
+  GUIDE_TRUST: 7,
+  GUIDE_RELIEF_PCT: 14,
+  MANUAL_SCORE: 300,
+  MANUAL_TRUST: 9,
 } as const;
 
 const POPUP_DURATION_REAL_SEC = 3.2;
@@ -169,11 +172,11 @@ function findNearestDepotForStation(
       distanceSq(coords.x, coords.y, a.x, a.y) - distanceSq(coords.x, coords.y, b.x, b.y)
   );
 
-  // 1) 予備編成あり かつ 対象路線対応の最寄り基地
+  // 1) 予備編成あり・クールダウン完了 かつ 対象路線対応の最寄り基地
   if (network) {
     for (const depot of sortedDepots) {
       const runtime = network.depots[depot.id];
-      if (!runtime || runtime.spareCount <= 0) continue;
+      if (!runtime || runtime.spareCount <= 0 || runtime.cooldownRemainingSec > 0) continue;
       const lineId = depot.supportedLines.find((id) => lineSet.has(id));
       if (lineId) {
         return { depot, lineId };
@@ -181,7 +184,7 @@ function findNearestDepotForStation(
     }
   }
 
-  // 2) network未指定または予備切れ時のフォールバック候補（最寄りの路線対応基地）
+  // 2) network未指定または全基地出区不可時でも対象路線の最寄り基地を紐付ける（サイレント無料化を防止）
   for (const depot of sortedDepots) {
     const lineId = depot.supportedLines.find((id) => lineSet.has(id));
     if (lineId) {
@@ -192,47 +195,28 @@ function findNearestDepotForStation(
   return null;
 }
 
-function findFallbackDepotForCommand(
-  excludedDepotId: DepotId,
-  stationId: string,
-  preferredLineId: LineId,
-  network: TrackNetwork
-): { depot: DepotDef; lineId: LineId } | null {
-  const coords = getStationCoords(stationId);
-  const sortedDepots = [...DEPOT_LIST]
-    .filter((d) => d.id !== excludedDepotId)
-    .sort(
-      (a, b) =>
-        distanceSq(coords.x, coords.y, a.x, a.y) - distanceSq(coords.x, coords.y, b.x, b.y)
-    );
-
-  // まず同一路線で予備ありの最寄り基地
-  for (const depot of sortedDepots) {
-    const runtime = network.depots[depot.id];
-    if (!runtime || runtime.spareCount <= 0) continue;
-    if (depot.supportedLines.includes(preferredLineId)) {
-      return { depot, lineId: preferredLineId };
-    }
-  }
-
-  // 次に対象駅へ乗り入れる別路線で予備ありの最寄り基地
-  const stationLines = new Set<LineId>(getLinesServingStation(stationId));
-  for (const depot of sortedDepots) {
-    const runtime = network.depots[depot.id];
-    if (!runtime || runtime.spareCount <= 0) continue;
-    const altLine = depot.supportedLines.find((id) => stationLines.has(id));
-    if (altLine) {
-      return { depot, lineId: altLine };
-    }
-  }
-
-  return null;
-}
-
 function cloneChoice(choice: MissionChoice): MissionChoice {
   return {
     ...choice,
     commands: choice.commands.map((cmd) => ({ ...cmd })),
+  };
+}
+
+function cloneManualStep(step: ManualMissionStep): ManualMissionStep {
+  return {
+    ...step,
+    commandTypes: [...step.commandTypes],
+  };
+}
+
+function cloneMission(mission: DispatchMission): DispatchMission {
+  return {
+    ...mission,
+    choices: mission.choices.map(cloneChoice),
+    manualMatchCommands: mission.manualMatchCommands
+      ? [...mission.manualMatchCommands]
+      : undefined,
+    manualSteps: mission.manualSteps?.map(cloneManualStep),
   };
 }
 
@@ -275,7 +259,90 @@ const THROUGH_SERVICE_STATIONS: Record<ThroughServiceKey, string[]> = {
   KEIHIN_RAPID_SUSPEND: ['akabane', 'higashi-jujo', 'ueno', 'tokyo', 'shinagawa', 'kamata'],
 };
 
-function doesCommandMatchMission(cmd: DispatchCommand, mission: DispatchMission): boolean {
+function doesTrainMatchMission(
+  trainId: string,
+  mission: DispatchMission,
+  trainsById?: Record<string, TrainState>
+): boolean {
+  if (!trainsById) return false;
+  const train = trainsById[trainId];
+  if (!train) return false;
+  if (mission.lineId !== null && train.lineId === mission.lineId) return true;
+  return train.currentStationId === mission.stationId || train.nextStationId === mission.stationId;
+}
+
+function doesCommandMatchManualStep(
+  cmd: DispatchCommand,
+  step: ManualMissionStep,
+  trainsById?: Record<string, TrainState>
+): boolean {
+  if (!step.commandTypes.includes(cmd.type)) {
+    return false;
+  }
+
+  const trainId = 'trainId' in cmd && typeof cmd.trainId === 'string' ? cmd.trainId : undefined;
+  const train = trainId ? trainsById?.[trainId] : undefined;
+
+  if (step.targetStationId) {
+    const target = step.targetStationId;
+    const directStationMatch =
+      ('stationId' in cmd && cmd.stationId === target) ||
+      ('fromStationId' in cmd && cmd.fromStationId === target) ||
+      ('toStationId' in cmd && cmd.toStationId === target) ||
+      ('turnStationId' in cmd && cmd.turnStationId === target);
+    const trainStationMatch =
+      train !== undefined &&
+      (train.currentStationId === target || train.nextStationId === target);
+    const dispatchExtraStationMatch =
+      cmd.type === 'DISPATCH_EXTRA' && LINES[cmd.lineId].stations.includes(target);
+    const throughServiceStationMatch =
+      cmd.type === 'SET_THROUGH_SERVICE' && THROUGH_SERVICE_STATIONS[cmd.key].includes(target);
+
+    if (
+      !directStationMatch &&
+      !trainStationMatch &&
+      !dispatchExtraStationMatch &&
+      !throughServiceStationMatch
+    ) {
+      return false;
+    }
+  }
+
+  if (step.targetLineId) {
+    const targetLine = step.targetLineId;
+    const directLineMatch = 'lineId' in cmd && cmd.lineId === targetLine;
+    const trainLineMatch = train !== undefined && train.lineId === targetLine;
+    const throughServiceLineMatch =
+      cmd.type === 'SET_THROUGH_SERVICE' && THROUGH_SERVICE_LINES[cmd.key].includes(targetLine);
+    if (!directLineMatch && !trainLineMatch && !throughServiceLineMatch) {
+      return false;
+    }
+  }
+
+  if (step.targetDirection) {
+    const targetDirection = step.targetDirection;
+    const directDirectionMatch = 'direction' in cmd && cmd.direction === targetDirection;
+    const trainDirectionMatch = train !== undefined && train.direction === targetDirection;
+    if (!directDirectionMatch && !trainDirectionMatch) {
+      return false;
+    }
+  }
+
+  if (step.requireCaution25) {
+    const caution25 = (cmd as { caution25?: boolean }).caution25 === true;
+    if (!caution25) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+function doesCommandMatchMission(
+  cmd: DispatchCommand,
+  mission: DispatchMission,
+  trainsById?: Record<string, TrainState>
+): boolean {
   if (!mission.manualMatchCommands || !mission.manualMatchCommands.includes(cmd.type)) {
     return false;
   }
@@ -319,8 +386,7 @@ function doesCommandMatchMission(cmd: DispatchCommand, mission: DispatchMission)
     case 'RESUME_TRAIN':
     case 'SET_OVERTAKE':
     case 'CANCEL_TRAIN':
-      // DispatchMission は個別列車IDを保持しないため、許可コマンド指定がある対象ミッションを一致扱い
-      return true;
+      return doesTrainMatchMission(cmd.trainId, mission, trainsById);
   }
 }
 
@@ -363,11 +429,11 @@ export class MissionManager {
   }
 
   getMissions(): DispatchMission[] {
-    return this.missions.map((m) => ({ ...m }));
+    return this.missions.map(cloneMission);
   }
 
   getActiveMissions(): DispatchMission[] {
-    return this.getActiveMissionRefs().map((m) => ({ ...m }));
+    return this.getActiveMissionRefs().map(cloneMission);
   }
 
   getStats(): { resolved: number; expired: number; totalTriggered: number } {
@@ -478,6 +544,10 @@ export class MissionManager {
         selectedChoiceId: null,
         choices: def.choices.map(cloneChoice),
         manualMatchCommands: def.manualMatchCommands ? [...def.manualMatchCommands] : undefined,
+        manualSteps: def.manualSteps?.map((step) => ({
+          ...cloneManualStep(step),
+          completed: false,
+        })),
       };
 
       this.missions.push(mission);
@@ -569,10 +639,12 @@ export class MissionManager {
     const primaryLine: LineId | null = stationLines[0] ?? null;
 
     const depotMatch = findNearestDepotForStation(stationId, stationLines, network);
-    const hasSpare =
-      depotMatch && network
-        ? (network.depots[depotMatch.depot.id]?.spareCount ?? 0) > 0
-        : Boolean(depotMatch);
+    const depotRuntime = depotMatch && network ? network.depots[depotMatch.depot.id] : undefined;
+    const depotReady = depotMatch
+      ? network
+        ? Boolean(depotRuntime && depotRuntime.spareCount > 0 && depotRuntime.cooldownRemainingSec <= 0)
+        : true
+      : false;
 
     const relatedIncident = activeIncidents.find(
       (inc) =>
@@ -599,29 +671,29 @@ export class MissionManager {
     const urgency: MissionUrgency =
       roundedPct >= 95 ? 'CRITICAL' : roundedPct >= 86 ? 'HIGH' : 'NORMAL';
 
-    const extraCommands: DispatchCommand[] =
-      depotMatch && hasSpare
-        ? [
-            {
-              type: 'DISPATCH_EXTRA',
-              depotId: depotMatch.depot.id,
-              lineId: depotMatch.lineId,
-              direction: getMissionPrimaryDirection(depotMatch.lineId),
-              trainType: 'LOCAL',
-            },
-          ]
-        : [];
+    const extraCommands: DispatchCommand[] = depotMatch
+      ? [
+          {
+            type: 'DISPATCH_EXTRA',
+            depotId: depotMatch.depot.id,
+            lineId: depotMatch.lineId,
+            direction: getMissionPrimaryDirection(depotMatch.lineId),
+            trainType: 'LOCAL',
+          },
+        ]
+      : [];
 
-    const extraDescription =
-      depotMatch && hasSpare
-        ? `${depotMatch.depot.nameJa}から${LINES[depotMatch.lineId].shortName}線の臨時列車を出区し、混雑率を大幅に緩和します。`
-        : '予備編成が不足しているため、駅係員誘導・乗降整理による緊急混雑緩和を実施します。';
+    const extraDescription = depotMatch
+      ? depotReady
+        ? `${depotMatch.depot.nameJa}から${LINES[depotMatch.lineId].shortName}線の臨時列車を1本出区し、予備編成を消費して混雑率を大幅に緩和します。`
+        : `${depotMatch.depot.nameJa}は現在予備編成不足または出区準備中です。出区可能になるまで待機するか、駅係員増員・整理誘導または手動対応を選択してください。`
+      : '対象路線に対応する車両基地がありません。駅係員増員・整理誘導または手動対応を選択してください。';
 
     const choices: MissionChoice[] = [
       {
         id: 'extra-dispatch',
-        label: '最寄り車両基地から臨時特発を出区',
-        tag: '臨時特発',
+        label: '臨時特発を緊急出区',
+        tag: '予備-1 / 混雑大幅減',
         description: extraDescription,
         commands: extraCommands,
         rewardScore: DYNAMIC_CROWD_MISSION_REWARDS.EXTRA_DISPATCH_SCORE,
@@ -630,10 +702,10 @@ export class MissionManager {
       },
       {
         id: 'crowd-guidance',
-        label: '運転整理・入場誘導で混雑緩和',
-        tag: '誘導緩和',
+        label: '駅係員増員・整理誘導',
+        tag: '予備温存 / 信頼重視',
         description:
-          'ホーム係員を増員して乗車誘導を行い、軽微なコストで混雑率を素早く引き下げます。',
+          '車両基地の予備編成を温存し、ホーム係員増員と乗車整理で信頼を維持しつつ混雑を緩和します（緩和幅は臨時特発より控えめ）。',
         commands: [],
         rewardScore: DYNAMIC_CROWD_MISSION_REWARDS.GUIDE_SCORE,
         trustDelta: DYNAMIC_CROWD_MISSION_REWARDS.GUIDE_TRUST,
@@ -642,9 +714,9 @@ export class MissionManager {
       {
         id: 'manual-mode',
         label: '手動で対応する',
-        tag: '手動対応',
+        tag: '手動ボーナス',
         description:
-          '制限時間を30秒延長し、自ら臨時出区・抑止解除・折り返し等の指令を出して解決すると高報酬を得られます。',
+          '制限時間を30秒延長し、自ら臨時出区・抑止解除・番線変更等の指令を出して解決すると高報酬を得られます。',
         isManualMode: true,
         commands: [],
         rewardScore: DYNAMIC_CROWD_MISSION_REWARDS.MANUAL_SCORE,
@@ -670,6 +742,16 @@ export class MissionManager {
       selectedChoiceId: null,
       choices,
       manualMatchCommands: [...DYNAMIC_CROWD_MANUAL_COMMANDS],
+      manualSteps: [
+        {
+          id: 'crowd-relief-step-1',
+          label: `${stationLabel}付近で臨時出区または抑止解除・番線変更を行う`,
+          commandTypes: ['DISPATCH_EXTRA', 'RESUME_STATION', 'CHANGE_PLATFORM', 'SHORT_TURN'],
+          targetStationId: stationId,
+          focusStationId: stationId,
+          completed: false,
+        },
+      ],
     };
   }
 
@@ -768,41 +850,48 @@ export class MissionManager {
       };
     }
 
+    const depotUnavailableResult: MissionResolveResult = {
+      ok: false,
+      code: 'DEPOT_UNAVAILABLE',
+      message:
+        '指定基地に待機可能な予備編成がないか出区準備中です。別の選択肢か待機後に実行してください。',
+      scoreDelta: 0,
+      trustDelta: 0,
+      comboAfter: comboBefore,
+      audioCue: 'BLOCK_REJECT',
+      popups: [],
+      crowdReliefs: [],
+    };
+
+    // 動的混雑要請の臨時特発で対応基地自体が存在しない場合もサイレント完了させない
+    if (
+      mission.kind === 'CROWD_RELIEF' &&
+      choice.id === 'extra-dispatch' &&
+      !choice.commands.some((c) => c.type === 'DISPATCH_EXTRA')
+    ) {
+      return depotUnavailableResult;
+    }
+
+    // DISPATCH_EXTRA を含む選択肢は、他コマンドを実行する前に全基地の予備・クールダウンを検証
+    for (const cmd of choice.commands) {
+      if (cmd.type === 'DISPATCH_EXTRA') {
+        const depotRuntime = network.depots[cmd.depotId];
+        if (!depotRuntime || depotRuntime.spareCount <= 0 || depotRuntime.cooldownRemainingSec > 0) {
+          return depotUnavailableResult;
+        }
+      }
+    }
+
     const notes: string[] = [];
     const crowdReliefs: Array<{ stationId: string; pct: number }> = [];
 
     for (const cmd of choice.commands) {
       if (cmd.type === 'DISPATCH_EXTRA') {
-        const depotRuntime = network.depots[cmd.depotId];
-        if (depotRuntime && depotRuntime.spareCount > 0) {
-          const res = dispatchFn(cmd);
-          if (res.ok) {
-            notes.push(res.message);
-            continue;
-          }
+        const res = dispatchFn(cmd);
+        if (!res.ok) {
+          return depotUnavailableResult;
         }
-
-        // 予備切れ・出区失敗時は最寄りの代替基地を自動探索
-        const fallback = findFallbackDepotForCommand(
-          cmd.depotId,
-          mission.stationId,
-          cmd.lineId,
-          network
-        );
-        if (fallback) {
-          const fallbackRes = dispatchFn({
-            ...cmd,
-            depotId: fallback.depot.id,
-            lineId: fallback.lineId,
-          });
-          if (fallbackRes.ok) {
-            notes.push(`代替基地（${fallback.depot.nameJa}）から臨時列車を出区しました。`);
-            continue;
-          }
-        }
-
-        // 全基地が空でもミッション自体はハード失敗にせず、誘導緩和メモで安全に完了
-        notes.push('予備編成不足のため臨時出区を見送り、駅係員誘導による緊急緩和を実施しました。');
+        notes.push(res.message);
         continue;
       }
 
@@ -868,25 +957,12 @@ export class MissionManager {
     };
   }
 
-  /** 手動指令成功時に合致するアクティブミッションを検出し、プロボーナス付きで解決する */
-  onManualDispatch(
-    cmd: DispatchCommand,
-    result: DispatchResult,
+  private finalizeManualResolution(
+    matched: DispatchMission,
     simTimeSec: number,
-    comboBefore: number
-  ): MissionResolveResult | null {
-    if (!result.ok) return null;
-
-    // MANUAL_TRACKING 状態のミッションを優先的に照合
-    const orderedActive = this.getActiveMissionRefs().sort((a, b) => {
-      if (a.status === 'MANUAL_TRACKING' && b.status !== 'MANUAL_TRACKING') return -1;
-      if (a.status !== 'MANUAL_TRACKING' && b.status === 'MANUAL_TRACKING') return 1;
-      return a.remainingSec - b.remainingSec;
-    });
-
-    const matched = orderedActive.find((mission) => doesCommandMatchMission(cmd, mission));
-    if (!matched) return null;
-
+    comboBefore: number,
+    fromManualSteps: boolean
+  ): MissionResolveResult {
     const manualChoice = matched.choices.find((c) => c.isManualMode);
     const baseReward = manualChoice ? manualChoice.rewardScore : 200;
     const trustDelta = manualChoice ? manualChoice.trustDelta : 8;
@@ -895,7 +971,7 @@ export class MissionManager {
     const comboAfter = comboBefore + 1;
 
     matched.status = 'RESOLVED';
-    matched.outcomeText = '手動指令成功！';
+    matched.outcomeText = fromManualSteps ? '手動全手順達成！' : '手動指令成功！';
 
     const crowdReliefs: Array<{ stationId: string; pct: number }> =
       matched.kind === 'CROWD_RELIEF'
@@ -910,12 +986,13 @@ export class MissionManager {
     const stationLabel = formatStationLabel(matched.stationId);
     const coords = getStationCoords(matched.stationId);
 
+    const popupLabel = fromManualSteps ? '手動全手順達成！' : '手動指令成功！';
     const popups: ScorePopupEvent[] = [
       {
         id: this.nextId('popup'),
         x: coords.x,
         y: coords.y - 26,
-        text: `+${scoreDelta}pts 手動指令成功！`,
+        text: `+${scoreDelta}pts ${popupLabel}`,
         tone: 'GOOD',
         createdAtSimSec: simTimeSec,
         durationRealSec: POPUP_DURATION_REAL_SEC,
@@ -927,14 +1004,16 @@ export class MissionManager {
       category: 'MISSION',
       priority: 'HIGH',
       speakerRole: 'DISPATCH',
-      text: `手動指令成功。${stationLabel}の要請を解決しました。`,
+      text: fromManualSteps
+        ? `手動全手順達成。${stationLabel}の要請を解決しました。`
+        : `手動指令成功。${stationLabel}の要請を解決しました。`,
       simTimeSec,
     };
 
     return {
       ok: true,
       code: 'MANUAL_MISSION_RESOLVED',
-      message: `手動指令成功！${stationLabel}の要請（${matched.title}）を解決しました。`,
+      message: `${popupLabel}${stationLabel}の要請（${matched.title}）を解決しました。`,
       scoreDelta,
       trustDelta,
       comboAfter,
@@ -945,6 +1024,75 @@ export class MissionManager {
     };
   }
 
+  /** 手動指令成功時に合致するアクティブミッションのチェックリスト進行または解決を行う */
+  onManualDispatch(
+    cmd: DispatchCommand,
+    result: DispatchResult,
+    simTimeSec: number,
+    comboBefore: number,
+    trainsById?: Record<string, TrainState>
+  ): MissionResolveResult | null {
+    if (!result.ok) return null;
+
+    // MANUAL_TRACKING 状態のミッションを優先的に照合
+    const orderedActive = this.getActiveMissionRefs().sort((a, b) => {
+      if (a.status === 'MANUAL_TRACKING' && b.status !== 'MANUAL_TRACKING') return -1;
+      if (a.status !== 'MANUAL_TRACKING' && b.status === 'MANUAL_TRACKING') return 1;
+      return a.remainingSec - b.remainingSec;
+    });
+
+    for (const mission of orderedActive) {
+      if (mission.manualSteps && mission.manualSteps.length > 0) {
+        const matchingSteps = mission.manualSteps.filter(
+          (step) => !step.completed && doesCommandMatchManualStep(cmd, step, trainsById)
+        );
+        if (matchingSteps.length === 0) continue;
+
+        for (const step of matchingSteps) {
+          step.completed = true;
+        }
+
+        const totalCount = mission.manualSteps.length;
+        const remainingSteps = mission.manualSteps.filter((step) => !step.completed);
+        const doneCount = totalCount - remainingSteps.length;
+
+        if (remainingSteps.length > 0) {
+          const nextStep = remainingSteps[0];
+          const coords = getStationCoords(mission.stationId);
+          return {
+            ok: true,
+            code: 'MANUAL_STEP_PROGRESS',
+            message: `手動手順 ${doneCount}/${totalCount} 達成！次: ${nextStep.label}`,
+            scoreDelta: MANUAL_STEP_PROGRESS_SCORE,
+            trustDelta: 0,
+            comboAfter: comboBefore,
+            audioCue: 'CLICK_OK',
+            popups: [
+              {
+                id: this.nextId('popup'),
+                x: coords.x,
+                y: coords.y - 26,
+                text: `手順 ${doneCount}/${totalCount} 達成 +${MANUAL_STEP_PROGRESS_SCORE}pt`,
+                tone: 'GOOD',
+                createdAtSimSec: simTimeSec,
+                durationRealSec: POPUP_DURATION_REAL_SEC,
+              },
+            ],
+            crowdReliefs: [],
+          };
+        }
+
+        return this.finalizeManualResolution(mission, simTimeSec, comboBefore, true);
+      }
+
+      if (doesCommandMatchMission(cmd, mission, trainsById)) {
+        return this.finalizeManualResolution(mission, simTimeSec, comboBefore, false);
+      }
+    }
+
+    return null;
+  }
+
   /** 初心者向けの簡潔な次手ガイド（1行）を優先度順に生成する */
   computeAssistantAdvice(
     crowdManager: CrowdManager,
@@ -953,11 +1101,17 @@ export class MissionManager {
   ): string {
     const activeMissions = this.getActiveMissions();
 
-    // 1) MANUAL_TRACKING ミッション
-    const manualMission = activeMissions.find((m) => m.status === 'MANUAL_TRACKING');
+    // 1) MANUAL_TRACKING ミッション（未完了の次手順を表示）
+    const manualMission = activeMissions
+      .filter((m) => m.status === 'MANUAL_TRACKING')
+      .sort((a, b) => a.remainingSec - b.remainingSec)[0];
     if (manualMission) {
       const stationLabel = formatStationLabel(manualMission.stationId);
-      return `手動対応中（${stationLabel}）：${manualMission.assistantHint}`;
+      const remainingSteps = (manualMission.manualSteps ?? []).filter((step) => !step.completed);
+      if (remainingSteps.length > 0) {
+        return `手動対応中（残${remainingSteps.length}手順・${stationLabel}）：次に「${remainingSteps[0].label}」を実行してください`;
+      }
+      return `手動対応中（${stationLabel}）：対象駅・列車へ直接指令を出してください`;
     }
 
     // 2) CRITICAL 緊急度ミッション
@@ -966,10 +1120,24 @@ export class MissionManager {
       .sort((a, b) => a.remainingSec - b.remainingSec)[0];
     if (criticalMission) {
       const remSec = Math.max(0, Math.ceil(criticalMission.remainingSec));
-      return `最優先要請（残${remSec}秒）：${criticalMission.title}へ至急対応してください。`;
+      return `最優先要請（残${remSec}秒）：${criticalMission.title} — 右上パネルで方針決定または手動対応`;
     }
 
-    // 3) 入場規制中の駅
+    // 3) HIGH / NORMAL アクティブミッション（ミッション存在中に順調メッセージを出さない）
+    const pendingMission = activeMissions
+      .filter((m) => m.urgency === 'HIGH' || m.urgency === 'NORMAL')
+      .sort((a, b) => {
+        if (a.urgency !== b.urgency) {
+          return a.urgency === 'HIGH' ? -1 : 1;
+        }
+        return a.remainingSec - b.remainingSec;
+      })[0];
+    if (pendingMission) {
+      const remSec = Math.max(0, Math.ceil(pendingMission.remainingSec));
+      return `指令要請あり（残${remSec}秒）：${pendingMission.title} — 右上パネルで方針決定または手動対応`;
+    }
+
+    // 4) 入場規制中の駅
     const crowdStates = Object.values(crowdManager.getStates());
     const restricted = crowdStates
       .filter((s) => s.entryRestricted)
@@ -979,7 +1147,7 @@ export class MissionManager {
       return `${label}で入場規制中！臨時特発の出区または抑止解除でホーム滞留を緩和してください。`;
     }
 
-    // 4) 危険混雑（CRITICAL）の駅
+    // 5) 危険混雑（CRITICAL）の駅
     const criticalCrowd = crowdStates
       .filter((s) => s.level === 'CRITICAL')
       .sort((a, b) => b.crowdPct - a.crowdPct)[0];
@@ -988,7 +1156,7 @@ export class MissionManager {
       return `${label}の混雑率が${Math.round(criticalCrowd.crowdPct)}%に上昇中。遅延回復・臨時列車を検討してください。`;
     }
 
-    // 5) 発生中の輸送障害
+    // 6) 発生中の輸送障害
     const ongoingIncident = activeIncidents.find((inc) => inc.active && !inc.resolved);
     if (ongoingIncident) {
       const target = ongoingIncident.stationId
@@ -999,7 +1167,7 @@ export class MissionManager {
       return `障害対応中（${target}）：${ongoingIncident.title}。後続のダンゴ運転を防ぎつつ順次再開してください。`;
     }
 
-    // 6) 健全運行時のメッセージ
+    // 7) 健全運行時のメッセージ
     if (kpi.onTimeRatePct >= 85 && kpi.avgDelayMin <= 2.5 && kpi.trustScore >= 80) {
       return `運行順調です（定時率${Math.round(kpi.onTimeRatePct)}%）。主要ハブの混雑と信号現示をこのまま見守りましょう。`;
     }

@@ -218,7 +218,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  max-width: 225px;
+  max-width: 268px;
+  min-width: 0;
   padding: 3px 7px;
   border-radius: var(--atos-radius-sm);
   border: 1px solid var(--atos-border);
@@ -345,6 +346,28 @@
 .atos-seg-btn.is-paused {
   background-color: var(--atos-warn-bg);
   color: var(--atos-warn-soft);
+}
+
+.atos-skip-btn {
+  color: var(--atos-text-primary);
+}
+
+.atos-autoslow-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.atos-autoslow-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: #4b5d73;
+  flex-shrink: 0;
+}
+
+.atos-autoslow-dot.is-on {
+  background-color: var(--atos-info);
 }
 
 .atos-weather-chip {
@@ -1053,6 +1076,25 @@
   color: var(--atos-text-primary);
 }
 
+.atos-depot-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.atos-depot-cooldown {
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid var(--atos-warn-border);
+  background-color: var(--atos-warn-bg);
+  color: var(--atos-warn-soft);
+  white-space: nowrap;
+}
+
 .atos-depot-spare {
   font-family: var(--atos-font-mono);
   font-size: 10px;
@@ -1062,12 +1104,68 @@
   border: 1px solid var(--atos-ok-border);
   background-color: var(--atos-ok-bg);
   color: var(--atos-ok-soft);
+  white-space: nowrap;
 }
 
 .atos-depot-spare.is-empty {
   border-color: var(--atos-border);
   background-color: var(--atos-bg-elevated);
   color: var(--atos-text-muted);
+}
+
+/* Scoped Station Holds & Scope Selector Row */
+.atos-scope-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atos-scope-label {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--atos-text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.atos-scope-row .atos-select {
+  flex: 1 1 auto;
+}
+
+.atos-scoped-holds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.atos-scoped-hold-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 5px 2px 6px;
+  border-radius: var(--atos-radius-xs);
+  background-color: var(--atos-warn-bg);
+  border: 1px solid var(--atos-warn-border);
+  color: var(--atos-warn-soft);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.atos-scoped-hold-release {
+  border: none;
+  background: transparent;
+  color: var(--atos-warn-soft);
+  padding: 0 2px;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 1;
+  border-radius: 2px;
+}
+
+.atos-scoped-hold-release:hover {
+  background-color: rgba(245, 158, 11, 0.22);
+  color: #fff;
 }
 
 /* Empty Console Prompt */
@@ -1326,6 +1424,75 @@
   background-color: #0e1d2b;
 }
 
+.atos-record-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  padding: 2px 7px 2px 3px;
+  border-radius: var(--atos-radius-sm);
+  background-color: var(--atos-bg-panel-alt);
+  border: 1px solid var(--atos-border-strong);
+  font-size: 10px;
+  color: var(--atos-text-secondary);
+}
+
+.atos-record-grade {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 4px;
+  border-radius: 2px;
+  font-family: var(--atos-font-mono);
+  font-size: 10px;
+  font-weight: 900;
+  border: 1px solid var(--atos-border-strong);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-record-grade.grade-S-plus {
+  color: #fef08a;
+  border-color: #d4af37;
+  background: linear-gradient(145deg, #163325 0%, #2b2409 100%);
+}
+
+.atos-record-grade.grade-S {
+  color: #fde047;
+  border-color: #ca8a04;
+  background-color: #292007;
+}
+
+.atos-record-grade.grade-A {
+  color: var(--atos-ok-soft);
+  border-color: var(--atos-ok);
+  background-color: var(--atos-ok-bg);
+}
+
+.atos-record-grade.grade-B {
+  color: var(--atos-info-soft);
+  border-color: var(--atos-info);
+  background-color: var(--atos-info-bg);
+}
+
+.atos-record-grade.grade-C {
+  color: var(--atos-warn-soft);
+  border-color: var(--atos-warn);
+  background-color: var(--atos-warn-bg);
+}
+
+.atos-record-grade.grade-D {
+  color: var(--atos-danger-soft);
+  border-color: var(--atos-danger);
+  background-color: var(--atos-danger-bg);
+}
+
+.atos-record-score {
+  color: var(--atos-text-primary);
+  font-weight: 700;
+}
+
 .atos-scenario-obj {
   margin: 0;
   padding-left: 16px;
@@ -1394,6 +1561,33 @@
   border: 3px solid var(--atos-border-strong);
   background-color: var(--atos-bg-elevated);
   color: var(--atos-text-primary);
+}
+
+.atos-result-hero.is-s-plus {
+  border-color: #a88d2c;
+  background: linear-gradient(135deg, #0d1d17 0%, #1a170b 100%);
+}
+
+.atos-s-plus-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 800;
+  color: #fef08a;
+  border: 1px solid #d4af37;
+  background-color: #163325;
+  letter-spacing: 0.04em;
+}
+
+.atos-grade-stamp.grade-S-plus {
+  font-size: 34px;
+  letter-spacing: -0.04em;
+  color: #fef08a;
+  border-color: #d4af37;
+  background: linear-gradient(145deg, #163325 0%, #2b2409 100%);
+  box-shadow: inset 0 0 0 2px rgba(16, 185, 129, 0.52);
 }
 
 .atos-grade-stamp.grade-S {
@@ -1481,25 +1675,31 @@
 .atos-toast-container {
   position: fixed;
   left: 50%;
-  bottom: 18px;
+  top: 62px;
+  bottom: auto;
   transform: translateX(-50%);
   z-index: var(--z-toast);
   max-width: min(740px, calc(100vw - 32px));
-  pointer-events: auto;
+  pointer-events: none;
+}
+
+.atos-toast-container.has-ticker {
+  top: 90px;
 }
 
 .atos-toast {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 8px 12px;
+  padding: 7px 12px;
   border-radius: var(--atos-radius-md);
   border: 1px solid var(--atos-border-strong);
   background-color: var(--atos-bg-elevated);
   color: var(--atos-text-primary);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.58);
   font-size: 11.5px;
   font-weight: 600;
+  pointer-events: auto;
 }
 
 .atos-toast-status {
@@ -1528,6 +1728,18 @@
   background-color: #2f1216;
   border-color: var(--atos-danger);
   color: #fee2e2;
+}
+
+.atos-toast.is-warn {
+  background-color: #2a1e09;
+  border-color: var(--atos-warn);
+  color: #fef3c7;
+}
+
+.atos-toast.is-info {
+  background-color: #0f2536;
+  border-color: var(--atos-info);
+  color: #e0f2fe;
 }
 
 /* ==========================================================================
@@ -1833,15 +2045,15 @@
   }
 }
 
-/* Compact TopCommandBar fit for 1280px–1460px screens */
+/* Compact TopCommandBar fit for 1280px–1480px screens */
 @media (max-width: 1480px) {
   .atos-topbar {
-    gap: 5px;
-    padding: 0 6px;
+    gap: 4px;
+    padding: 0 5px;
   }
   .atos-topbar-section,
   .atos-topbar-brand-group {
-    gap: 4px;
+    gap: 3px;
   }
   .atos-hide-narrow {
     display: none;
@@ -1855,52 +2067,63 @@
     display: inline;
   }
   .atos-scenario-badge {
-    max-width: 132px;
+    max-width: 222px;
     padding: 2px 5px;
-    font-size: 10px;
+    font-size: 9.5px;
+    gap: 4px;
   }
   .atos-brand-title {
-    font-size: 12.5px;
+    font-size: 12px;
+    letter-spacing: 0.05em;
   }
   .atos-clock-box {
-    padding: 2px 5px;
+    padding: 2px 4px;
     gap: 3px;
   }
   .atos-clock-time {
-    font-size: 12.5px;
+    font-size: 12px;
+    letter-spacing: 0.03em;
+  }
+  .atos-phase-chip {
+    font-size: 9px;
+    padding: 0 3px;
   }
   .atos-seg-btn {
     padding: 3px 4px;
-    font-size: 9.5px;
+    font-size: 9px;
+  }
+  .atos-autoslow-btn {
+    gap: 3px;
   }
   .atos-weather-chip {
-    padding: 2px 5px;
+    padding: 2px 4px;
     gap: 3px;
-    font-size: 9.5px;
+    font-size: 9px;
   }
   .atos-kpi-strip {
     gap: 3px;
   }
   .atos-kpi-item {
-    min-width: 44px;
-    padding: 1px 4px;
+    min-width: 40px;
+    padding: 1px 3px;
   }
   .atos-kpi-score {
-    min-width: 58px;
+    min-width: 48px;
   }
   .atos-kpi-trust {
-    min-width: 56px;
+    min-width: 48px;
   }
   .atos-kpi-value {
-    font-size: 10.5px;
+    font-size: 10px;
   }
   .atos-crowd-chip {
-    padding: 2px 5px;
-    font-size: 9.5px;
+    padding: 2px 4px;
+    font-size: 9px;
+    gap: 3px;
   }
   .atos-btn--sm {
-    padding: 3px 5px;
-    font-size: 9.5px;
+    padding: 3px 4px;
+    font-size: 9px;
   }
 }
 
@@ -1909,7 +2132,14 @@
     display: none;
   }
   .atos-scenario-badge {
-    max-width: 112px;
+    max-width: 214px;
+  }
+  .atos-brand-title {
+    font-size: 11.5px;
+  }
+  .atos-seg-btn {
+    padding: 3px 3.5px;
+    font-size: 9px;
   }
 }
 
@@ -1921,7 +2151,7 @@
     padding: 5px 8px;
   }
   .atos-scenario-badge {
-    max-width: 150px;
+    max-width: 220px;
   }
   .atos-nav-bar,
   .atos-nav-bar-wrap {

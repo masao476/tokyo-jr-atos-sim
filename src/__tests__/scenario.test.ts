@@ -1,5 +1,5 @@
 /**
- * TOKYO ATOS-23 — Scenario, Crowding, Mission & 60-Min Stress Tests (Upgrade v2)
+ * TOKYO ATOS-23 — Scenario, Crowding, Mission, Upgrade v3 & 60-Min Stress Tests
  *
  * Verifies:
  * - All 5 scenarios load cleanly with immediate trains, 77-station crowding, zero collisions, zero NaNs
@@ -7,9 +7,11 @@
  * - Free mode presets (4) and manual incident triggers (all 8 IncidentTypes)
  * - Upgrade v2 station crowding dynamics (BUSY -> CRITICAL -> RESTRICTED, dwell extension,
  *   extra-train bonus, trust drain, 100% -> 85% -> <82% hysteresis)
- * - Upgrade v2 timed dispatch missions (speech queue, one-click choice resolution, combo multiplier,
- *   MANUAL_TRACKING + ACTIVE manual dispatch +150 bonus, passive idle SC-01 Game Over / non-S grade)
- * - Full 60-minute (3600s) headless MORNING_RUSH stress test (>100 peak trains, 0 collisions/NaNs/violations)
+ * - Upgrade v2/v3 timed dispatch missions (speech queue, choice resolution, combo multiplier,
+ *   multi-step manualSteps checklists, loophole closure, depot hard constraints, passive idle SC-01 Game Over)
+ * - Upgrade v3 immutability (radioLogs, stationLayouts), assistantAdvice priority, partial turnback delay,
+ *   skipToNextEvent & autoSlowdown, all 19 mission tradeoff/safety invariants, and S+ grading + C cap
+ * - Full 60-minute (3600s) headless MORNING_RUSH stress test (>100 peak trains, 0 collisions/NaNs/violations/entry restrictions)
  */
 
 import { describe, expect, it } from 'vitest';
@@ -17,18 +19,28 @@ import {
   CROWD_THRESHOLDS,
   CrowdManager,
 } from '../sim/crowding';
+import { LINES } from '../sim/data/lines';
 import {
   FREE_MODE_PRESETS,
   MANUAL_INCIDENT_TEMPLATES,
   SCENARIOS,
 } from '../sim/data/scenarios';
-import { PASSENGER_STATION_IDS } from '../sim/data/stations';
+import { DEPOTS, PASSENGER_STATION_IDS, STATIONS } from '../sim/data/stations';
+import { getSegmentBlocks } from '../sim/data/tracks';
 import { AtosSimulationEngine } from '../sim/engine';
 import {
   MANUAL_MODE_EXTRA_TIME_SEC,
   MANUAL_RESOLUTION_BONUS_SCORE,
+  MANUAL_STEP_PROGRESS_SCORE,
+  MissionManager,
 } from '../sim/missions';
-import type { IncidentType, SimulationSnapshot } from '../sim/types';
+import type {
+  DispatchCommand,
+  IncidentType,
+  MissionChoice,
+  ScenarioResult,
+  SimulationSnapshot,
+} from '../sim/types';
 
 function assertNoDualBlockOccupancy(engine: AtosSimulationEngine, label: string): void {
   const blocks = engine.getNetwork().blocks;
@@ -77,6 +89,8 @@ async function advanceSimSeconds(
   targetSimSec: number,
   options?: { autoResolveMissions?: boolean },
 ): Promise<void> {
+  // Disable v3 auto-slowdown inside headless fast-forward helper so 20x stays 20x.
+  engine.setAutoSlowdownEnabled(false);
   engine.setSpeedMultiplier(20);
   const steps = Math.ceil(targetSimSec / 5);
   for (let i = 1; i <= steps; i += 1) {
@@ -87,9 +101,10 @@ async function advanceSimSeconds(
       if (snap.scenarioCompleted || snap.gameOver) break;
       for (const m of snap.missions) {
         if (m.status === 'ACTIVE' || m.status === 'MANUAL_TRACKING') {
-          const nonManual = m.choices.find((c) => !c.isManualMode);
-          if (nonManual) {
-            engine.resolveMissionChoice(m.id, nonManual.id);
+          const nonManualChoices = m.choices.filter((c) => !c.isManualMode);
+          for (const choice of nonManualChoices) {
+            const res = engine.resolveMissionChoice(m.id, choice.id);
+            if (res.ok) break;
           }
         }
       }
@@ -389,29 +404,46 @@ describe('Upgrade v2: Timed Dispatch Missions & Game Over', () => {
     expect(afterM2.kpi.combo).toBe(kpiBeforeM2.combo + 1);
     expect(afterM2.kpi.combo).toBeGreaterThanOrEqual(2);
     expect(afterM2.kpi.missionsResolved).toBe(kpiBeforeM2.missionsResolved + 1);
-    const expectedM2MinDelta = Math.round(170 * (1 + kpiBeforeM2.combo * 0.2));
+    const expectedM2MinDelta = Math.round(230 * (1 + kpiBeforeM2.combo * 0.2));
     expect(afterM2.kpi.scorePoints - kpiBeforeM2.scorePoints).toBeGreaterThanOrEqual(expectedM2MinDelta);
   }, 120_000);
 
-  it('awards +150 pro manual bonus for matching dispatch in both ACTIVE and MANUAL_TRACKING states', async () => {
-    // 1) ACTIVE mission matched directly by manual command
+  it('requires all manualSteps in both ACTIVE and MANUAL_TRACKING states before awarding +150 bonus', async () => {
+    // 1) ACTIVE mission: Step 1 yields +40 progress (stays ACTIVE); Step 2 completes with +150 bonus
     const engineA = new AtosSimulationEngine();
     engineA.loadScenario('sc-1-yamanote-medical');
     await advanceSimSeconds(engineA, 35);
     const mActive = engineA.getSnapshot().missions.find((m) => m.status === 'ACTIVE')!;
     expect(mActive).toBeDefined();
+    expect(mActive.manualSteps?.length).toBe(2);
 
-    const directRes = engineA.dispatch({
+    const step1Res = engineA.dispatch({
       type: 'HOLD_STATION',
-      stationId: mActive.stationId,
+      stationId: 'yoyogi',
+      lineId: 'JY',
+      direction: 'CW',
     });
-    expect(directRes.ok).toBe(true);
-    expect(directRes.code).toBe('MANUAL_MISSION_RESOLVED');
-    expect(engineA.getSnapshot().kpi.scorePoints).toBe(300 + MANUAL_RESOLUTION_BONUS_SCORE);
+    expect(step1Res.ok).toBe(true);
+    expect(step1Res.message).toContain('手動手順 1/2 達成');
+    expect(engineA.getSnapshot().kpi.scorePoints).toBe(MANUAL_STEP_PROGRESS_SCORE);
+    expect(engineA.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(engineA.getSnapshot().missions.find((m) => m.id === mActive.id)?.status).toBe('ACTIVE');
+
+    const step2Res = engineA.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: 'depot-osaki',
+      lineId: 'JY',
+      direction: 'CW',
+    });
+    expect(step2Res.ok).toBe(true);
+    expect(step2Res.code).toBe('MANUAL_MISSION_RESOLVED');
+    expect(engineA.getSnapshot().kpi.scorePoints).toBe(
+      MANUAL_STEP_PROGRESS_SCORE + 300 + MANUAL_RESOLUTION_BONUS_SCORE,
+    );
     expect(engineA.getSnapshot().kpi.combo).toBe(1);
     expect(engineA.getSnapshot().kpi.missionsResolved).toBe(1);
 
-    // 2) MANUAL_TRACKING mission extends remainingSec by +30s and awards +150 bonus on manual dispatch
+    // 2) MANUAL_TRACKING mission extends remainingSec by +30s and tracks multi-step checklist
     const engineB = new AtosSimulationEngine();
     engineB.loadScenario('sc-1-yamanote-medical');
     await advanceSimSeconds(engineB, 35);
@@ -425,23 +457,40 @@ describe('Upgrade v2: Timed Dispatch Missions & Game Over', () => {
     expect(mTrackAfter?.status).toBe('MANUAL_TRACKING');
     expect(mTrackAfter?.remainingSec).toBeCloseTo(remBefore + MANUAL_MODE_EXTRA_TIME_SEC, 1);
 
-    const manualRes = engineB.dispatch({
+    const tsrStep = engineB.dispatch({
       type: 'SET_TSR',
       lineId: 'JY',
       fromStationId: 'yoyogi',
       toStationId: 'shinjuku',
+      direction: 'CW',
       speedKmh: 45,
       reason: '手動対応テスト',
     });
-    expect(manualRes.ok).toBe(true);
-    expect(manualRes.code).toBe('MANUAL_MISSION_RESOLVED');
-    expect(engineB.getSnapshot().kpi.scorePoints).toBe(300 + MANUAL_RESOLUTION_BONUS_SCORE);
+    expect(tsrStep.ok).toBe(true);
+    expect(tsrStep.message).toContain('手動手順 1/2 達成');
+    expect(engineB.getSnapshot().kpi.scorePoints).toBe(MANUAL_STEP_PROGRESS_SCORE);
+    expect(engineB.getSnapshot().missions.find((m) => m.id === mTrack.id)?.status).toBe(
+      'MANUAL_TRACKING',
+    );
+
+    const extraStep = engineB.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: 'depot-osaki',
+      lineId: 'JY',
+      direction: 'CW',
+    });
+    expect(extraStep.ok).toBe(true);
+    expect(extraStep.code).toBe('MANUAL_MISSION_RESOLVED');
+    expect(engineB.getSnapshot().kpi.scorePoints).toBe(
+      MANUAL_STEP_PROGRESS_SCORE + 300 + MANUAL_RESOLUTION_BONUS_SCORE,
+    );
     expect(engineB.getSnapshot().kpi.missionsResolved).toBe(1);
   }, 60_000);
 
   it('does NOT earn S rank when SC-01 is left idle, draining trust to 0 and triggering gameOver/failed/D', async () => {
     const engine = new AtosSimulationEngine();
     engine.loadScenario('sc-1-yamanote-medical');
+    engine.setAutoSlowdownEnabled(false);
 
     // Run passively with zero player actions until completion or Game Over (max SC-01 duration = 1500s)
     engine.setSpeedMultiplier(20);
@@ -462,6 +511,7 @@ describe('Upgrade v2: Timed Dispatch Missions & Game Over', () => {
     expect(endSnap.scenarioCompleted).toBe(true);
     expect(endSnap.scenarioResult).not.toBeNull();
     expect(endSnap.scenarioResult!.grade).not.toBe('S');
+    expect(endSnap.scenarioResult!.grade).not.toBe('S+');
     expect(endSnap.gameOver).toBe(true);
     expect(endSnap.scenarioResult!.failed).toBe(true);
     expect(endSnap.scenarioResult!.grade).toBe('D');
@@ -469,9 +519,498 @@ describe('Upgrade v2: Timed Dispatch Missions & Game Over', () => {
   }, 240_000);
 });
 
+describe('Upgrade v3 (P0+P1): Immutability, Advice, Multi-Step Checklists, Constraints, Tempo & S+ Grading', () => {
+  it('returns immutable fresh radioLogs array on new log entries (P0-1)', () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+
+    const snap1 = engine.getSnapshot();
+    const logs1Ref = snap1.radioLogs;
+    const len1 = logs1Ref.length;
+
+    expect(engine.dispatch({ type: 'HOLD_STATION', stationId: 'shinjuku' }).ok).toBe(true);
+    const snap2 = engine.getSnapshot();
+
+    expect(snap2.radioLogs).not.toBe(logs1Ref);
+    expect(logs1Ref).toHaveLength(len1);
+    expect(snap2.radioLogs.length).toBe(len1 + 1);
+  });
+
+  it('returns fresh cloned stationLayouts on getSnapshot() (P0-4)', () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+
+    const snap1 = engine.getSnapshot();
+    const shinjuku1 = snap1.stationLayouts['shinjuku'];
+    const heldStatesBefore = shinjuku1.platforms.map((p) => p.held);
+
+    // Mutating returned snapshot must NOT affect engine internal state or subsequent snapshots
+    shinjuku1.platforms[0].held = true;
+    const snapAfterExternalMut = engine.getSnapshot();
+    expect(snapAfterExternalMut.stationLayouts['shinjuku'].platforms[0].held).toBe(
+      heldStatesBefore[0],
+    );
+    shinjuku1.platforms[0].held = heldStatesBefore[0];
+
+    // Real engine dispatch mutation must NOT retroactively alter previous snapshot
+    expect(
+      engine.dispatch({
+        type: 'HOLD_STATION',
+        stationId: 'shinjuku',
+        lineId: 'JY',
+        direction: 'CW',
+      }).ok,
+    ).toBe(true);
+
+    const snap2 = engine.getSnapshot();
+    const shinjuku2 = snap2.stationLayouts['shinjuku'];
+
+    expect(snap2.stationLayouts).not.toBe(snap1.stationLayouts);
+    expect(shinjuku2).not.toBe(shinjuku1);
+    expect(shinjuku2.platforms).not.toBe(shinjuku1.platforms);
+    expect(shinjuku2.platforms[0]).not.toBe(shinjuku1.platforms[0]);
+    expect(shinjuku2.turnouts[0]).not.toBe(shinjuku1.turnouts[0]);
+    expect(shinjuku2.signals[0]).not.toBe(shinjuku1.signals[0]);
+    expect(shinjuku2.routes[0]).not.toBe(shinjuku1.routes[0]);
+    expect(shinjuku1.platforms.map((p) => p.held)).toEqual(heldStatesBefore);
+    expect(shinjuku2.platforms.some((p) => p.held)).toBe(true);
+  });
+
+  it('computeAssistantAdvice shows HIGH/NORMAL active missions and MANUAL_TRACKING unchecked step labels (P0-2)', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+    await advanceSimSeconds(engine, 35);
+
+    const snapHigh = engine.getSnapshot();
+    const m1 = snapHigh.missions.find((m) => m.status === 'ACTIVE')!;
+    expect(m1).toBeDefined();
+    expect(m1.urgency).toBe('HIGH');
+    expect(snapHigh.assistantAdvice).toContain(m1.title);
+    expect(snapHigh.assistantAdvice).not.toContain('運行順調');
+
+    // Switch to MANUAL_TRACKING -> shows unchecked step 1 label
+    expect(engine.resolveMissionChoice(m1.id, 'sc1-m1-manual').ok).toBe(true);
+    const snapManual1 = engine.getSnapshot();
+    expect(snapManual1.assistantAdvice).toContain('残2手順');
+    expect(snapManual1.assistantAdvice).toContain(m1.manualSteps![0].label);
+    expect(snapManual1.assistantAdvice).not.toContain('運行順調');
+
+    // Complete step 1 -> shows unchecked step 2 label
+    expect(
+      engine.dispatch({
+        type: 'HOLD_STATION',
+        stationId: 'yoyogi',
+        lineId: 'JY',
+        direction: 'CW',
+      }).ok,
+    ).toBe(true);
+    const snapManual2 = engine.getSnapshot();
+    expect(snapManual2.assistantAdvice).toContain('残1手順');
+    expect(snapManual2.assistantAdvice).toContain(m1.manualSteps![1].label);
+    expect(snapManual2.assistantAdvice).not.toContain('運行順調');
+
+    // Direct MissionManager check for NORMAL urgency mission with perfect KPI
+    const mgr = new MissionManager();
+    const crowdMgr = new CrowdManager();
+    crowdMgr.init('MORNING_RUSH', 28800);
+    mgr.init(
+      {
+        ...SCENARIOS[0],
+        scriptedMissions: [
+          {
+            ...SCENARIOS[0].scriptedMissions![1],
+            triggerOffsetSec: 0,
+            urgency: 'NORMAL',
+          },
+        ],
+      },
+      28800,
+    );
+    mgr.step(1, 28801, crowdMgr, {}, []);
+    const normalAdvice = mgr.computeAssistantAdvice(crowdMgr, [], {
+      onTimeRatePct: 100,
+      avgDelayMin: 0,
+      trustScore: 100,
+    });
+    expect(normalAdvice).toContain(SCENARIOS[0].scriptedMissions![1].title);
+    expect(normalAdvice).not.toContain('運行順調');
+  });
+
+  it('closes single-step and blank-train manual resolution loopholes', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+    await advanceSimSeconds(engine, 35);
+    const m1 = engine.getSnapshot().missions.find((m) => m.status === 'ACTIVE')!;
+    expect(m1).toBeDefined();
+
+    // Unrelated DISPATCH_EXTRA (JK from depot-kamata) must NOT complete or progress SC-01 M1
+    const unrelatedExtra = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: 'depot-kamata',
+      lineId: 'JK',
+      direction: 'UP',
+    });
+    expect(unrelatedExtra.ok).toBe(true);
+    expect(engine.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(engine.getSnapshot().kpi.scorePoints).toBe(0);
+
+    // Unrelated train HOLD_TRAIN must NOT match or complete SC-01 M1
+    const jkTrain = engine.getSnapshot().trains.find((t) => t.lineId === 'JK');
+    expect(jkTrain).toBeDefined();
+    expect(engine.dispatch({ type: 'HOLD_TRAIN', trainId: jkTrain!.id }).ok).toBe(true);
+    expect(engine.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(engine.getSnapshot().kpi.scorePoints).toBe(0);
+
+    // Even a matching JY DISPATCH_EXTRA alone only fulfills Step 2 (progress +40pt, NOT resolved!)
+    const extraOnly = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: 'depot-osaki',
+      lineId: 'JY',
+      direction: 'CW',
+    });
+    expect(extraOnly.ok).toBe(true);
+    expect(extraOnly.message).toContain('手動手順 1/2 達成');
+    expect(engine.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(engine.getSnapshot().kpi.scorePoints).toBe(MANUAL_STEP_PROGRESS_SCORE);
+    const m1AfterExtra = engine.getSnapshot().missions.find((m) => m.id === m1.id)!;
+    expect(m1AfterExtra.status).toBe('ACTIVE');
+    expect(m1AfterExtra.manualSteps![0].completed).toBe(false);
+    expect(m1AfterExtra.manualSteps![1].completed).toBe(true);
+
+    // Direct MissionManager check: blank/missing train map fails legacy single-command match too
+    const mgr = new MissionManager();
+    const crowdMgr = new CrowdManager();
+    crowdMgr.init('MORNING_RUSH', 28800);
+    mgr.init(
+      {
+        ...SCENARIOS[0],
+        scriptedMissions: [
+          {
+            ...SCENARIOS[0].scriptedMissions![0],
+            triggerOffsetSec: 0,
+            manualSteps: undefined,
+            manualMatchCommands: ['HOLD_TRAIN'],
+          },
+        ],
+      },
+      28800,
+    );
+    mgr.step(1, 28801, crowdMgr, {}, []);
+    const dummyOk = { ok: true, code: 'TRAIN_HELD', message: 'ok', soundCue: 'CLICK_OK' as const };
+    expect(
+      mgr.onManualDispatch({ type: 'HOLD_TRAIN', trainId: '' }, dummyOk, 28802, 0, {}),
+    ).toBeNull();
+    expect(
+      mgr.onManualDispatch({ type: 'HOLD_TRAIN', trainId: jkTrain!.id }, dummyOk, 28802, 0, {
+        [jkTrain!.id]: jkTrain!,
+      }),
+    ).toBeNull();
+    expect(mgr.getStats().resolved).toBe(0);
+  });
+
+  it('rejects resolveChoice with DEPOT_UNAVAILABLE when depot is cooling down or depleted without executing prior commands', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+    await advanceSimSeconds(engine, 35);
+    const m1 = engine.getSnapshot().missions.find((m) => m.status === 'ACTIVE')!;
+    expect(m1).toBeDefined();
+    const yoyogiCwBlocks = getSegmentBlocks(engine.getNetwork(), 'JY', 'yoyogi', 'shinjuku', 'CW');
+    const osakiDepot = engine.getNetwork().depots['depot-osaki'];
+
+    // Case 1: cooldown active
+    osakiDepot.cooldownRemainingSec = 45;
+    const coolRes = engine.resolveMissionChoice(m1.id, 'sc1-m1-tsr-and-extra');
+    expect(coolRes.ok).toBe(false);
+    expect(coolRes.code).toBe('DEPOT_UNAVAILABLE');
+    expect(coolRes.soundCue).toBe('BLOCK_REJECT');
+    expect(engine.getSnapshot().missions.find((m) => m.id === m1.id)?.status).toBe('ACTIVE');
+    expect(engine.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(engine.getSnapshot().kpi.scorePoints).toBe(0);
+    expect(yoyogiCwBlocks.every((b) => b.tsrSpeedKmh === null)).toBe(true);
+
+    // Case 2: spareCount === 0
+    osakiDepot.cooldownRemainingSec = 0;
+    osakiDepot.spareCount = 0;
+    const emptyRes = engine.resolveMissionChoice(m1.id, 'sc1-m1-tsr-and-extra');
+    expect(emptyRes.ok).toBe(false);
+    expect(emptyRes.code).toBe('DEPOT_UNAVAILABLE');
+    expect(emptyRes.soundCue).toBe('BLOCK_REJECT');
+    expect(engine.getSnapshot().missions.find((m) => m.id === m1.id)?.status).toBe('ACTIVE');
+    expect(engine.getSnapshot().kpi.missionsResolved).toBe(0);
+    expect(yoyogiCwBlocks.every((b) => b.tsrSpeedKmh === null)).toBe(true);
+  });
+
+  it('carries realistic partial delay (> 0) in executeTurnback instead of resetting to 0', () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+
+    const candidate = engine
+      .getSnapshot()
+      .trains.find(
+        (t) =>
+          t.lineId === 'JY' &&
+          t.currentStationId !== null &&
+          ['osaki', 'shinjuku', 'ikebukuro', 'tabata', 'ueno', 'tamachi', 'shinagawa'].includes(
+            t.currentStationId,
+          ),
+      );
+    expect(candidate).toBeDefined();
+
+    const prevDir = candidate!.direction;
+    candidate!.delaySec = 240;
+    candidate!.state = 'TURNBACK';
+    const turnRes = engine.dispatch({
+      type: 'SHORT_TURN',
+      trainId: candidate!.id,
+      turnStationId: candidate!.currentStationId!,
+    });
+    expect(turnRes.ok).toBe(true);
+    expect(candidate!.direction).not.toBe(prevDir);
+    expect(candidate!.delaySec).toBe(120);
+    expect(candidate!.delaySec).toBeGreaterThan(0);
+    expect(candidate!.delaySec).toBeLessThan(240);
+  });
+
+  it('skipToNextEvent jumps forward cleanly and autoSlowdown drops 10x/20x to 1x on urgent events', () => {
+    // 1) skipToNextEvent stops at first incident (25s), then first mission (28s)
+    const engineSkip = new AtosSimulationEngine();
+    engineSkip.loadScenario('sc-1-yamanote-medical');
+    engineSkip.setSpeedMultiplier(10);
+
+    const jump1 = engineSkip.skipToNextEvent();
+    expect(jump1.jumpedSec).toBeGreaterThanOrEqual(20);
+    expect(jump1.jumpedSec).toBeLessThanOrEqual(30);
+    expect(jump1.reason).toContain('新規障害発生');
+    expect(engineSkip.getSnapshot().speedMultiplier).toBe(1);
+
+    engineSkip.setSpeedMultiplier(10);
+    const jump2 = engineSkip.skipToNextEvent();
+    expect(jump2.jumpedSec).toBeGreaterThanOrEqual(1);
+    expect(jump2.jumpedSec).toBeLessThanOrEqual(10);
+    expect(jump2.reason).toContain('新規指令要請');
+    expect(engineSkip.getSnapshot().speedMultiplier).toBe(1);
+
+    // 2) autoSlowdown drops 10x and 20x to 1x on urgent event
+    for (const mult of [10, 20] as const) {
+      const eng = new AtosSimulationEngine();
+      eng.loadScenario('sc-1-yamanote-medical');
+      expect(eng.isAutoSlowdownEnabled()).toBe(true);
+      eng.setSpeedMultiplier(mult);
+      for (let i = 0; i < 20; i += 1) {
+        eng.tick(0.25);
+        if (eng.getSnapshot().speedMultiplier === 1) break;
+      }
+      expect(eng.getSnapshot().speedMultiplier).toBe(1);
+      const reason = eng.drainAutoSlowdownEvent();
+      expect(reason).not.toBeNull();
+      expect(eng.drainAutoSlowdownEvent()).toBeNull();
+    }
+
+    // 3) When autoSlowdown is disabled, speedMultiplier stays at 10x across the incident
+    const engNoSlow = new AtosSimulationEngine();
+    engNoSlow.loadScenario('sc-1-yamanote-medical');
+    engNoSlow.setAutoSlowdownEnabled(false);
+    engNoSlow.setSpeedMultiplier(10);
+    for (let i = 0; i < 15; i += 1) {
+      engNoSlow.tick(0.25); // 2.5s each -> 37.5s total
+    }
+    expect(engNoSlow.getSnapshot().incidents.length).toBeGreaterThanOrEqual(1);
+    expect(engNoSlow.getSnapshot().speedMultiplier).toBe(10);
+    expect(engNoSlow.drainAutoSlowdownEvent()).toBeNull();
+  });
+
+  it('validates all 19 scripted missions: zero dominated pairs, zero caution25 inversions, and valid manualSteps', () => {
+    const allMissions = SCENARIOS.flatMap((sc) =>
+      (sc.scriptedMissions ?? []).map((m) => ({ scCode: sc.code, mission: m })),
+    );
+    expect(allMissions).toHaveLength(19);
+
+    const hasCautionFlag = (choice: MissionChoice, expected: boolean): boolean =>
+      choice.commands.some(
+        (cmd) =>
+          (cmd.type === 'RESUME_STATION' ||
+            cmd.type === 'RESUME_SECTION' ||
+            cmd.type === 'RESUME_TRAIN') &&
+          cmd.caution25 === expected,
+      );
+
+    for (const { scCode, mission } of allMissions) {
+      const ctx = `${scCode} ${mission.title}`;
+      const nonManual = mission.choices.filter((c) => !c.isManualMode);
+      expect(nonManual.length, `${ctx}: expected >=2 non-manual choices`).toBeGreaterThanOrEqual(2);
+
+      // 1) Zero strictly dominated choice pairs across (rewardScore, trustDelta, crowdReliefPct)
+      for (let i = 0; i < nonManual.length; i += 1) {
+        for (let j = 0; j < nonManual.length; j += 1) {
+          if (i === j) continue;
+          const a = nonManual[i];
+          const b = nonManual[j];
+          const ar = a.crowdReliefPct ?? 0;
+          const br = b.crowdReliefPct ?? 0;
+          const aDominatesB =
+            a.rewardScore >= b.rewardScore &&
+            a.trustDelta >= b.trustDelta &&
+            ar >= br &&
+            (a.rewardScore > b.rewardScore || a.trustDelta > b.trustDelta || ar > br);
+          expect(aDominatesB, `${ctx}: ${a.id} strictly dominates ${b.id}`).toBe(false);
+        }
+      }
+
+      // 2) Zero caution25 safety inversions
+      for (const safe of nonManual.filter((c) => hasCautionFlag(c, true))) {
+        for (const unsafe of nonManual.filter((c) => hasCautionFlag(c, false))) {
+          expect(
+            safe.trustDelta,
+            `${ctx}: caution25=true (${safe.id}) trustDelta must exceed caution25=false (${unsafe.id})`,
+          ).toBeGreaterThan(unsafe.trustDelta);
+          expect(
+            safe.rewardScore,
+            `${ctx}: caution25=true (${safe.id}) rewardScore must be >= caution25=false (${unsafe.id})`,
+          ).toBeGreaterThanOrEqual(unsafe.rewardScore);
+        }
+      }
+
+      // 3) Valid manualSteps definitions & canonical references
+      expect(mission.manualSteps?.length ?? 0, `${ctx}: missing manualSteps`).toBeGreaterThanOrEqual(1);
+      for (const step of mission.manualSteps!) {
+        expect(step.id.length).toBeGreaterThan(0);
+        expect(step.label.length).toBeGreaterThan(0);
+        expect(step.commandTypes.length).toBeGreaterThan(0);
+        expect(step.completed).toBe(false);
+        if (step.targetStationId) {
+          expect(STATIONS[step.targetStationId], `${ctx} ${step.id}: invalid targetStationId`).toBeDefined();
+        }
+        if (step.focusStationId) {
+          expect(STATIONS[step.focusStationId], `${ctx} ${step.id}: invalid focusStationId`).toBeDefined();
+        }
+        if (step.targetLineId) {
+          expect(LINES[step.targetLineId], `${ctx} ${step.id}: invalid targetLineId`).toBeDefined();
+        }
+        if (step.targetLineId && step.targetDirection) {
+          expect(
+            LINES[step.targetLineId].directions,
+            `${ctx} ${step.id}: invalid targetDirection`,
+          ).toContain(step.targetDirection);
+        }
+      }
+
+      // 4) Validate choice command references
+      for (const choice of nonManual) {
+        for (const cmd of choice.commands as DispatchCommand[]) {
+          if ('depotId' in cmd) {
+            expect(DEPOTS[cmd.depotId], `${ctx} ${choice.id}: invalid depot ${cmd.depotId}`).toBeDefined();
+          }
+          if ('stationId' in cmd) {
+            expect(STATIONS[cmd.stationId], `${ctx} ${choice.id}: invalid station ${cmd.stationId}`).toBeDefined();
+          }
+          if ('lineId' in cmd && cmd.lineId) {
+            expect(LINES[cmd.lineId], `${ctx} ${choice.id}: invalid line ${cmd.lineId}`).toBeDefined();
+          }
+        }
+      }
+    }
+  });
+
+  it('defines S+ thresholds on all 5 scenarios and enforces S+ criteria and C cap on safety violation', () => {
+    for (const sc of SCENARIOS) {
+      const sp = sc.gradeThresholds['S+'];
+      const s = sc.gradeThresholds.S;
+      expect(sp, `${sc.code}: missing S+ threshold`).toBeDefined();
+      expect(sp.minScore).toBeGreaterThan(s.minScore);
+      expect(sp.minScorePoints).toBeGreaterThan(0);
+      expect(sp.maxPeakCrowdPct).toBeGreaterThan(0);
+      expect(sp.maxExpiredMissions).toBeDefined();
+      expect(sp.maxEntryRestrictions).toBeDefined();
+    }
+
+    type EngineInternal = {
+      buildScenarioResult: (failed: boolean) => ScenarioResult;
+      trustScore: number;
+      scorePoints: number;
+      safetyViolations: number;
+      completedTrains: number;
+      completedOnTimeTrains: number;
+      completedDelaySumSec: number;
+      crowdManager: {
+        getPeakCrowdPct: () => number;
+        getEntryRestrictionCount: () => number;
+      };
+      missionManager: {
+        getStats: () => { resolved: number; expired: number; totalTriggered: number };
+      };
+    };
+
+    const createIdealSc1Engine = () => {
+      const engine = new AtosSimulationEngine();
+      engine.loadScenario('sc-1-yamanote-medical');
+      const internal = engine as unknown as EngineInternal;
+      internal.trustScore = 100;
+      internal.scorePoints = 1600;
+      internal.safetyViolations = 0;
+      internal.completedTrains = 50;
+      internal.completedOnTimeTrains = 50;
+      internal.completedDelaySumSec = 0;
+      internal.crowdManager.getPeakCrowdPct = () => 60;
+      internal.crowdManager.getEntryRestrictionCount = () => 0;
+      internal.missionManager.getStats = () => ({ resolved: 4, expired: 0, totalTriggered: 4 });
+      return internal;
+    };
+
+    // Meets every S+ requirement
+    expect(createIdealSc1Engine().buildScenarioResult(false).grade).toBe('S+');
+
+    // Missing minScorePoints -> drops to S
+    const lowPts = createIdealSc1Engine();
+    lowPts.scorePoints = 500;
+    expect(lowPts.buildScenarioResult(false).grade).toBe('S');
+
+    // Exceeding maxPeakCrowdPct -> drops to S
+    const highCrowd = createIdealSc1Engine();
+    highCrowd.crowdManager.getPeakCrowdPct = () => 95;
+    expect(highCrowd.buildScenarioResult(false).grade).toBe('S');
+
+    // Exceeding maxExpiredMissions -> drops to S (rawScore = 100 - 8 + 6 = 98 >= 92)
+    const withExpired = createIdealSc1Engine();
+    withExpired.missionManager.getStats = () => ({ resolved: 3, expired: 1, totalTriggered: 4 });
+    expect(withExpired.buildScenarioResult(false).grade).toBe('S');
+
+    // Exceeding maxEntryRestrictions -> drops to S
+    const withRestriction = createIdealSc1Engine();
+    withRestriction.crowdManager.getEntryRestrictionCount = () => 1;
+    expect(withRestriction.buildScenarioResult(false).grade).toBe('S');
+
+    // Safety violation caps grade at C
+    const violated = createIdealSc1Engine();
+    violated.safetyViolations = 1;
+    const violatedResult = violated.buildScenarioResult(false);
+    expect(violatedResult.grade).toBe('C');
+    expect(violatedResult.safetyViolations).toBe(1);
+
+    // Failed scenario always yields D
+    const failedRes = createIdealSc1Engine().buildScenarioResult(true);
+    expect(failedRes.failed).toBe(true);
+    expect(failedRes.grade).toBe('D');
+  });
+});
+
 describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
   it(
-    'runs 3600s simulated time at dt=0.25s with >100 peak concurrent trains, zero collisions, zero NaNs, and zero safety violations',
+    'runs 3600s simulated time at dt=0.25s with >100 peak concurrent trains, zero collisions, zero NaNs, zero safety violations, and zero entry restrictions',
     async () => {
       const engine = new AtosSimulationEngine();
       engine.loadFreeMode({
@@ -480,10 +1019,12 @@ describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
         windSpeedMs: 4,
         lightingOverride: 'DAY',
       });
+      engine.setAutoSlowdownEnabled(false);
       engine.setSpeedMultiplier(20); // tick(0.25) => 5s sim time in 20 x 0.25s fixed substeps
 
       let peakActiveTrains = engine.getSnapshot().kpi.activeTrains;
       let minActiveTrains = peakActiveTrains;
+      let maxEntryRestricted = 0;
 
       // 720 calls * 5s = 3600s (60 minutes simulated)
       for (let step = 1; step <= 720; step += 1) {
@@ -494,6 +1035,7 @@ describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
           const snap = engine.getSnapshot();
           peakActiveTrains = Math.max(peakActiveTrains, snap.kpi.activeTrains);
           minActiveTrains = Math.min(minActiveTrains, snap.kpi.activeTrains);
+          maxEntryRestricted = Math.max(maxEntryRestricted, snap.kpi.entryRestrictedStations);
           assertNoDualBlockOccupancy(engine, `stress@${step * 5}s`);
           assertNoNaNInSnapshot(snap, `stress@${step * 5}s`);
           expect(snap.kpi.safetyViolations).toBe(0);
@@ -505,13 +1047,16 @@ describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
       }
 
       const finalSnap = engine.getSnapshot();
+      const peakCrowd = Math.max(...Object.values(finalSnap.stationCrowds).map((c) => c.peakCrowdPct));
       console.info(
-        `[MORNING_RUSH 60m] peakActive=${peakActiveTrains}, minActive=${minActiveTrains}, finalActive=${finalSnap.kpi.activeTrains}, completed=${finalSnap.kpi.completedTrains}, avgDelayMin=${finalSnap.kpi.avgDelayMin}, onTimePct=${finalSnap.kpi.onTimeRatePct}, safetyViolations=${finalSnap.kpi.safetyViolations}, peakCrowd=${Math.max(...Object.values(finalSnap.stationCrowds).map((c) => c.peakCrowdPct))}%`,
+        `[MORNING_RUSH 60m] peakActive=${peakActiveTrains}, minActive=${minActiveTrains}, finalActive=${finalSnap.kpi.activeTrains}, completed=${finalSnap.kpi.completedTrains}, avgDelayMin=${finalSnap.kpi.avgDelayMin}, onTimePct=${finalSnap.kpi.onTimeRatePct}, safetyViolations=${finalSnap.kpi.safetyViolations}, entryRestrictions=${maxEntryRestricted}, peakCrowd=${peakCrowd}%`,
       );
 
       expect(peakActiveTrains).toBeGreaterThan(100);
       expect(finalSnap.kpi.completedTrains).toBeGreaterThan(100);
       expect(finalSnap.kpi.safetyViolations).toBe(0);
+      expect(maxEntryRestricted).toBe(0);
+      expect(finalSnap.kpi.entryRestrictedStations).toBe(0);
       assertNoDualBlockOccupancy(engine, 'stress@final');
       assertNoNaNInSnapshot(finalSnap, 'stress@final');
     },
