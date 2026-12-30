@@ -1,0 +1,819 @@
+/**
+ * TOKYO ATOS-23 — Main Control Room Shell (src/App.tsx)
+ *
+ * Hosts singleton AtosSimulationEngine & AtosSoundEngine instances via useRef,
+ * runs a 60fps RAF loop driving simulation physics + audio draining, feeds live
+ * frames directly to NetworkMapView Canvas without React per-frame churn, and
+ * syncs UI snapshots at ~6Hz (+ immediate sync on every user action).
+ */
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AtosSoundEngine,
+  type SoundCategory,
+  type SoundSettings,
+} from './audio/soundEngine';
+import { DispatchConsole } from './components/DispatchConsole';
+import {
+  IncidentControlModal,
+  type IncidentModalMode,
+} from './components/IncidentControlModal';
+import { InterlockingView } from './components/InterlockingView';
+import { NetworkMapView } from './components/NetworkMapView';
+import { RadioLogPanel } from './components/RadioLogPanel';
+import { StationBoardPanel } from './components/StationBoardPanel';
+import { SPEED_STEPS, TopCommandBar } from './components/TopCommandBar';
+import { TrainListPanel } from './components/TrainListPanel';
+import { TutorialOverlay } from './components/TutorialOverlay';
+import { LINES } from './sim/data/lines';
+import { STATIONS } from './sim/data/stations';
+import { AtosSimulationEngine } from './sim/engine';
+import type {
+  DispatchCommand,
+  DispatchResult,
+  FreeModeConfig,
+  IncidentState,
+  LightingOverride,
+  LineId,
+  ManualIncidentInput,
+  SelectionState,
+  SimulationSnapshot,
+  TrainState,
+  WeatherCondition,
+} from './sim/types';
+
+type CenterViewMode = 'NETWORK' | 'LINE_STRIP' | 'INTERLOCKING' | 'SPLIT';
+type RightBottomTab = 'RADIO' | 'BOARD';
+
+const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
+
+export function App(): React.ReactElement {
+  const engineRef = useRef<AtosSimulationEngine | null>(null);
+  const soundRef = useRef<AtosSoundEngine | null>(null);
+
+  if (!engineRef.current) {
+    engineRef.current = new AtosSimulationEngine();
+  }
+  if (!soundRef.current) {
+    soundRef.current = new AtosSoundEngine();
+  }
+
+  const [snapshot, setSnapshot] = useState<SimulationSnapshot>(() =>
+    engineRef.current!.getSnapshot(),
+  );
+  const [soundSettings, setSoundSettings] = useState<SoundSettings>(() =>
+    soundRef.current!.getSettings(),
+  );
+
+  const [centerMode, setCenterMode] = useState<CenterViewMode>('NETWORK');
+  const [selectedLineId, setSelectedLineId] = useState<LineId | 'ALL'>('ALL');
+  const [selection, setSelection] = useState<SelectionState>({ kind: 'NONE' });
+  const [selectedStationId, setSelectedStationId] = useState<string>(
+    () => engineRef.current!.getSnapshot().scenario?.focusStationId ?? 'shinjuku',
+  );
+  const [rightBottomTab, setRightBottomTab] = useState<RightBottomTab>('RADIO');
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
+
+  const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
+  const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [lastResult, setLastResult] = useState<DispatchResult | null>(null);
+  const [toast, setToast] = useState<{ result: DispatchResult; id: number } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const toastSeqRef = useRef(1);
+
+  const [focusTarget, setFocusTarget] = useState<{
+    kind: 'STATION' | 'TRAIN';
+    id: string;
+    nonce: number;
+  } | null>(null);
+  const focusNonceRef = useRef(1);
+  const resultShownRef = useRef(false);
+
+  const sectionKeys = useMemo(() => engineRef.current!.getSectionKeys(), []);
+
+  const syncSnapshot = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    const next = engine.getSnapshot();
+    setSnapshot(next);
+    if (next.scenarioCompleted && next.scenarioResult && !resultShownRef.current) {
+      resultShownRef.current = true;
+      setModalMode('SCENARIO_RESULT');
+    }
+  }, []);
+
+  const showToast = useCallback((result: DispatchResult) => {
+    setLastResult(result);
+    toastSeqRef.current += 1;
+    setToast({ result, id: toastSeqRef.current });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(
+      () => {
+        setToast(null);
+        toastTimerRef.current = null;
+      },
+      result.ok ? 4000 : 5800,
+    );
+  }, []);
+
+  const drainAndPlayAudio = useCallback(() => {
+    const engine = engineRef.current;
+    const sound = soundRef.current;
+    if (!engine || !sound) return;
+    const cues = engine.drainAudioEvents();
+    for (const cue of cues) {
+      sound.play(cue);
+    }
+  }, []);
+
+  // Unlock Web Audio lazily on first user pointer/key gesture
+  useEffect(() => {
+    const unlock = () => {
+      soundRef.current?.unlock();
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    window.addEventListener('keydown', unlock, { passive: true });
+    return () => {
+      window.removeEventListener('pointerdown', unlock);
+      window.removeEventListener('keydown', unlock);
+    };
+  }, []);
+
+  // Cleanup toast timer
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Main 60fps RAF loop driving physics engine + audio + ~6Hz snapshot sync
+  useEffect(() => {
+    let rafId = 0;
+    let lastTs = performance.now();
+    let accumUiMs = 0;
+
+    const frame = (now: number) => {
+      rafId = window.requestAnimationFrame(frame);
+      const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) * 0.001));
+      const dtMs = now - lastTs;
+      lastTs = now;
+
+      const engine = engineRef.current;
+      if (engine) {
+        engine.tick(dtSec);
+        drainAndPlayAudio();
+      }
+
+      accumUiMs += dtMs;
+      if (accumUiMs >= SNAPSHOT_INTERVAL_MS) {
+        accumUiMs = 0;
+        syncSnapshot();
+      }
+    };
+
+    rafId = window.requestAnimationFrame(frame);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [drainAndPlayAudio, syncSnapshot]);
+
+  const getFrame = useCallback(() => engineRef.current!.getLiveRenderFrame(), []);
+
+  const triggerFocus = useCallback((kind: 'STATION' | 'TRAIN', id: string) => {
+    focusNonceRef.current += 1;
+    setFocusTarget({ kind, id, nonce: focusNonceRef.current });
+  }, []);
+
+  // Dispatch wrapper with immediate sync & feedback
+  const handleDispatch = useCallback(
+    (cmd: DispatchCommand, options?: { autoTurnback?: boolean }) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      soundRef.current?.unlock();
+      const res = engine.dispatch(cmd);
+      if (res.ok && cmd.type === 'SHORT_TURN' && options?.autoTurnback !== undefined) {
+        const targetTrain = engine.getLiveRenderFrame().trains.find((t) => t.id === cmd.trainId);
+        if (targetTrain) {
+          targetTrain.autoTurnback = options.autoTurnback;
+        }
+      }
+      drainAndPlayAudio();
+      syncSnapshot();
+      showToast(res);
+    },
+    [drainAndPlayAudio, showToast, syncSnapshot],
+  );
+
+  const handleTogglePause = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    engine.setPaused(!engine.getSnapshot().paused);
+    syncSnapshot();
+  }, [syncSnapshot]);
+
+  const handleSetSpeed = useCallback(
+    (mult: number) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.setSpeedMultiplier(mult);
+      engine.setPaused(false);
+      syncSnapshot();
+    },
+    [syncSnapshot],
+  );
+
+  const handleSetLighting = useCallback(
+    (override: LightingOverride) => {
+      engineRef.current?.setLightingOverride(override);
+      syncSnapshot();
+    },
+    [syncSnapshot],
+  );
+
+  const handleToggleMute = useCallback(() => {
+    const sound = soundRef.current;
+    if (!sound) return;
+    sound.unlock();
+    const cur = sound.getSettings();
+    sound.setMuted(!cur.muted);
+    setSoundSettings(sound.getSettings());
+  }, []);
+
+  const handleSetVolume = useCallback((vol: number) => {
+    const sound = soundRef.current;
+    if (!sound) return;
+    sound.unlock();
+    sound.setVolume(vol);
+    setSoundSettings(sound.getSettings());
+  }, []);
+
+  const handleToggleSoundCategory = useCallback((category: SoundCategory, enabled: boolean) => {
+    const sound = soundRef.current;
+    if (!sound) return;
+    sound.setCategoryEnabled(category, enabled);
+    setSoundSettings(sound.getSettings());
+  }, []);
+
+  // Coordinated selection handling across Map / List / Interlocking / Board
+  const handleSelect = useCallback(
+    (sel: SelectionState) => {
+      setSelection(sel);
+      if (sel.kind === 'STATION') {
+        setSelectedStationId(sel.stationId);
+      } else if (sel.kind === 'TRAIN') {
+        const tr = engineRef.current
+          ?.getLiveRenderFrame()
+          .trains.find((t) => t.id === sel.trainId);
+        const stId = tr?.currentStationId ?? tr?.nextStationId;
+        if (stId) setSelectedStationId(stId);
+      } else if (sel.kind === 'SECTION') {
+        setSelectedStationId(sel.fromStationId);
+      }
+    },
+    [],
+  );
+
+  const handleSelectTrainObj = useCallback(
+    (train: TrainState) => {
+      setSelection({ kind: 'TRAIN', trainId: train.id });
+      const stId = train.currentStationId ?? train.nextStationId;
+      if (stId) setSelectedStationId(stId);
+      triggerFocus('TRAIN', train.id);
+    },
+    [triggerFocus],
+  );
+
+  const handleSelectTrainById = useCallback(
+    (trainId: string) => {
+      const tr = engineRef.current?.getLiveRenderFrame().trains.find((t) => t.id === trainId);
+      setSelection({ kind: 'TRAIN', trainId });
+      const stId = tr?.currentStationId ?? tr?.nextStationId;
+      if (stId) setSelectedStationId(stId);
+      if (tr) triggerFocus('TRAIN', tr.id);
+    },
+    [triggerFocus],
+  );
+
+  const handleFocusStation = useCallback(
+    (stationId: string) => {
+      setSelectedStationId(stationId);
+      setSelection({ kind: 'STATION', stationId });
+      triggerFocus('STATION', stationId);
+    },
+    [triggerFocus],
+  );
+
+  const handleFocusTrainNumber = useCallback(
+    (trainNumber: string) => {
+      const tr = engineRef.current
+        ?.getLiveRenderFrame()
+        .trains.find((t) => t.trainNumber === trainNumber);
+      if (!tr) return;
+      handleSelectTrainObj(tr);
+    },
+    [handleSelectTrainObj],
+  );
+
+  const handleFocusIncident = useCallback(
+    (incident: IncidentState) => {
+      if (incident.lineId && selectedLineId !== 'ALL' && selectedLineId !== incident.lineId) {
+        setSelectedLineId('ALL');
+      }
+      if (incident.stationId && incident.toStationId && incident.lineId) {
+        setSelectedStationId(incident.stationId);
+        setSelection({
+          kind: 'SECTION',
+          sectionKey: `${incident.lineId}:${[incident.stationId, incident.toStationId].sort().join('__')}`,
+          lineId: incident.lineId,
+          fromStationId: incident.stationId,
+          toStationId: incident.toStationId,
+        });
+        triggerFocus('STATION', incident.stationId);
+      } else if (incident.stationId) {
+        handleFocusStation(incident.stationId);
+      }
+      if (centerMode === 'INTERLOCKING' && incident.stationId) {
+        setSelectedStationId(incident.stationId);
+      }
+    },
+    [centerMode, handleFocusStation, selectedLineId, triggerFocus],
+  );
+
+  const handleOpenInterlocking = useCallback(
+    (stationId: string) => {
+      setSelectedStationId(stationId);
+      setCenterMode((prev) => (prev === 'SPLIT' ? 'SPLIT' : 'INTERLOCKING'));
+    },
+    [],
+  );
+
+  const handleSelectScenario = useCallback(
+    (scenarioId: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      soundRef.current?.unlock();
+      resultShownRef.current = false;
+      engine.loadScenario(scenarioId);
+      const next = engine.getSnapshot();
+      setSnapshot(next);
+      setModalMode(null);
+      setSelectedLineId('ALL');
+      setSelection({ kind: 'NONE' });
+      const focusSt = next.scenario?.focusStationId ?? 'tokyo';
+      setSelectedStationId(focusSt);
+      setLastResult(null);
+      soundRef.current?.play('ATOS_CHIME');
+    },
+    [],
+  );
+
+  const handleStartFreeMode = useCallback((config: FreeModeConfig) => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    soundRef.current?.unlock();
+    resultShownRef.current = false;
+    engine.loadFreeMode(config);
+    setSnapshot(engine.getSnapshot());
+    setModalMode(null);
+    setSelectedLineId('ALL');
+    setSelection({ kind: 'NONE' });
+    setSelectedStationId('tokyo');
+    setLastResult(null);
+    soundRef.current?.play('ATOS_CHIME');
+  }, []);
+
+  const handleTriggerIncident = useCallback(
+    (input: ManualIncidentInput) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      soundRef.current?.unlock();
+      const res = engine.triggerManualIncident(input);
+      drainAndPlayAudio();
+      syncSnapshot();
+      showToast(res);
+      setSelectedStationId(input.stationId);
+      triggerFocus('STATION', input.stationId);
+      setModalMode(null);
+    },
+    [drainAndPlayAudio, showToast, syncSnapshot, triggerFocus],
+  );
+
+  const handleApplyWeather = useCallback(
+    (condition: WeatherCondition, windSpeedMs: number) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      soundRef.current?.unlock();
+      engine.setWeatherCondition(condition, windSpeedMs);
+      drainAndPlayAudio();
+      syncSnapshot();
+      showToast({
+        ok: true,
+        code: 'WEATHER_UPDATED',
+        message: `気象設定を更新しました（風速 ${windSpeedMs} m/s）。`,
+        soundCue: 'CLICK_OK',
+      });
+    },
+    [drainAndPlayAudio, showToast, syncSnapshot],
+  );
+
+  // Global keyboard shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'select' || tag === 'textarea' || target?.isContentEditable) {
+        if (e.key === 'Escape') {
+          target?.blur();
+        }
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (tutorialOpen) {
+          setTutorialOpen(false);
+        } else if (modalMode) {
+          setModalMode(null);
+        } else {
+          setSelection({ kind: 'NONE' });
+        }
+        return;
+      }
+
+      if (e.key === '?' || (e.shiftKey && e.key === '/')) {
+        e.preventDefault();
+        setTutorialOpen((prev) => !prev);
+        return;
+      }
+
+      if (modalMode || tutorialOpen) return;
+
+      if (e.code === 'Space') {
+        e.preventDefault();
+        handleTogglePause();
+        return;
+      }
+
+      if (e.key >= '1' && e.key <= '6') {
+        const idx = Number(e.key) - 1;
+        const speed = SPEED_STEPS[idx];
+        if (speed !== undefined) {
+          e.preventDefault();
+          handleSetSpeed(speed);
+        }
+        return;
+      }
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'm') {
+        setCenterMode('NETWORK');
+      } else if (lower === 'l') {
+        setCenterMode('LINE_STRIP');
+        if (selectedLineId === 'ALL') setSelectedLineId('JY');
+      } else if (lower === 'i') {
+        setCenterMode('INTERLOCKING');
+      } else if (lower === 'd') {
+        setCenterMode((prev) => (prev === 'SPLIT' ? 'NETWORK' : 'SPLIT'));
+      } else if (lower === 's') {
+        setRightCollapsed(false);
+        setRightBottomTab((prev) => (prev === 'RADIO' ? 'BOARD' : 'RADIO'));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    handleSetSpeed,
+    handleTogglePause,
+    modalMode,
+    selectedLineId,
+    tutorialOpen,
+  ]);
+
+  // Departure board entries for the currently focused station
+  const departures = useMemo(
+    () => engineRef.current?.getStationDepartures(selectedStationId) ?? [],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [selectedStationId, snapshot.timestampStr, snapshot.trains, snapshot.stationHeld],
+  );
+
+  const emergencyCount = useMemo(
+    () => snapshot.radioLogs.filter((l) => l.category === 'EMERGENCY').length,
+    [snapshot.radioLogs],
+  );
+
+  const selectedTrainId = selection.kind === 'TRAIN' ? selection.trainId : null;
+
+  const selectionBreadcrumb = useMemo(() => {
+    if (selection.kind === 'TRAIN') {
+      const tr = snapshot.trains.find((t) => t.id === selection.trainId);
+      if (tr) return `選択中: ${LINES[tr.lineId].shortName} ${tr.trainNumber}`;
+    } else if (selection.kind === 'STATION') {
+      return `選択中: ${STATIONS[selection.stationId]?.nameJa ?? selection.stationId} 駅`;
+    } else if (selection.kind === 'SECTION') {
+      const from = STATIONS[selection.fromStationId]?.nameJa ?? selection.fromStationId;
+      const to = STATIONS[selection.toStationId]?.nameJa ?? selection.toStationId;
+      return `選択中: ${LINES[selection.lineId].shortName} ${from}〜${to}`;
+    }
+    return `表示駅: ${STATIONS[selectedStationId]?.nameJa ?? selectedStationId}`;
+  }, [selection, snapshot.trains, selectedStationId]);
+
+  const mapViewMode: 'NETWORK' | 'LINE_STRIP' =
+    centerMode === 'LINE_STRIP' ? 'LINE_STRIP' : 'NETWORK';
+
+  return (
+    <div className="atos-app-shell">
+      <TopCommandBar
+        mode={snapshot.mode}
+        scenario={snapshot.scenario}
+        timestampStr={snapshot.timestampStr}
+        paused={snapshot.paused}
+        speedMultiplier={snapshot.speedMultiplier}
+        weather={snapshot.weather}
+        kpi={snapshot.kpi}
+        activeAlertText={snapshot.activeAlertText}
+        incidents={snapshot.incidents}
+        soundSettings={soundSettings}
+        onTogglePause={handleTogglePause}
+        onSetSpeed={handleSetSpeed}
+        onSetLighting={handleSetLighting}
+        onToggleMute={handleToggleMute}
+        onSetVolume={handleSetVolume}
+        onToggleSoundCategory={handleToggleSoundCategory}
+        onOpenScenarioModal={() => setModalMode('SCENARIO_SELECT')}
+        onOpenManualIncident={() => setModalMode('MANUAL_INCIDENT')}
+        onOpenTutorial={() => setTutorialOpen(true)}
+        onFocusIncident={handleFocusIncident}
+      />
+
+      <main className="atos-workspace">
+        {/* Left Dock: Train List */}
+        {!leftCollapsed && (
+          <TrainListPanel
+            trains={snapshot.trains}
+            lineSummaries={snapshot.lineSummaries}
+            selectedLineId={selectedLineId}
+            selectedTrainId={selectedTrainId}
+            onSelectLine={setSelectedLineId}
+            onSelectTrain={handleSelectTrainObj}
+            onCollapse={() => setLeftCollapsed(true)}
+          />
+        )}
+
+        {/* Center Stage */}
+        <div className="atos-center-stage">
+          <div className="atos-center-bar">
+            <div className="atos-center-bar-group">
+              {leftCollapsed && (
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--xs"
+                  onClick={() => setLeftCollapsed(false)}
+                  title="左パネル（在線一覧）を開く"
+                >
+                  ▶ 一覧
+                </button>
+              )}
+              <button
+                type="button"
+                className={`atos-view-tab ${centerMode === 'NETWORK' ? 'is-active' : ''}`}
+                onClick={() => setCenterMode('NETWORK')}
+              >
+                全線運行盤 <span className="atos-kbd">M</span>
+              </button>
+              <button
+                type="button"
+                className={`atos-view-tab ${centerMode === 'LINE_STRIP' ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (selectedLineId === 'ALL') setSelectedLineId('JY');
+                  setCenterMode('LINE_STRIP');
+                }}
+              >
+                路線モニタ <span className="atos-kbd">L</span>
+              </button>
+              <button
+                type="button"
+                className={`atos-view-tab ${centerMode === 'INTERLOCKING' ? 'is-active' : ''}`}
+                onClick={() => setCenterMode('INTERLOCKING')}
+              >
+                電子連動盤 <span className="atos-kbd">I</span>
+              </button>
+              <button
+                type="button"
+                className={`atos-view-tab ${centerMode === 'SPLIT' ? 'is-active' : ''}`}
+                onClick={() => setCenterMode('SPLIT')}
+              >
+                分割表示 <span className="atos-kbd">D</span>
+              </button>
+            </div>
+
+            <div className="atos-center-bar-group">
+              <span className="atos-sel-crumb">{selectionBreadcrumb}</span>
+              {rightCollapsed && (
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--xs"
+                  onClick={() => setRightCollapsed(false)}
+                  title="右パネル（指令・無線）を開く"
+                >
+                  指令 ◀
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="atos-center-content">
+            {(centerMode === 'NETWORK' || centerMode === 'LINE_STRIP') && (
+              <div className="atos-stage-full">
+                <NetworkMapView
+                  getFrame={getFrame}
+                  sectionKeys={sectionKeys}
+                  selectedLineId={selectedLineId}
+                  onSelectLine={setSelectedLineId}
+                  viewMode={mapViewMode}
+                  onViewModeChange={(m) => setCenterMode(m)}
+                  selection={selection}
+                  onSelect={handleSelect}
+                  focusTarget={focusTarget}
+                />
+              </div>
+            )}
+
+            {centerMode === 'INTERLOCKING' && (
+              <div className="atos-stage-scroll">
+                <InterlockingView
+                  stationId={selectedStationId}
+                  onStationChange={handleFocusStation}
+                  stationLayouts={snapshot.stationLayouts}
+                  blocks={snapshot.blocks}
+                  trains={snapshot.trains}
+                  depots={snapshot.depots}
+                  junctionPriority={snapshot.junctionPriority}
+                  selectedTrainId={selectedTrainId}
+                  onSelectTrain={handleSelectTrainById}
+                  onDispatch={handleDispatch}
+                />
+              </div>
+            )}
+
+            {centerMode === 'SPLIT' && (
+              <div className="atos-stage-split">
+                <div className="atos-split-top">
+                  <NetworkMapView
+                    getFrame={getFrame}
+                    sectionKeys={sectionKeys}
+                    selectedLineId={selectedLineId}
+                    onSelectLine={setSelectedLineId}
+                    viewMode="NETWORK"
+                    onViewModeChange={(m) => {
+                      if (m === 'LINE_STRIP') setCenterMode('LINE_STRIP');
+                    }}
+                    selection={selection}
+                    onSelect={handleSelect}
+                    focusTarget={focusTarget}
+                  />
+                </div>
+                <div className="atos-split-bottom">
+                  <InterlockingView
+                    stationId={selectedStationId}
+                    onStationChange={handleFocusStation}
+                    stationLayouts={snapshot.stationLayouts}
+                    blocks={snapshot.blocks}
+                    trains={snapshot.trains}
+                    depots={snapshot.depots}
+                    junctionPriority={snapshot.junctionPriority}
+                    selectedTrainId={selectedTrainId}
+                    onSelectTrain={handleSelectTrainById}
+                    onDispatch={handleDispatch}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Right Dock: Dispatch Console + Radio Log / Station Board */}
+        {!rightCollapsed && (
+          <aside className="atos-dock-right" aria-label="指令コンソール・情報盤">
+            <div className="atos-right-top">
+              <DispatchConsole
+                selection={selection}
+                trains={snapshot.trains}
+                blocks={snapshot.blocks}
+                stationLayouts={snapshot.stationLayouts}
+                stationHeld={snapshot.stationHeld}
+                throughServices={snapshot.throughServices}
+                depots={snapshot.depots}
+                junctionPriority={snapshot.junctionPriority}
+                lastResult={lastResult}
+                onDispatch={handleDispatch}
+                onOpenInterlocking={handleOpenInterlocking}
+              />
+            </div>
+
+            <div className="atos-right-bottom">
+              <div className="atos-right-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightBottomTab === 'RADIO'}
+                  className={`atos-dock-tab ${rightBottomTab === 'RADIO' ? 'is-active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setRightBottomTab('RADIO')}
+                >
+                  列車無線・ログ
+                  {emergencyCount > 0 && (
+                    <span className="atos-badge-dot">{emergencyCount}</span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={rightBottomTab === 'BOARD'}
+                  className={`atos-dock-tab ${rightBottomTab === 'BOARD' ? 'is-active' : ''}`}
+                  style={{ flex: 1 }}
+                  onClick={() => setRightBottomTab('BOARD')}
+                >
+                  発車標 ({STATIONS[selectedStationId]?.nameJa ?? ''})
+                </button>
+                <button
+                  type="button"
+                  className="atos-dock-tab"
+                  style={{ flex: '0 0 28px', padding: 0 }}
+                  onClick={() => setRightCollapsed(true)}
+                  title="右パネルを閉じる"
+                >
+                  ▶
+                </button>
+              </div>
+
+              <div className="atos-right-tab-content">
+                {rightBottomTab === 'RADIO' ? (
+                  <RadioLogPanel
+                    logs={snapshot.radioLogs}
+                    onFocusStation={handleFocusStation}
+                    onFocusTrainNumber={handleFocusTrainNumber}
+                  />
+                ) : (
+                  <div className="atos-right-board-scroll">
+                    <StationBoardPanel
+                      stationId={selectedStationId}
+                      departures={departures}
+                      timestampStr={snapshot.timestampStr}
+                      onSelectTrain={handleSelectTrainById}
+                      onOpenInterlocking={handleOpenInterlocking}
+                    />
+                  </div>
+                )}
+              </div>
+            </div>
+          </aside>
+        )}
+      </main>
+
+      {/* Modals & Overlays */}
+      <IncidentControlModal
+        mode={modalMode}
+        currentScenarioId={snapshot.scenario?.id ?? null}
+        scenarioResult={snapshot.scenarioResult}
+        currentWeather={snapshot.weather}
+        onClose={() => setModalMode(null)}
+        onSelectScenario={handleSelectScenario}
+        onStartFreeMode={handleStartFreeMode}
+        onTriggerIncident={handleTriggerIncident}
+        onApplyWeather={handleApplyWeather}
+      />
+
+      <TutorialOverlay open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
+
+      {/* Dispatch Feedback Toast */}
+      {toast && (
+        <div className="atos-toast-container">
+          <div
+            className={`atos-toast ${toast.result.ok ? 'is-ok' : 'is-err'}`}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="atos-toast-status">
+              {toast.result.ok ? '✓ 指令完了' : '✕ 連動拒否'}
+            </span>
+            <span className="atos-toast-msg">{toast.result.message}</span>
+            <button
+              type="button"
+              className="atos-btn atos-btn--xs atos-btn--ghost atos-toast-close"
+              onClick={() => setToast(null)}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

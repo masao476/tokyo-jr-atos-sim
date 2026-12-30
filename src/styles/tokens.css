@@ -1,0 +1,84 @@
+/**
+ * TOKYO ATOS-23 — Design Tokens (src/styles/tokens.css)
+ * Authentic JR East matte dark control-room monitor palette.
+ * Zero external URLs, zero purple-on-dark, zero neon glows.
+ */
+
+:root {
+  /* Core Surfaces */
+  --atos-bg-canvas: #0b1016;
+  --atos-bg-deep: #080c11;
+  --atos-bg-panel: #111822;
+  --atos-bg-panel-alt: #0e141c;
+  --atos-bg-elevated: #182230;
+  --atos-bg-hover: #1f2b3c;
+  --atos-bg-active: #15283a;
+  --atos-bg-input: #0c121a;
+
+  /* Crisp Borders */
+  --atos-border: #253244;
+  --atos-border-subtle: #1b2533;
+  --atos-border-strong: #384a62;
+  --atos-border-focus: #38bdf8;
+
+  /* Typography Colors */
+  --atos-text-primary: #e5ecf3;
+  --atos-text-secondary: #90a4b8;
+  --atos-text-muted: #65798d;
+  --atos-text-inverse: #0b1016;
+
+  /* Semantic Status Colors (Signal Standard) */
+  --atos-ok: #22c55e;
+  --atos-ok-soft: #6ee7b7;
+  --atos-ok-bg: #0e2418;
+  --atos-ok-border: #1e6039;
+
+  --atos-info: #38bdf8;
+  --atos-info-soft: #bae6fd;
+  --atos-info-bg: #0f2536;
+  --atos-info-border: #1e5a82;
+
+  --atos-warn: #f59e0b;
+  --atos-warn-soft: #fcd34d;
+  --atos-warn-bg: #2a1e09;
+  --atos-warn-border: #875912;
+
+  --atos-danger: #ef4444;
+  --atos-danger-soft: #fca5a5;
+  --atos-danger-bg: #2b1216;
+  --atos-danger-border: #8f262e;
+
+  --atos-orange: #f97316;
+  --atos-orange-bg: #2b180b;
+  --atos-orange-border: #8d4214;
+
+  /* Signal Aspects */
+  --aspect-r: #ef4444;
+  --aspect-yy: #f97316;
+  --aspect-y: #facc15;
+  --aspect-yg: #a3e635;
+  --aspect-g: #22c55e;
+
+  /* Typography */
+  --atos-font-sans: "Hiragino Kaku Gothic ProN", "BIZ UDGothic", "Yu Gothic UI", "Yu Gothic", "Meiryo", "Noto Sans CJK JP", system-ui, -apple-system, sans-serif;
+  --atos-font-mono: "SFMono-Regular", Consolas, "Liberation Mono", "DejaVu Sans Mono", ui-monospace, monospace;
+
+  /* Sizing & Shape */
+  --atos-radius-xs: 2px;
+  --atos-radius-sm: 3px;
+  --atos-radius-md: 4px;
+  --atos-radius-lg: 6px;
+
+  --atos-topbar-h: 54px;
+  --atos-ticker-h: 28px;
+  --atos-centerbar-h: 32px;
+  --atos-dock-left-w: 274px;
+  --atos-dock-right-w: 364px;
+
+  /* Z-index layers */
+  --z-stage: 1;
+  --z-toolbar: 10;
+  --z-popover: 40;
+  --z-toast: 60;
+  --z-modal: 80;
+}

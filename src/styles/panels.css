@@ -1,0 +1,1683 @@
+/**
+ * TOKYO ATOS-23 — Panels, Controls, Modals & Harmonized Component Styling
+ * (src/styles/panels.css)
+ * Authentic JR East matte dark control room aesthetic.
+ */
+
+/* ==========================================================================
+   1. Shared Compact Controls
+   ========================================================================== */
+
+.atos-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+  border-radius: var(--atos-radius-sm);
+  border: 1px solid var(--atos-border-strong);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+  white-space: nowrap;
+  transition: background-color 100ms ease, border-color 100ms ease;
+}
+
+.atos-btn:hover:not(:disabled) {
+  background-color: var(--atos-bg-hover);
+  border-color: #4c627f;
+}
+
+.atos-btn--sm {
+  padding: 3px 6px;
+  font-size: 10.5px;
+}
+
+.atos-btn--xs {
+  padding: 2px 5px;
+  font-size: 10px;
+}
+
+.atos-btn--ghost {
+  background-color: transparent;
+  border-color: var(--atos-border);
+  color: var(--atos-text-secondary);
+}
+
+.atos-btn--ghost:hover:not(:disabled) {
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-btn--active {
+  background-color: var(--atos-info-bg);
+  border-color: var(--atos-info);
+  color: var(--atos-info-soft);
+}
+
+.atos-btn--ok {
+  background-color: var(--atos-ok-bg);
+  border-color: var(--atos-ok-border);
+  color: var(--atos-ok-soft);
+}
+
+.atos-btn--ok:hover:not(:disabled) {
+  background-color: #143622;
+  border-color: var(--atos-ok);
+}
+
+.atos-btn--warn {
+  background-color: var(--atos-warn-bg);
+  border-color: var(--atos-warn-border);
+  color: var(--atos-warn-soft);
+}
+
+.atos-btn--warn:hover:not(:disabled) {
+  background-color: #3a2a0d;
+  border-color: var(--atos-warn);
+}
+
+.atos-btn--danger {
+  background-color: var(--atos-danger-bg);
+  border-color: var(--atos-danger-border);
+  color: var(--atos-danger-soft);
+}
+
+.atos-btn--danger:hover:not(:disabled) {
+  background-color: #3d181e;
+  border-color: var(--atos-danger);
+}
+
+.atos-input,
+.atos-select {
+  background-color: var(--atos-bg-input);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+  color: var(--atos-text-primary);
+  font-size: 11px;
+  padding: 4px 6px;
+  min-width: 0;
+}
+
+.atos-input::placeholder {
+  color: var(--atos-text-muted);
+}
+
+.atos-input:focus,
+.atos-select:focus {
+  border-color: var(--atos-border-focus);
+  outline: none;
+}
+
+.atos-line-code {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 4px;
+  border-radius: var(--atos-radius-xs);
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1.15;
+  flex-shrink: 0;
+  letter-spacing: 0.02em;
+}
+
+.atos-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  padding: 1px 4px;
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--atos-text-primary);
+  background-color: var(--atos-bg-elevated);
+  border: 1px solid var(--atos-border-strong);
+  border-bottom-width: 2px;
+  border-radius: 3px;
+}
+
+/* ==========================================================================
+   2. Top Command Bar & Alert Ticker
+   ========================================================================== */
+
+.atos-topbar-wrap {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  z-index: var(--z-toolbar);
+}
+
+.atos-topbar {
+  height: var(--atos-topbar-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 10px;
+  background-color: var(--atos-bg-panel);
+  border-bottom: 1px solid var(--atos-border);
+  overflow: visible;
+}
+
+.atos-topbar-section {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.atos-topbar-brand-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.atos-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.atos-brand-lamp {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background-color: var(--atos-ok);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  flex-shrink: 0;
+}
+
+.atos-brand-lamp.is-warn {
+  background-color: var(--atos-warn);
+}
+
+.atos-brand-lamp.is-danger {
+  background-color: var(--atos-danger);
+  animation: atos-pulse 1s ease-in-out infinite;
+}
+
+.atos-brand-title {
+  font-family: var(--atos-font-mono);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: var(--atos-text-primary);
+  white-space: nowrap;
+}
+
+.atos-scenario-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 225px;
+  padding: 3px 7px;
+  border-radius: var(--atos-radius-sm);
+  border: 1px solid var(--atos-border);
+  background-color: var(--atos-bg-panel-alt);
+  color: var(--atos-text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.atos-scenario-badge:hover {
+  border-color: var(--atos-border-strong);
+  color: var(--atos-text-primary);
+}
+
+.atos-scenario-diff {
+  padding: 1px 4px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 700;
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-info-soft);
+  border: 1px solid var(--atos-info-border);
+  flex-shrink: 0;
+}
+
+.atos-scenario-diff.is-free {
+  background-color: var(--atos-ok-bg);
+  color: var(--atos-ok-soft);
+  border-color: var(--atos-ok-border);
+}
+
+.atos-topbar-divider {
+  width: 1px;
+  height: 26px;
+  background-color: var(--atos-border);
+  flex-shrink: 0;
+}
+
+.atos-clock-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+}
+
+.atos-clock-time {
+  font-family: var(--atos-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #f8fafc;
+}
+
+.atos-phase-chip {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 2px;
+  border: 1px solid var(--atos-border);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-secondary);
+}
+
+.atos-phase-chip.is-day {
+  color: #fde68a;
+  border-color: #6b531c;
+  background-color: #211a0b;
+}
+
+.atos-phase-chip.is-night {
+  color: #93c5fd;
+  border-color: #25456b;
+  background-color: #0e1a2b;
+}
+
+.atos-phase-chip.is-dusk,
+.atos-phase-chip.is-dawn {
+  color: #fdba74;
+  border-color: #6e3f1d;
+  background-color: #22160d;
+}
+
+.atos-seg-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+  overflow: hidden;
+  background-color: var(--atos-bg-deep);
+}
+
+.atos-seg-btn {
+  padding: 3px 6px;
+  font-size: 10px;
+  font-weight: 700;
+  border: none;
+  border-right: 1px solid var(--atos-border-subtle);
+  background-color: transparent;
+  color: var(--atos-text-secondary);
+  white-space: nowrap;
+}
+
+.atos-seg-btn:last-child {
+  border-right: none;
+}
+
+.atos-seg-btn:hover {
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-seg-btn.is-active {
+  background-color: var(--atos-info-bg);
+  color: var(--atos-info-soft);
+}
+
+.atos-seg-btn.is-paused {
+  background-color: var(--atos-warn-bg);
+  color: var(--atos-warn-soft);
+}
+
+.atos-weather-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 8px;
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+  background-color: var(--atos-bg-panel-alt);
+  font-size: 10.5px;
+  color: var(--atos-text-primary);
+  white-space: nowrap;
+}
+
+.atos-weather-chip.is-warn {
+  border-color: var(--atos-warn-border);
+  background-color: var(--atos-warn-bg);
+  color: var(--atos-warn-soft);
+}
+
+.atos-weather-chip.is-danger {
+  border-color: var(--atos-danger-border);
+  background-color: var(--atos-danger-bg);
+  color: var(--atos-danger-soft);
+}
+
+.atos-kpi-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atos-kpi-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  padding: 2px 6px;
+  background-color: var(--atos-bg-panel-alt);
+  border: 1px solid var(--atos-border-subtle);
+  border-radius: var(--atos-radius-sm);
+  min-width: 58px;
+  line-height: 1.15;
+}
+
+.atos-kpi-label {
+  font-size: 9px;
+  color: var(--atos-text-muted);
+  white-space: nowrap;
+}
+
+.atos-kpi-value {
+  font-family: var(--atos-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+}
+
+.atos-kpi-value.is-ok {
+  color: var(--atos-ok-soft);
+}
+
+.atos-kpi-value.is-warn {
+  color: var(--atos-warn-soft);
+}
+
+.atos-kpi-value.is-danger {
+  color: var(--atos-danger-soft);
+}
+
+.atos-sound-wrap {
+  position: relative;
+}
+
+.atos-sound-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  width: 224px;
+  padding: 10px;
+  background-color: var(--atos-bg-elevated);
+  border: 1px solid var(--atos-border-strong);
+  border-radius: var(--atos-radius-md);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+  z-index: var(--z-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.atos-sound-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--atos-text-primary);
+}
+
+.atos-sound-slider {
+  width: 100%;
+  accent-color: var(--atos-info);
+  cursor: pointer;
+}
+
+/* Conditional Alert Ticker */
+.atos-alert-ticker {
+  height: var(--atos-ticker-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 0 12px;
+  background-color: #261416;
+  border-bottom: 1px solid var(--atos-danger-border);
+  color: #fecaca;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+  border-top: none;
+  border-left: none;
+  border-right: none;
+}
+
+.atos-alert-ticker:hover {
+  background-color: #31191d;
+}
+
+.atos-alert-ticker.is-warn {
+  background-color: #271d0b;
+  border-bottom-color: var(--atos-warn-border);
+  color: #fde68a;
+}
+
+.atos-alert-ticker.is-warn:hover {
+  background-color: #33260f;
+}
+
+.atos-alert-ticker-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.atos-alert-ticker-tag {
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 800;
+  background-color: var(--atos-danger);
+  color: #fff;
+  flex-shrink: 0;
+}
+
+.atos-alert-ticker.is-warn .atos-alert-ticker-tag {
+  background-color: var(--atos-warn);
+  color: #0b1016;
+}
+
+.atos-alert-ticker-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atos-alert-ticker-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 10px;
+  opacity: 0.9;
+}
+
+/* ==========================================================================
+   3. Center Bar Tabs
+   ========================================================================== */
+
+.atos-view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-secondary);
+  white-space: nowrap;
+}
+
+.atos-view-tab:hover {
+  background-color: var(--atos-bg-hover);
+  color: var(--atos-text-primary);
+}
+
+.atos-view-tab.is-active {
+  background-color: var(--atos-info-bg);
+  border-color: var(--atos-info);
+  color: var(--atos-info-soft);
+}
+
+.atos-sel-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--atos-text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ==========================================================================
+   4. Left Dock: Train List Panel
+   ========================================================================== */
+
+.atos-panel-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-panel-title {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  color: var(--atos-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atos-panel-count {
+  font-family: var(--atos-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-secondary);
+  border: 1px solid var(--atos-border);
+}
+
+.atos-line-grid {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  padding: 6px;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-line-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 3px 5px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border-subtle);
+  border-left-width: 3px;
+  border-radius: var(--atos-radius-xs);
+  text-align: left;
+  font-size: 10px;
+  color: var(--atos-text-secondary);
+  min-width: 0;
+}
+
+.atos-line-chip:hover {
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-line-chip.is-active {
+  background-color: var(--atos-bg-active);
+  border-color: var(--atos-border-strong);
+  color: var(--atos-text-primary);
+}
+
+.atos-line-chip.is-suspended {
+  border-color: var(--atos-danger-border);
+  background-color: var(--atos-danger-bg);
+}
+
+.atos-line-chip-id {
+  font-family: var(--atos-font-mono);
+  font-weight: 800;
+  color: var(--atos-text-primary);
+}
+
+.atos-line-chip-meta {
+  font-family: var(--atos-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 9.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.atos-line-chip-delay {
+  color: var(--atos-warn-soft);
+  font-weight: 700;
+}
+
+.atos-line-chip-susp {
+  color: var(--atos-danger-soft);
+  font-weight: 800;
+}
+
+.atos-list-controls {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px;
+  border-bottom: 1px solid var(--atos-border);
+  background-color: var(--atos-bg-panel);
+}
+
+.atos-sort-tabs {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+
+.atos-train-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  background-color: var(--atos-bg-deep);
+}
+
+.atos-train-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 36px 32px minmax(0, 1fr) 46px;
+  grid-template-rows: auto auto;
+  column-gap: 5px;
+  row-gap: 2px;
+  align-items: center;
+  padding: 5px 6px;
+  background-color: transparent;
+  border: none;
+  border-bottom: 1px solid #161f2c;
+  text-align: left;
+}
+
+.atos-train-row:hover {
+  background-color: #141d28;
+}
+
+.atos-train-row.is-selected {
+  background-color: #162b40;
+  box-shadow: inset 3px 0 0 var(--atos-info);
+}
+
+.atos-train-row.is-faulted {
+  background-color: #241216;
+  box-shadow: inset 3px 0 0 var(--atos-danger);
+}
+
+.atos-train-row.is-held {
+  box-shadow: inset 3px 0 0 var(--atos-warn);
+}
+
+.atos-train-num {
+  font-family: var(--atos-font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+  grid-row: 1;
+  grid-column: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.atos-train-type {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 3px;
+  border-radius: 2px;
+  border: 1px solid var(--atos-border);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-secondary);
+  text-align: center;
+  grid-row: 2;
+  grid-column: 1;
+}
+
+.atos-train-aspect {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--atos-text-secondary);
+  grid-row: 2;
+  grid-column: 2;
+}
+
+.atos-aspect-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.atos-train-loc {
+  grid-row: 1;
+  grid-column: 3;
+  font-size: 10.5px;
+  color: var(--atos-text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atos-train-dest {
+  grid-row: 2;
+  grid-column: 3;
+  font-size: 9.5px;
+  color: var(--atos-text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atos-train-delay {
+  grid-row: 1;
+  grid-column: 4;
+  text-align: right;
+  font-family: var(--atos-font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--atos-ok-soft);
+}
+
+.atos-train-delay.is-late {
+  color: var(--atos-warn-soft);
+}
+
+.atos-train-delay.is-severe {
+  color: var(--atos-danger-soft);
+}
+
+.atos-train-speed {
+  grid-row: 2;
+  grid-column: 4;
+  text-align: right;
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  color: var(--atos-text-secondary);
+}
+
+/* ==========================================================================
+   5. Right Dock Top: Dispatch Console
+   ========================================================================== */
+
+.atos-console {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--atos-bg-panel);
+}
+
+.atos-console-tabs {
+  flex: 0 0 30px;
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-dock-tab {
+  border: none;
+  border-right: 1px solid var(--atos-border-subtle);
+  border-bottom: 2px solid transparent;
+  background-color: transparent;
+  color: var(--atos-text-secondary);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.atos-dock-tab:last-child {
+  border-right: none;
+}
+
+.atos-dock-tab:hover {
+  color: var(--atos-text-primary);
+  background-color: var(--atos-bg-elevated);
+}
+
+.atos-dock-tab.is-active {
+  color: var(--atos-info-soft);
+  border-bottom-color: var(--atos-info);
+  background-color: var(--atos-bg-panel);
+}
+
+.atos-console-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.atos-console-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background-color: var(--atos-bg-panel-alt);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-md);
+}
+
+.atos-section-label {
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--atos-text-secondary);
+  letter-spacing: 0.04em;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atos-entity-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--atos-border-subtle);
+}
+
+.atos-entity-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.atos-entity-sub {
+  font-size: 10px;
+  color: var(--atos-text-secondary);
+  margin-top: 2px;
+}
+
+.atos-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.atos-stat-box {
+  padding: 4px 5px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border-subtle);
+  border-radius: var(--atos-radius-xs);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.atos-stat-box span:first-child {
+  font-size: 9px;
+  color: var(--atos-text-muted);
+}
+
+.atos-stat-box span:last-child {
+  font-family: var(--atos-font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+}
+
+.atos-btn-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.atos-btn-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.atos-field-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.atos-field-row .atos-select {
+  flex: 1 1 auto;
+}
+
+.atos-feedback-strip {
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border-top: 1px solid var(--atos-border);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.atos-feedback-strip.is-ok {
+  background-color: var(--atos-ok-bg);
+  color: var(--atos-ok-soft);
+  border-top-color: var(--atos-ok-border);
+}
+
+.atos-feedback-strip.is-err {
+  background-color: var(--atos-danger-bg);
+  color: var(--atos-danger-soft);
+  border-top-color: var(--atos-danger-border);
+}
+
+/* Through-Service Switches */
+.atos-through-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+}
+
+.atos-through-card.is-abnormal {
+  border-color: var(--atos-warn-border);
+  background-color: #1c170b;
+}
+
+.atos-through-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.atos-through-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--atos-text-primary);
+}
+
+.atos-through-desc {
+  font-size: 10px;
+  color: var(--atos-text-secondary);
+}
+
+/* Depot Launcher Cards */
+.atos-depot-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 8px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+}
+
+.atos-depot-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.atos-depot-name {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--atos-text-primary);
+}
+
+.atos-depot-spare {
+  font-family: var(--atos-font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid var(--atos-ok-border);
+  background-color: var(--atos-ok-bg);
+  color: var(--atos-ok-soft);
+}
+
+.atos-depot-spare.is-empty {
+  border-color: var(--atos-border);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-muted);
+}
+
+/* Empty Console Prompt */
+.atos-empty-console {
+  padding: 14px 10px;
+  border: 1px dashed var(--atos-border-strong);
+  border-radius: var(--atos-radius-md);
+  background-color: var(--atos-bg-deep);
+  color: var(--atos-text-secondary);
+  font-size: 11px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+/* ==========================================================================
+   6. Right Dock Bottom: Radio Log Panel
+   ========================================================================== */
+
+.atos-radio-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background-color: var(--atos-bg-panel);
+}
+
+.atos-radio-filters {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 5px 6px;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-radio-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 6px;
+  background-color: var(--atos-bg-deep);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.atos-log-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 6px;
+  background-color: #0d131b;
+  border: 1px solid #182230;
+  border-left-width: 3px;
+  border-radius: 2px;
+}
+
+.atos-log-entry.cat-EMERGENCY {
+  border-left-color: var(--atos-danger);
+  background-color: #1f1114;
+}
+
+.atos-log-entry.cat-DRIVER {
+  border-left-color: #38bdf8;
+}
+
+.atos-log-entry.cat-STATION {
+  border-left-color: #a3e635;
+}
+
+.atos-log-entry.cat-DISPATCH {
+  border-left-color: #f59e0b;
+}
+
+.atos-log-entry.cat-ATOS {
+  border-left-color: #22c55e;
+}
+
+.atos-log-entry.cat-WEATHER {
+  border-left-color: #0ea5e9;
+  background-color: #0e1924;
+}
+
+.atos-log-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 9.5px;
+}
+
+.atos-log-time {
+  font-family: var(--atos-font-mono);
+  font-weight: 700;
+  color: var(--atos-text-muted);
+}
+
+.atos-log-cat {
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: 9px;
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-log-cat.cat-EMERGENCY {
+  background-color: var(--atos-danger-bg);
+  color: var(--atos-danger-soft);
+}
+
+.atos-log-cat.cat-DISPATCH {
+  background-color: var(--atos-warn-bg);
+  color: var(--atos-warn-soft);
+}
+
+.atos-log-cat.cat-ATOS {
+  background-color: var(--atos-ok-bg);
+  color: var(--atos-ok-soft);
+}
+
+.atos-log-cat.cat-WEATHER,
+.atos-log-cat.cat-DRIVER {
+  background-color: var(--atos-info-bg);
+  color: var(--atos-info-soft);
+}
+
+.atos-log-link {
+  border: none;
+  background: transparent;
+  padding: 0 3px;
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--atos-info-soft);
+  text-decoration: underline;
+  text-decoration-color: rgba(186, 230, 253, 0.35);
+}
+
+.atos-log-link:hover {
+  color: #fff;
+}
+
+.atos-log-text {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--atos-text-primary);
+}
+
+.atos-badge-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 15px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 2px;
+  font-family: var(--atos-font-mono);
+  font-size: 9px;
+  font-weight: 800;
+  background-color: var(--atos-danger);
+  color: #fff;
+}
+
+/* ==========================================================================
+   7. Modals (Scenario Select / Manual Incident / Result / Tutorial)
+   ========================================================================== */
+
+.atos-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(5, 8, 12, 0.78);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: var(--z-modal);
+}
+
+.atos-modal {
+  width: min(920px, 100%);
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
+  background-color: var(--atos-bg-panel);
+  border: 1px solid var(--atos-border-strong);
+  border-radius: var(--atos-radius-lg);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+  overflow: hidden;
+}
+
+.atos-modal--narrow {
+  width: min(640px, 100%);
+}
+
+.atos-modal-header {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-modal-title {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.atos-modal-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.atos-modal-footer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px;
+  background-color: var(--atos-bg-panel-alt);
+  border-top: 1px solid var(--atos-border);
+}
+
+.atos-scenario-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 10px;
+}
+
+.atos-scenario-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 12px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-md);
+}
+
+.atos-scenario-card.is-current {
+  border-color: var(--atos-info);
+  background-color: #0e1d2b;
+}
+
+.atos-scenario-obj {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 10.5px;
+  color: var(--atos-text-secondary);
+  line-height: 1.45;
+}
+
+.atos-free-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 8px;
+}
+
+.atos-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.atos-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--atos-text-secondary);
+}
+
+.atos-inc-type-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+@media (max-width: 720px) {
+  .atos-inc-type-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .atos-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Scenario Result Grade Stamp */
+.atos-result-hero {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding: 14px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-md);
+}
+
+.atos-grade-stamp {
+  width: 78px;
+  height: 78px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--atos-font-mono);
+  font-size: 46px;
+  font-weight: 900;
+  border-radius: var(--atos-radius-md);
+  border: 3px solid var(--atos-border-strong);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+}
+
+.atos-grade-stamp.grade-S {
+  color: #fde047;
+  border-color: #ca8a04;
+  background-color: #292007;
+}
+
+.atos-grade-stamp.grade-A {
+  color: var(--atos-ok-soft);
+  border-color: var(--atos-ok);
+  background-color: var(--atos-ok-bg);
+}
+
+.atos-grade-stamp.grade-B {
+  color: var(--atos-info-soft);
+  border-color: var(--atos-info);
+  background-color: var(--atos-info-bg);
+}
+
+.atos-grade-stamp.grade-C {
+  color: var(--atos-warn-soft);
+  border-color: var(--atos-warn);
+  background-color: var(--atos-warn-bg);
+}
+
+.atos-grade-stamp.grade-D {
+  color: var(--atos-danger-soft);
+  border-color: var(--atos-danger);
+  background-color: var(--atos-danger-bg);
+}
+
+.atos-result-kpis {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.atos-result-kpi {
+  padding: 8px 10px;
+  background-color: var(--atos-bg-deep);
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.atos-result-kpi span:first-child {
+  font-size: 10px;
+  color: var(--atos-text-muted);
+}
+
+.atos-result-kpi span:last-child {
+  font-family: var(--atos-font-mono);
+  font-size: 16px;
+  font-weight: 800;
+  color: var(--atos-text-primary);
+}
+
+/* Shortcuts Table */
+.atos-shortcut-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+}
+
+.atos-shortcut-table th,
+.atos-shortcut-table td {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--atos-border-subtle);
+  text-align: left;
+}
+
+.atos-shortcut-table th {
+  color: var(--atos-text-muted);
+  font-weight: 700;
+  background-color: var(--atos-bg-panel-alt);
+}
+
+/* ==========================================================================
+   8. Dispatch Feedback Toast Banner
+   ========================================================================== */
+
+.atos-toast-container {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  max-width: min(740px, calc(100vw - 32px));
+  pointer-events: auto;
+}
+
+.atos-toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--atos-radius-md);
+  border: 1px solid var(--atos-border-strong);
+  background-color: var(--atos-bg-elevated);
+  color: var(--atos-text-primary);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.atos-toast-status {
+  font-weight: 900;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.atos-toast-msg {
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.atos-toast-close {
+  margin-left: 4px;
+  flex-shrink: 0;
+}
+
+.atos-toast.is-ok {
+  background-color: #0e2619;
+  border-color: var(--atos-ok);
+  color: #dcfce7;
+}
+
+.atos-toast.is-err {
+  background-color: #2f1216;
+  border-color: var(--atos-danger);
+  color: #fee2e2;
+}
+
+/* ==========================================================================
+   9. Harmonizing Agent 7 (atos-map-*) & Agent 8 (atos-il-*, atos-board-*)
+   Without modifying their component files.
+   ========================================================================== */
+
+/* Hide duplicate map mode buttons under unified center view tabs */
+.atos-center-stage .atos-map-mode-toggle {
+  display: none !important;
+}
+
+.atos-map-toolbar {
+  font-family: var(--atos-font-sans);
+  flex-wrap: wrap !important;
+  row-gap: 4px !important;
+  padding: 5px 8px !important;
+}
+
+.atos-map-line-pills {
+  flex-wrap: wrap !important;
+  overflow-x: visible !important;
+  row-gap: 4px !important;
+  column-gap: 4px !important;
+  padding-bottom: 0 !important;
+}
+
+.atos-map-line-pill {
+  padding: 2px 6px !important;
+  font-size: 11px !important;
+}
+
+.atos-map-ctrl-btn:hover,
+.atos-map-mode-btn:hover,
+.atos-map-line-pill:hover {
+  filter: brightness(1.14);
+}
+
+.atos-map-tooltip {
+  font-family: var(--atos-font-sans);
+}
+
+.atos-il-panel,
+.atos-board-panel {
+  border-radius: var(--atos-radius-md);
+}
+
+.atos-board-subtitle {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.atos-board-groups {
+  grid-template-columns: 1fr !important;
+}
+
+.atos-board-platform-head {
+  flex-wrap: nowrap;
+  overflow: hidden;
+  gap: 6px;
+}
+
+.atos-board-platform-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.atos-board-platform-head > span:last-child {
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-size: 9px !important;
+}
+
+.atos-right-board-scroll .atos-board-row {
+  grid-template-columns: 4px 36px 40px minmax(64px, 1fr) 28px 48px 34px !important;
+  gap: 4px !important;
+  padding: 5px 6px 5px 4px !important;
+}
+
+.atos-stage-scroll .atos-il-panel,
+.atos-split-bottom .atos-il-panel {
+  min-width: 720px;
+}
+
+@keyframes atos-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.4;
+  }
+}
+
+/* Compact TopCommandBar fit for 1280px–1460px screens */
+@media (max-width: 1460px) {
+  .atos-topbar {
+    gap: 6px;
+    padding: 0 7px;
+  }
+  .atos-topbar-section,
+  .atos-topbar-brand-group {
+    gap: 5px;
+  }
+  .atos-scenario-badge {
+    max-width: 168px;
+    padding: 2px 6px;
+  }
+  .atos-clock-box {
+    padding: 2px 6px;
+    gap: 4px;
+  }
+  .atos-clock-time {
+    font-size: 13.5px;
+  }
+  .atos-seg-btn {
+    padding: 3px 5px;
+    font-size: 9.5px;
+  }
+  .atos-weather-chip {
+    padding: 2px 6px;
+    gap: 4px;
+    font-size: 10px;
+  }
+  .atos-kpi-strip {
+    gap: 4px;
+  }
+  .atos-kpi-item {
+    min-width: 48px;
+    padding: 2px 5px;
+  }
+  .atos-kpi-value {
+    font-size: 11px;
+  }
+  .atos-btn--sm {
+    padding: 3px 6px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 1220px) {
+  .atos-topbar {
+    flex-wrap: wrap;
+    height: auto;
+    min-height: var(--atos-topbar-h);
+    padding: 5px 8px;
+  }
+  .atos-scenario-badge {
+    max-width: 150px;
+  }
+}
+

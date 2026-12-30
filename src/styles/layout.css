@@ -1,0 +1,287 @@
+/**
+ * TOKYO ATOS-23 — Shell Layout & Base Reset (src/styles/layout.css)
+ * Full-viewport fixed control-room grid with crisp matte dividers.
+ */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--atos-bg-canvas);
+  color: var(--atos-text-primary);
+  font-family: var(--atos-font-sans);
+  font-size: 12px;
+  line-height: 1.4;
+  -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1px solid var(--atos-border-focus);
+  outline-offset: 1px;
+}
+
+/* Thin control-room scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--atos-bg-panel-alt);
+}
+
+::-webkit-scrollbar-thumb {
+  background: #2b3a4f;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #3d516d;
+}
+
+.tabular {
+  font-family: var(--atos-font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Main full-viewport shell */
+.atos-app-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--atos-bg-canvas);
+}
+
+/* Primary 3-column workspace */
+.atos-workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background-color: var(--atos-bg-canvas);
+}
+
+/* Left Dock (Train List) */
+.atos-dock-left {
+  flex: 0 0 var(--atos-dock-left-w);
+  width: var(--atos-dock-left-w);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--atos-bg-panel);
+  border-right: 1px solid var(--atos-border);
+  overflow: hidden;
+}
+
+.atos-dock-left.is-collapsed {
+  flex: 0 0 0px;
+  width: 0px;
+  border-right: none;
+}
+
+/* Center Stage (Network Map / Line Strip / Interlocking / Split) */
+.atos-center-stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--atos-bg-canvas);
+  overflow: hidden;
+  position: relative;
+}
+
+.atos-center-bar {
+  flex: 0 0 var(--atos-centerbar-h);
+  height: var(--atos-centerbar-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+  z-index: var(--z-toolbar);
+}
+
+.atos-center-bar-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.atos-center-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  position: relative;
+}
+
+.atos-stage-full {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.atos-stage-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+  background-color: var(--atos-bg-canvas);
+}
+
+.atos-stage-split {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.atos-split-top {
+  flex: 1 1 56%;
+  min-height: 220px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.atos-split-bottom {
+  flex: 0 0 44%;
+  min-height: 200px;
+  overflow: auto;
+  padding: 6px 8px;
+  background-color: var(--atos-bg-deep);
+  border-top: 2px solid var(--atos-border-strong);
+}
+
+/* Right Dock (Dispatch Console + Board / Radio Log Tabs) */
+.atos-dock-right {
+  flex: 0 0 var(--atos-dock-right-w);
+  width: var(--atos-dock-right-w);
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--atos-bg-panel);
+  border-left: 1px solid var(--atos-border);
+  overflow: hidden;
+}
+
+.atos-dock-right.is-collapsed {
+  flex: 0 0 0px;
+  width: 0px;
+  border-left: none;
+}
+
+.atos-right-top {
+  flex: 0 0 54%;
+  min-height: 240px;
+  max-height: 62%;
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--atos-border);
+  overflow: hidden;
+}
+
+.atos-right-bottom {
+  flex: 1 1 auto;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.atos-right-tabs {
+  flex: 0 0 30px;
+  height: 30px;
+  display: flex;
+  align-items: stretch;
+  background-color: var(--atos-bg-panel-alt);
+  border-bottom: 1px solid var(--atos-border);
+}
+
+.atos-right-tab-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.atos-right-board-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px;
+  background-color: var(--atos-bg-deep);
+}
+
+/* Responsive adjustments */
+@media (max-width: 1360px) {
+  :root {
+    --atos-dock-left-w: 240px;
+    --atos-dock-right-w: 326px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .atos-dock-left {
+    position: absolute;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    z-index: var(--z-popover);
+    box-shadow: 4px 0 18px rgba(0, 0, 0, 0.55);
+  }
+  .atos-dock-right {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: var(--z-popover);
+    box-shadow: -4px 0 18px rgba(0, 0, 0, 0.55);
+  }
+  .atos-workspace {
+    position: relative;
+  }
+}

@@ -1,0 +1,980 @@
+/**
+ * TOKYO ATOS-23 — Horizontal Linear Line-Strip Monitor Renderer
+ * (src/render/lineStripCanvas.ts)
+ *
+ * Authentic JR East ATOS linear route-monitoring display for any selected line.
+ * Shows both travel directions, station numbering plaques, hub indicators,
+ * held-station banners, individual live block sections (aspect, occupancy,
+ * suspension, TSR, signal failure), and live train blocks with trainNumber,
+ * type tag, car count, speed km/h, delay badge, and held/faulted pulses.
+ */
+
+import { LINES } from '../sim/data/lines';
+import { STATIONS } from '../sim/data/stations';
+import type {
+  BlockSection,
+  DirectionId,
+  LineId,
+  LiveRenderFrame,
+  SelectionState,
+  TrainState,
+  TrainType,
+} from '../sim/types';
+import { ASPECT_COLORS, type HitTestResult } from './networkCanvas';
+
+// ============================================================================
+// 1. Exported Types & Layout Metrics Helpers
+// ============================================================================
+
+export interface LineStripRenderOptions {
+  /** Horizontal scroll offset in CSS pixels (clamped to `[0, maxScrollX]`). */
+  scrollX?: number;
+  /** Optional real-time animation clock in seconds for pulsing warnings. */
+  animTimeSec?: number;
+  /** Currently hovered hit target for subtle crisp highlight. */
+  hovered?: HitTestResult;
+}
+
+export interface LineStripMetrics {
+  stationCount: number;
+  stepX: number;
+  padLeft: number;
+  padRight: number;
+  contentWidth: number;
+  maxScrollX: number;
+  fitsViewport: boolean;
+}
+
+const MIN_STEP_X = 96;
+const MAX_STEP_X = 190;
+const PAD_LEFT = 136;
+const PAD_RIGHT = 64;
+
+function clamp(v: number, min: number, max: number): number {
+  return v < min ? min : v > max ? max : v;
+}
+
+export function getLineStripMetrics(viewW: number, lineId: LineId): LineStripMetrics {
+  const line = LINES[lineId];
+  const n = line ? line.stations.length : 1;
+  const gaps = Math.max(1, n - 1);
+  const padLeft = line?.isLoop ? 172 : PAD_LEFT;
+  const padRight = line?.isLoop ? 86 : PAD_RIGHT;
+  const availW = Math.max(200, viewW - padLeft - padRight);
+  const idealStep = availW / gaps;
+
+  // If the full line fits comfortably above MIN_STEP_X, fill viewport cleanly;
+  // otherwise keep crisp MIN_STEP_X and enable horizontal scroll.
+  const fitsViewport = idealStep >= MIN_STEP_X;
+  const stepX = fitsViewport ? clamp(idealStep, MIN_STEP_X, MAX_STEP_X) : MIN_STEP_X;
+  const contentWidth = padLeft + gaps * stepX + padRight;
+  const maxScrollX = Math.max(0, contentWidth - viewW);
+
+  return {
+    stationCount: n,
+    stepX,
+    padLeft,
+    padRight,
+    contentWidth,
+    maxScrollX,
+    fitsViewport,
+  };
+}
+
+export function getLineStripStationX(
+  viewW: number,
+  lineId: LineId,
+  stationId: string,
+  scrollX = 0,
+): number | null {
+  const line = LINES[lineId];
+  if (!line) return null;
+  const idx = line.stations.indexOf(stationId);
+  if (idx < 0) return null;
+  const m = getLineStripMetrics(viewW, lineId);
+  const sx = clamp(scrollX, 0, m.maxScrollX);
+  return m.padLeft + idx * m.stepX - sx;
+}
+
+// ============================================================================
+// 2. Internal Caches & Drawing Utilities
+// ============================================================================
+
+const BLOCK_DIR_CACHE = new WeakMap<Record<string, BlockSection>, Map<string, string[]>>();
+
+function getDirectedBlocks(
+  blocks: Record<string, BlockSection>,
+  lineId: LineId,
+  fromId: string,
+  toId: string,
+): BlockSection[] {
+  let index = BLOCK_DIR_CACHE.get(blocks);
+  if (!index) {
+    index = new Map<string, string[]>();
+    const temp = new Map<string, BlockSection[]>();
+    for (const blk of Object.values(blocks)) {
+      if (blk.fromStationId === blk.toStationId) continue;
+      for (const lid of blk.lineIds) {
+        const key = `${lid}|${blk.fromStationId}|${blk.toStationId}`;
+        const list = temp.get(key);
+        if (list) list.push(blk);
+        else temp.set(key, [blk]);
+      }
+    }
+    for (const [key, list] of temp.entries()) {
+      list.sort((a, b) => a.orderIndex - b.orderIndex);
+      index.set(
+        key,
+        list.map((b) => b.id),
+      );
+    }
+    BLOCK_DIR_CACHE.set(blocks, index);
+  }
+  const ids = index.get(`${lineId}|${fromId}|${toId}`);
+  if (!ids) return [];
+  const res: BlockSection[] = [];
+  for (const id of ids) {
+    const blk = blocks[id];
+    if (blk) res.push(blk);
+  }
+  return res;
+}
+
+function contrastTextColor(hex: string): string {
+  const clean = hex.replace('#', '');
+  if (clean.length !== 6) return '#F8FAFC';
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 158 ? '#0B1016' : '#F8FAFC';
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  const rr = Math.min(r, w * 0.5, h * 0.5);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.lineTo(x + w - rr, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+  ctx.lineTo(x + w, y + h - rr);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+  ctx.lineTo(x + rr, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+  ctx.lineTo(x, y + rr);
+  ctx.quadraticCurveTo(x, y, x + rr, y);
+  ctx.closePath();
+}
+
+function getTrainTypeMeta(type: TrainType): { short: string; bg: string; fg: string } {
+  switch (type) {
+    case 'LOCAL':
+      return { short: '各', bg: '#263445', fg: '#CBD5E1' };
+    case 'RAPID':
+      return { short: '快', bg: '#1D4ED8', fg: '#EFF6FF' };
+    case 'SPECIAL_RAPID':
+      return { short: '特快', bg: '#C2410C', fg: '#FFF7ED' };
+    case 'COMMUTER_RAPID':
+      return { short: '通快', bg: '#0F766E', fg: '#F0FDFA' };
+    case 'LIMITED_EXPRESS':
+      return { short: '特', bg: '#B91C1C', fg: '#FEF2F2' };
+    case 'OUT_OF_SERVICE':
+      return { short: '回', bg: '#374151', fg: '#D1D5DB' };
+    default:
+      return { short: '各', bg: '#263445', fg: '#CBD5E1' };
+  }
+}
+
+function isAscendingDir(dir: DirectionId, isLoop: boolean): boolean {
+  return isLoop ? dir === 'CW' : dir === 'DOWN';
+}
+
+interface HitBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  result: NonNullable<HitTestResult>;
+}
+
+function resolveTrainX(
+  train: TrainState,
+  lineId: LineId,
+  blocks: Record<string, BlockSection>,
+  stationIdxMap: Map<string, number>,
+  getX: (idx: number) => number,
+  stationCount: number,
+  isLoop: boolean,
+  stepX: number,
+): number | null {
+  const blk = blocks[train.currentBlockId];
+  if (blk && blk.fromStationId !== blk.toStationId) {
+    const fi = stationIdxMap.get(blk.fromStationId);
+    const ti = stationIdxMap.get(blk.toStationId);
+    if (fi !== undefined && ti !== undefined) {
+      const localFrac = clamp(train.blockProgressM / Math.max(1, blk.lengthM), 0, 1);
+      const t = blk.startProgress + (blk.endProgress - blk.startProgress) * localFrac;
+      // Handle JY wrap segment (shinagawa <-> osaki)
+      if (isLoop && Math.abs(ti - fi) > 1) {
+        if (fi === stationCount - 1 && ti === 0) {
+          return getX(fi) + stepX * 0.45 * t;
+        }
+        if (fi === 0 && ti === stationCount - 1) {
+          return getX(0) - stepX * 0.45 * t;
+        }
+      }
+      return getX(fi) + (getX(ti) - getX(fi)) * t;
+    }
+  }
+  const stId = blk?.fromStationId ?? train.currentStationId;
+  if (stId) {
+    const idx = stationIdxMap.get(stId);
+    if (idx !== undefined) {
+      return getX(idx);
+    }
+  }
+  return null;
+}
+
+// ============================================================================
+// 3. Main Line-Strip Monitor Render Entrypoint
+// ============================================================================
+
+export function renderLineStripMonitor(
+  ctx: CanvasRenderingContext2D,
+  viewW: number,
+  viewH: number,
+  frame: LiveRenderFrame,
+  lineId: LineId,
+  selection: SelectionState,
+  stationHeld: Record<string, boolean>,
+  trackBlocks: Record<string, BlockSection>,
+  options?: LineStripRenderOptions,
+): { hitTest: (sx: number, sy: number) => HitTestResult } {
+  const emptyHit = { hitTest: () => null };
+  if (viewW <= 0 || viewH <= 0) return emptyHit;
+
+  const line = LINES[lineId];
+  if (!line) return emptyHit;
+
+  const blocks = Object.keys(frame.blocks).length > 0 ? frame.blocks : trackBlocks;
+  const animTimeSec = options?.animTimeSec ?? frame.simTimeSec;
+  const hovered = options?.hovered ?? null;
+  const pulse = 0.5 + 0.5 * Math.sin(animTimeSec * 5.6);
+
+  const metrics = getLineStripMetrics(viewW, lineId);
+  const scrollX = clamp(options?.scrollX ?? 0, 0, metrics.maxScrollX);
+  const stations = line.stations;
+  const n = stations.length;
+  const isLoop = Boolean(line.isLoop);
+
+  const stationIdxMap = new Map<string, number>();
+  for (let i = 0; i < n; i += 1) stationIdxMap.set(stations[i], i);
+
+  const getStationX = (idx: number): number => metrics.padLeft + idx * metrics.stepX - scrollX;
+
+  // Vertical layout geometry (scales cleanly for short or tall panes)
+  const headerH = 44;
+  const footerH = 26;
+  const bodyTop = headerH;
+  const bodyH = Math.max(220, viewH - headerH - footerH);
+  const midY = bodyTop + bodyH * 0.5;
+  const railOffsetY = clamp(bodyH * 0.25, 58, 108);
+  const upperRailY = midY - railOffsetY;
+  const lowerRailY = midY + railOffsetY;
+  const railBarH = 12;
+
+  const dir0 = line.directions[0];
+  const dir1 = line.directions[1];
+  const upperAsc = isAscendingDir(dir0, isLoop);
+  const lowerAsc = isAscendingDir(dir1, isLoop);
+
+  const trainBoxes: HitBox[] = [];
+  const stationBoxes: HitBox[] = [];
+  const sectionBoxes: HitBox[] = [];
+
+  // Active trains on this line
+  const lineTrains = frame.trains.filter(
+    (t) => t.lineId === lineId && t.state !== 'FINISHED' && t.state !== 'CANCELLED',
+  );
+  const delayedCount = lineTrains.filter((t) => t.delaySec >= 60).length;
+  const heldCount = lineTrains.filter((t) => t.state === 'HELD' || t.heldByDispatcher).length;
+  const faultCount = lineTrains.filter((t) => t.state === 'FAULTED').length;
+
+  // Incident stations on this line
+  const incidentStationIds = new Set<string>();
+  for (const inc of frame.incidents) {
+    if (!inc.active || inc.resolved) continue;
+    if (inc.lineId !== null && inc.lineId !== lineId) continue;
+    if (inc.stationId) incidentStationIds.add(inc.stationId);
+    if (inc.toStationId) incidentStationIds.add(inc.toStationId);
+  }
+
+  // Background fill
+  ctx.save();
+  ctx.fillStyle = '#0B1016';
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  // Subtle horizontal rail-bed bands (authentic ATOS monitor feel)
+  ctx.fillStyle = '#0E151E';
+  ctx.fillRect(0, upperRailY - 58, viewW, 92);
+  ctx.fillRect(0, lowerRailY - 34, viewW, 92);
+
+  // Center station spine band
+  ctx.fillStyle = '#111822';
+  ctx.fillRect(0, midY - 40, viewW, 80);
+
+  // Clip scrollable corridor area below header
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, bodyTop, viewW, bodyH);
+  ctx.clip();
+
+  // 1. Station column vertical hairlines & platform zone rectangles
+  for (let i = 0; i < n; i += 1) {
+    const x = getStationX(i);
+    if (x < -metrics.stepX || x > viewW + metrics.stepX) continue;
+    const stId = stations[i];
+    const st = STATIONS[stId];
+    const isHeld = Boolean(stationHeld[stId]);
+    const isSelected = selection.kind === 'STATION' && selection.stationId === stId;
+    const isHovered = hovered?.kind === 'STATION' && hovered.stationId === stId;
+
+    // Subtle column guide connecting upper & lower platform slots
+    ctx.fillStyle = isHeld
+      ? 'rgba(239, 68, 68, 0.08)'
+      : isSelected
+        ? 'rgba(56, 189, 248, 0.10)'
+        : isHovered
+          ? 'rgba(248, 250, 252, 0.05)'
+          : st?.isMajorHub
+            ? 'rgba(148, 163, 184, 0.05)'
+            : 'rgba(148, 163, 184, 0.02)';
+    ctx.fillRect(x - 16, upperRailY - 12, 32, lowerRailY - upperRailY + 24);
+
+    // Subtle vertical divider line
+    ctx.strokeStyle = isHeld
+      ? 'rgba(239, 68, 68, 0.45)'
+      : isSelected
+        ? 'rgba(56, 189, 248, 0.55)'
+        : '#1E2A38';
+    ctx.lineWidth = isSelected || isHeld ? 1.5 : 1;
+    ctx.beginPath();
+    ctx.moveTo(x, upperRailY - 10);
+    ctx.lineTo(x, lowerRailY + 10);
+    ctx.stroke();
+  }
+
+  // 2. Inter-station live block segments for BOTH rails
+  const renderRailSegments = (
+    dir: DirectionId,
+    railY: number,
+    isAsc: boolean,
+  ): void => {
+    for (let i = 0; i < n - 1; i += 1) {
+      const xLeft = getStationX(i);
+      const xRight = getStationX(i + 1);
+      if (xRight < -20 || xLeft > viewW + 20) continue;
+
+      const a = stations[i];
+      const b = stations[i + 1];
+      const fromId = isAsc ? a : b;
+      const toId = isAsc ? b : a;
+      const chain = getDirectedBlocks(blocks, lineId, fromId, toId);
+
+      // Register section hit box
+      const isSelectedSec =
+        selection.kind === 'SECTION' &&
+        selection.lineId === lineId &&
+        ((selection.fromStationId === a && selection.toStationId === b) ||
+          (selection.fromStationId === b && selection.toStationId === a));
+      const isHoveredSec =
+        hovered?.kind === 'SECTION' &&
+        hovered.lineId === lineId &&
+        ((hovered.fromStationId === a && hovered.toStationId === b) ||
+          (hovered.fromStationId === b && hovered.toStationId === a));
+
+      sectionBoxes.push({
+        x1: xLeft + 14,
+        y1: railY - 16,
+        x2: xRight - 14,
+        y2: railY + 16,
+        result: {
+          kind: 'SECTION',
+          sectionKey: `${lineId}:${a}:${b}`,
+          lineId,
+          fromStationId: a,
+          toStationId: b,
+        },
+      });
+
+      const segX1 = xLeft + 14;
+      const segX2 = xRight - 14;
+      const segW = Math.max(8, segX2 - segX1);
+
+      if (isSelectedSec || isHoveredSec) {
+        drawRoundedRect(ctx, segX1 - 2, railY - railBarH * 0.5 - 4, segW + 4, railBarH + 8, 4);
+        ctx.strokeStyle = isSelectedSec ? '#38BDF8' : 'rgba(248, 250, 252, 0.55)';
+        ctx.lineWidth = isSelectedSec ? 1.8 : 1.2;
+        ctx.stroke();
+      }
+
+      if (chain.length === 0) {
+        // Fallback neutral rail bar if no block chain found
+        ctx.fillStyle = '#253241';
+        ctx.fillRect(segX1, railY - 3, segW, 6);
+        continue;
+      }
+
+      let hasSuspend = false;
+      let minTsr: number | null = null;
+      const blockGap = 2.5;
+
+      for (const blk of chain) {
+        const bx1 = isAsc
+          ? segX1 + segW * blk.startProgress
+          : segX2 - segW * blk.endProgress;
+        const bx2 = isAsc
+          ? segX1 + segW * blk.endProgress
+          : segX2 - segW * blk.startProgress;
+        const bw = Math.max(3, bx2 - bx1 - blockGap);
+        const rx = bx1 + blockGap * 0.5;
+        const ry = railY - railBarH * 0.5;
+
+        if (blk.suspended) {
+          hasSuspend = true;
+          ctx.fillStyle = '#3B0A0F';
+          ctx.fillRect(rx, ry, bw, railBarH);
+          ctx.save();
+          ctx.strokeStyle = '#EF4444';
+          ctx.lineWidth = 2.0;
+          ctx.setLineDash([5, 4]);
+          ctx.lineDashOffset = -animTimeSec * 14;
+          ctx.beginPath();
+          ctx.moveTo(rx, railY);
+          ctx.lineTo(rx + bw, railY);
+          ctx.stroke();
+          ctx.restore();
+        } else {
+          const isOccupied = blk.occupiedByTrainIds.length > 0;
+          const aspectColor = ASPECT_COLORS[blk.aspect];
+          // Block body
+          ctx.fillStyle = isOccupied
+            ? '#1E293B'
+            : blk.aspect === 'G'
+              ? 'rgba(36, 201, 122, 0.28)'
+              : `${aspectColor}38`;
+          ctx.fillRect(rx, ry, bw, railBarH);
+
+          // Crisp colored rail stripe inside block
+          ctx.fillStyle = isOccupied ? '#F8FAFC' : aspectColor;
+          ctx.fillRect(rx, railY - 2.5, bw, 5);
+
+          // Block frame border
+          ctx.strokeStyle = isOccupied ? line.color : aspectColor;
+          ctx.lineWidth = isOccupied ? 1.8 : 1.0;
+          ctx.strokeRect(rx, ry, bw, railBarH);
+
+          // TSR amber overlay border
+          if (blk.tsrSpeedKmh !== null) {
+            minTsr = minTsr === null ? blk.tsrSpeedKmh : Math.min(minTsr, blk.tsrSpeedKmh);
+            ctx.save();
+            ctx.strokeStyle = '#F59E0B';
+            ctx.lineWidth = 1.6;
+            ctx.setLineDash([4, 3]);
+            ctx.strokeRect(rx - 0.5, ry - 2, bw + 1, railBarH + 4);
+            ctx.restore();
+          }
+
+          // Signal failure pulsing marker
+          if (blk.signalFailed) {
+            const cx = rx + bw * 0.5;
+            ctx.beginPath();
+            ctx.arc(cx, railY, 5 + pulse * 3, 0, Math.PI * 2);
+            ctx.strokeStyle = `rgba(239, 68, 68, ${0.45 + pulse * 0.45})`;
+            ctx.lineWidth = 1.6;
+            ctx.stroke();
+            ctx.beginPath();
+            ctx.arc(cx, railY, 3, 0, Math.PI * 2);
+            ctx.fillStyle = '#F59E0B';
+            ctx.fill();
+          }
+        }
+      }
+
+      // Direction tiny chevron hint on clear rail midpoint
+      const midSegX = (segX1 + segX2) * 0.5;
+      const badgeY = dir === dir0 ? railY + railBarH * 0.5 + 10 : railY - railBarH * 0.5 - 10;
+
+      if (hasSuspend) {
+        drawStatusTag(ctx, midSegX, badgeY, '運転見合わせ', '#450A0A', '#EF4444', '#FCA5A5');
+      } else if (minTsr !== null) {
+        drawStatusTag(ctx, midSegX, badgeY, `徐行${minTsr}`, '#3B2606', '#F59E0B', '#FCD34D');
+      } else if (metrics.stepX >= 106) {
+        // Subtle directional arrow
+        ctx.fillStyle = 'rgba(148, 163, 184, 0.35)';
+        ctx.beginPath();
+        if (isAsc) {
+          ctx.moveTo(midSegX + 4, badgeY);
+          ctx.lineTo(midSegX - 3, badgeY - 3.2);
+          ctx.lineTo(midSegX - 3, badgeY + 3.2);
+        } else {
+          ctx.moveTo(midSegX - 4, badgeY);
+          ctx.lineTo(midSegX + 3, badgeY - 3.2);
+          ctx.lineTo(midSegX + 3, badgeY + 3.2);
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
+    }
+
+    // JY loop wrap indicator stubs at start/end
+    if (isLoop) {
+      const xStart = getStationX(0);
+      const xEnd = getStationX(n - 1);
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = `${line.color}99`;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.moveTo(xStart - 14, railY);
+      ctx.lineTo(xStart - 44, railY);
+      ctx.moveTo(xEnd + 14, railY);
+      ctx.lineTo(xEnd + 44, railY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '600 9.5px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+      ctx.fillStyle = '#94A3B8';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('←品川', xStart - 28, railY + (dir === dir0 ? 13 : -13));
+      ctx.fillText('大崎→', xEnd + 28, railY + (dir === dir0 ? 13 : -13));
+      ctx.restore();
+    }
+  };
+
+  renderRailSegments(dir0, upperRailY, upperAsc);
+  renderRailSegments(dir1, lowerRailY, lowerAsc);
+
+  // 3. Station platform slots & center plaques
+  for (let i = 0; i < n; i += 1) {
+    const x = getStationX(i);
+    if (x < -metrics.stepX || x > viewW + metrics.stepX) continue;
+    const stId = stations[i];
+    const st = STATIONS[stId];
+    if (!st) continue;
+
+    const isHeld = Boolean(stationHeld[stId]);
+    const isSelected = selection.kind === 'STATION' && selection.stationId === stId;
+    const isHovered = hovered?.kind === 'STATION' && hovered.stationId === stId;
+    const hasIncident = incidentStationIds.has(stId);
+
+    // Platform track-circuit bars on upper & lower rails
+    for (const railY of [upperRailY, lowerRailY]) {
+      drawRoundedRect(ctx, x - 14, railY - 7, 28, 14, 3);
+      ctx.fillStyle = isHeld ? '#450A0A' : '#182230';
+      ctx.fill();
+      ctx.strokeStyle = isHeld ? '#EF4444' : isSelected ? '#38BDF8' : '#475569';
+      ctx.lineWidth = isHeld || isSelected ? 1.8 : 1.2;
+      ctx.stroke();
+    }
+
+    // Station center plaque
+    const plaqueW = Math.min(metrics.stepX - 10, 86);
+    const plaqueH = 62;
+    const px = x - plaqueW * 0.5;
+    const py = midY - plaqueH * 0.5;
+
+    stationBoxes.push({
+      x1: px,
+      y1: py,
+      x2: px + plaqueW,
+      y2: py + plaqueH,
+      result: { kind: 'STATION', stationId: stId },
+    });
+
+    drawRoundedRect(ctx, px, py, plaqueW, plaqueH, 5);
+    ctx.fillStyle = isHeld ? 'rgba(69, 10, 10, 0.72)' : '#131C27';
+    ctx.fill();
+    ctx.strokeStyle = isSelected
+      ? '#38BDF8'
+      : isHovered
+        ? '#F8FAFC'
+        : isHeld
+          ? '#EF4444'
+          : st.isMajorHub
+            ? '#94A3B8'
+            : '#283546';
+    ctx.lineWidth = isSelected || isHeld ? 1.8 : st.isMajorHub ? 1.4 : 1;
+    ctx.stroke();
+
+    // Station numbering badge (JY01 etc.)
+    const code = st.numbers[lineId] ?? (st.isJunction ? '信号場' : '');
+    if (code) {
+      const cw = Math.max(38, code.length * 7 + 12);
+      const ch = 15;
+      drawRoundedRect(ctx, x - cw * 0.5, py + 6, cw, ch, 3);
+      ctx.fillStyle = st.isJunction ? '#F2C94C' : line.color;
+      ctx.fill();
+      ctx.fillStyle = st.isJunction ? '#0B1016' : contrastTextColor(line.color);
+      ctx.font = '700 9.5px ui-monospace, "SF Mono", Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(code, x, py + 6 + ch * 0.5 + 0.5);
+    }
+
+    // Japanese station name
+    ctx.fillStyle = isHeld ? '#FCA5A5' : '#EEF2F7';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const nameFont = st.nameJa.length >= 6 ? 10.5 : st.isMajorHub ? 12.5 : 11.5;
+    ctx.font = `${st.isMajorHub ? '700' : '600'} ${nameFont}px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif`;
+    const maxNameW = plaqueW - 8;
+    ctx.fillText(st.nameJa, x, py + 34, maxNameW);
+
+    // Hub / Held / Incident status line
+    if (isHeld) {
+      drawStatusTag(ctx, x, py + 52, '抑止', '#7F1D1D', '#EF4444', '#FECACA');
+    } else if (hasIncident) {
+      drawStatusTag(ctx, x, py + 52, '障害発生', '#451A03', '#F59E0B', '#FDE68A');
+    } else if (st.isMajorHub) {
+      ctx.fillStyle = '#94A3B8';
+      ctx.font = '600 9px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+      ctx.fillText('主要拠点', x, py + 52);
+    } else if (st.canTurnbackLines.includes(lineId)) {
+      ctx.fillStyle = '#64748B';
+      ctx.font = '500 9px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+      ctx.fillText('折返可', x, py + 52);
+    }
+  }
+
+  // 4. Live train blocks on upper & lower rails
+  const renderTrainBlock = (train: TrainState): void => {
+    const isUpper = train.direction === dir0;
+    const railY = isUpper ? upperRailY : lowerRailY;
+    const isAsc = isUpper ? upperAsc : lowerAsc;
+    const tx = resolveTrainX(
+      train,
+      lineId,
+      blocks,
+      stationIdxMap,
+      getStationX,
+      n,
+      isLoop,
+      metrics.stepX,
+    );
+    if (tx === null || tx < -90 || tx > viewW + 90) return;
+
+    const isHeld = train.state === 'HELD' || train.heldByDispatcher;
+    const isFaulted = train.state === 'FAULTED';
+    const isWaiting = train.state === 'WAITING_SIGNAL';
+    const isSelected = selection.kind === 'TRAIN' && selection.trainId === train.id;
+    const isHovered = hovered?.kind === 'TRAIN' && hovered.train.id === train.id;
+    const delayMin = train.delaySec >= 60 ? Math.floor(train.delaySec / 60) : 0;
+
+    const cardW = 80;
+    const cardH = 38;
+    const cx = tx - cardW * 0.5;
+    // Place upper train cards just above upper rail; lower train cards just below lower rail
+    const cy = isUpper ? railY - railBarH * 0.5 - cardH - 5 : railY + railBarH * 0.5 + 5;
+
+    trainBoxes.push({
+      x1: cx - 3,
+      y1: Math.min(cy, railY - 10),
+      x2: cx + cardW + 3,
+      y2: Math.max(cy + cardH, railY + 10),
+      result: { kind: 'TRAIN', train },
+    });
+
+    // Connector stem down/up to the live rail marker
+    ctx.strokeStyle = isFaulted ? '#EF4444' : isHeld ? '#F59E0B' : line.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(tx, isUpper ? cy + cardH : cy);
+    ctx.lineTo(tx, isUpper ? railY - 5 : railY + 5);
+    ctx.stroke();
+
+    // Directional capsule dot directly on rail
+    ctx.beginPath();
+    ctx.arc(tx, railY, 4.5, 0, Math.PI * 2);
+    ctx.fillStyle = isFaulted ? '#EF4444' : isWaiting ? '#EF4444' : line.color;
+    ctx.fill();
+    ctx.strokeStyle = '#0B1016';
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    // Pulsing warning halo for FAULTED / HELD
+    if (isFaulted || isHeld) {
+      drawRoundedRect(ctx, cx - 3, cy - 3, cardW + 6, cardH + 6, 7);
+      ctx.strokeStyle = isFaulted
+        ? `rgba(239, 68, 68, ${0.45 + pulse * 0.55})`
+        : `rgba(245, 158, 11, ${0.45 + pulse * 0.5})`;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
+
+    // Train card background
+    drawRoundedRect(ctx, cx, cy, cardW, cardH, 5);
+    ctx.fillStyle = isFaulted ? '#2C0D12' : isHeld ? '#291D08' : '#131D29';
+    ctx.fill();
+    ctx.strokeStyle = isSelected
+      ? '#38BDF8'
+      : isHovered
+        ? '#F8FAFC'
+        : isFaulted
+          ? '#EF4444'
+          : isHeld
+            ? '#F59E0B'
+            : line.color;
+    ctx.lineWidth = isSelected ? 2.0 : 1.3;
+    ctx.stroke();
+
+    // Top color bar
+    ctx.fillStyle = isFaulted ? '#EF4444' : line.color;
+    ctx.fillRect(cx + 3, cy + 1, cardW - 6, 3);
+
+    // Direction triangle nose on leading edge
+    const noseX = isAsc ? cx + cardW + 1 : cx - 1;
+    const noseY = cy + cardH * 0.5;
+    ctx.fillStyle = isWaiting ? '#EF4444' : line.color;
+    ctx.beginPath();
+    if (isAsc) {
+      ctx.moveTo(noseX + 5, noseY);
+      ctx.lineTo(noseX, noseY - 4.5);
+      ctx.lineTo(noseX, noseY + 4.5);
+    } else {
+      ctx.moveTo(noseX - 5, noseY);
+      ctx.lineTo(noseX, noseY - 4.5);
+      ctx.lineTo(noseX, noseY + 4.5);
+    }
+    ctx.closePath();
+    ctx.fill();
+
+    // Row 1: trainNumber + type tag
+    ctx.font = '700 10.5px ui-monospace, "SF Mono", Consolas, monospace';
+    ctx.fillStyle = '#F1F5F9';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(train.trainNumber, cx + 6, cy + 14);
+
+    const tm = getTrainTypeMeta(train.trainType);
+    const tw = tm.short.length > 1 ? 26 : 16;
+    drawRoundedRect(ctx, cx + cardW - tw - 4, cy + 7, tw, 13, 2.5);
+    ctx.fillStyle = tm.bg;
+    ctx.fill();
+    ctx.fillStyle = tm.fg;
+    ctx.font = '700 8.5px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(tm.short, cx + cardW - tw * 0.5 - 4, cy + 14);
+
+    // Row 2: speed + cars + delay badge
+    ctx.textAlign = 'left';
+    ctx.font = '600 9.5px ui-monospace, "SF Mono", Consolas, monospace';
+    ctx.fillStyle = isFaulted ? '#FCA5A5' : isHeld ? '#FCD34D' : '#94A3B8';
+    const spdStr = isFaulted
+      ? '故障'
+      : isHeld
+        ? '抑止'
+        : `${Math.round(train.speedKmh)}km`;
+    ctx.fillText(spdStr, cx + 6, cy + 29);
+
+    if (delayMin > 0) {
+      const dTxt = `+${delayMin}`;
+      const dw = dTxt.length * 6.2 + 8;
+      drawRoundedRect(ctx, cx + cardW - dw - 4, cy + 22, dw, 13, 2.5);
+      ctx.fillStyle = delayMin >= 5 ? '#991B1B' : '#78350F';
+      ctx.fill();
+      ctx.fillStyle = delayMin >= 5 ? '#FECACA' : '#FDE68A';
+      ctx.font = '700 9px ui-monospace, "SF Mono", Consolas, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(dTxt, cx + cardW - dw * 0.5 - 4, cy + 29);
+    } else {
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#64748B';
+      ctx.font = '500 9px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+      ctx.fillText(`${train.carCount}両`, cx + cardW - 5, cy + 29);
+    }
+  };
+
+  // Sort so selected/hovered/faulted draw last (on top)
+  lineTrains.sort((a, b) => {
+    const score = (t: TrainState): number => {
+      if (selection.kind === 'TRAIN' && selection.trainId === t.id) return 4;
+      if (hovered?.kind === 'TRAIN' && hovered.train.id === t.id) return 3;
+      if (t.state === 'FAULTED') return 2;
+      if (t.state === 'HELD' || t.heldByDispatcher) return 1;
+      return 0;
+    };
+    return score(a) - score(b);
+  });
+
+  for (const t of lineTrains) {
+    renderTrainBlock(t);
+  }
+
+  ctx.restore(); // End scroll clip
+
+  // 5. Sticky left direction header labels
+  const renderDirBadge = (dir: DirectionId, railY: number, isAsc: boolean): void => {
+    const lbl = line.directionLabels[dir] ?? dir;
+    const arrow = isAsc ? `${lbl} →` : `← ${lbl}`;
+    drawRoundedRect(ctx, 8, railY - 17, 74, 34, 5);
+    ctx.fillStyle = 'rgba(13, 20, 29, 0.94)';
+    ctx.fill();
+    ctx.strokeStyle = line.color;
+    ctx.lineWidth = 1.4;
+    ctx.stroke();
+
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = '700 8.5px ui-monospace, "SF Mono", Consolas, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(dir, 45, railY - 7);
+
+    ctx.fillStyle = '#E2E8F0';
+    ctx.font = '600 9.5px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+    ctx.fillText(arrow, 45, railY + 7, 68);
+  };
+  renderDirBadge(dir0, upperRailY, upperAsc);
+  renderDirBadge(dir1, lowerRailY, lowerAsc);
+
+  // 6. Top ATOS Header Bar
+  ctx.fillStyle = '#101720';
+  ctx.fillRect(0, 0, viewW, headerH);
+  ctx.strokeStyle = '#1F2C3B';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, headerH - 0.5);
+  ctx.lineTo(viewW, headerH - 0.5);
+  ctx.stroke();
+
+  // Official line color badge
+  drawRoundedRect(ctx, 12, 10, 38, 24, 4);
+  ctx.fillStyle = line.color;
+  ctx.fill();
+  ctx.fillStyle = contrastTextColor(line.color);
+  ctx.font = '800 13px ui-monospace, "SF Mono", Consolas, monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(line.id, 31, 22.5);
+
+  ctx.fillStyle = '#F1F5F9';
+  ctx.font = '700 14px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText(`${line.nameJa}  ATOS進路・閉塞モニタ`, 60, 22.5);
+
+  // Right status summary pills in header
+  const metaText = isLoop
+    ? `${line.signalSystem}  最高${line.maxSpeedKmh}km/h  環状（大崎↔品川）`
+    : `${line.signalSystem}  最高${line.maxSpeedKmh}km/h  全${n}駅`;
+  ctx.font = '500 11px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+  ctx.fillStyle = '#94A3B8';
+  ctx.textAlign = 'right';
+  if (viewW >= 740) {
+    ctx.fillText(
+      `在線 ${lineTrains.length}本 / 遅延 ${delayedCount} / 抑止 ${heldCount} / 故障 ${faultCount}   |   ${metaText}`,
+      viewW - 14,
+      22.5,
+    );
+  } else {
+    ctx.fillText(`在線 ${lineTrains.length}本 / 遅延 ${delayedCount}`, viewW - 14, 22.5);
+  }
+
+  // 7. Footer bar with aspect legend & scroll indicator
+  ctx.fillStyle = '#0D141C';
+  ctx.fillRect(0, viewH - footerH, viewW, footerH);
+  ctx.strokeStyle = '#1E2A38';
+  ctx.beginPath();
+  ctx.moveTo(0, viewH - footerH + 0.5);
+  ctx.lineTo(viewW, viewH - footerH + 0.5);
+  ctx.stroke();
+
+  const aspects: Array<{ code: keyof typeof ASPECT_COLORS; label: string }> = [
+    { code: 'G', label: '進行' },
+    { code: 'YG', label: '減速' },
+    { code: 'Y', label: '注意' },
+    { code: 'YY', label: '警戒' },
+    { code: 'R', label: '停止' },
+  ];
+  let lx = 14;
+  ctx.font = '600 10px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+  for (const a of aspects) {
+    ctx.fillStyle = ASPECT_COLORS[a.code];
+    ctx.fillRect(lx, viewH - footerH * 0.5 - 3, 12, 6);
+    lx += 16;
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillText(a.label, lx, viewH - footerH * 0.5 + 0.5);
+    lx += 34;
+  }
+
+  if (metrics.maxScrollX > 0) {
+    // Crisp scrollbar track on right half of footer
+    const barW = Math.min(260, viewW * 0.35);
+    const barX = viewW - barW - 16;
+    const barY = viewH - footerH * 0.5 - 3;
+    ctx.fillStyle = '#1E293B';
+    drawRoundedRect(ctx, barX, barY, barW, 6, 3);
+    ctx.fill();
+
+    const thumbW = Math.max(24, (viewW / metrics.contentWidth) * barW);
+    const thumbX = barX + (scrollX / metrics.maxScrollX) * (barW - thumbW);
+    ctx.fillStyle = line.color;
+    drawRoundedRect(ctx, thumbX, barY, thumbW, 6, 3);
+    ctx.fill();
+  }
+
+  ctx.restore();
+
+  // Build hit-test closure (priority: trains > stations > sections)
+  return {
+    hitTest: (sx: number, sy: number): HitTestResult => {
+      if (sy < headerH || sy > viewH - footerH) return null;
+      for (let i = trainBoxes.length - 1; i >= 0; i -= 1) {
+        const b = trainBoxes[i];
+        if (sx >= b.x1 && sx <= b.x2 && sy >= b.y1 && sy <= b.y2) return b.result;
+      }
+      for (let i = stationBoxes.length - 1; i >= 0; i -= 1) {
+        const b = stationBoxes[i];
+        if (sx >= b.x1 && sx <= b.x2 && sy >= b.y1 && sy <= b.y2) return b.result;
+      }
+      for (let i = sectionBoxes.length - 1; i >= 0; i -= 1) {
+        const b = sectionBoxes[i];
+        if (sx >= b.x1 && sx <= b.x2 && sy >= b.y1 && sy <= b.y2) return b.result;
+      }
+      return null;
+    },
+  };
+}
+
+function drawStatusTag(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  text: string,
+  bg: string,
+  border: string,
+  fg: string,
+): void {
+  ctx.save();
+  ctx.font = '700 9px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+  const w = ctx.measureText(text).width + 8;
+  const h = 14;
+  drawRoundedRect(ctx, cx - w * 0.5, cy - h * 0.5, w, h, 3);
+  ctx.fillStyle = bg;
+  ctx.fill();
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, cx, cy + 0.5);
+  ctx.restore();
+}

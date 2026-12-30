@@ -1,0 +1,846 @@
+/**
+ * TOKYO ATOS-23 — Frozen Shared Type Contract (src/sim/types.ts)
+ *
+ * 東京23区 JR在来線 総合運行管理シミュレータの全エージェント共通型定義。
+ * 本ファイルは Wave 1 で凍結され、データ層・物理エンジン・連鎖閉塞・音響・UI層が参照する。
+ *
+ * === Canonical IDs Reference ===
+ * Lines (11):
+ *   JY (山手線), JK (京浜東北線), JC (中央線快速), JB (中央・総武線各駅停車),
+ *   JO (横須賀・総武快速線), JT (東海道線・上野東京ライン), JJ (常磐線快速),
+ *   JL (常磐線各駅停車), JA (埼京線), JS (湘南新宿ライン), JE (京葉線)
+ *
+ * Physical Tokyo 23-Ward Stations (77):
+ *   JY (30): osaki, gotanda, meguro, ebisu, shibuya, harajuku, yoyogi, shinjuku,
+ *            shin-okubo, takadanobaba, mejiro, ikebukuro, otsuka, sugamo, komagome,
+ *            tabata, nishi-nippori, nippori, uguisudani, ueno, okachimachi, akihabara,
+ *            kanda, tokyo, yurakucho, shimbashi, hamamatsucho, tamachi, takanawa-gateway,
+ *            shinagawa
+ *   JK+ (7): akabane, higashi-jujo, oji, kami-nakazato, oimachi, omori, kamata
+ *   JC/JB+ (21): nishi-ogikubo, ogikubo, asagaya, koenji, nakano, higashi-nakano,
+ *                okubo, sendagaya, shinanomachi, yotsuya, ichigaya, iidabashi,
+ *                suidobashi, ochanomizu, asakusabashi, ryogoku, kinshicho, kameido,
+ *                hirai, shin-koiwa, koiwa
+ *   JO+ (3): shin-nihombashi, bakurocho, nishi-oi
+ *   JT+ (1): oku
+ *   JJ+ (3): mikawashima, minami-senju, kita-senju
+ *   JL+ (3): ayase, kameari, kanamachi
+ *   JA+ (4): ukima-funado, kita-akabane, jujo, itabashi
+ *   JE+ (5): hatchobori, etchujima, shiomi, shin-kiba, kasai-rinkai-koen
+ *
+ * Signal Junction (1):
+ *   hebikubo-jn (蛇窪信号場)
+ *
+ * Major Interlocking Hubs (15):
+ *   tokyo, shinjuku, shinagawa, ueno, ikebukuro, osaki, akabane, ochanomizu,
+ *   nakano, kinshicho, higashi-jujo, kamata, oku, shin-kiba, hebikubo-jn
+ *
+ * Depots (8):
+ *   depot-osaki, depot-oku, depot-nakano, depot-kamata,
+ *   depot-kinshicho, depot-tamachi, depot-itabashi, depot-ikebukuro
+ */
+
+// ============================================================================
+// 1. Core Enumerations & Canonical String Unions
+// ============================================================================
+
+/** 東京23区 JR在来線 11路線コード */
+export type LineId =
+  | 'JY'
+  | 'JK'
+  | 'JC'
+  | 'JB'
+  | 'JO'
+  | 'JT'
+  | 'JJ'
+  | 'JL'
+  | 'JA'
+  | 'JS'
+  | 'JE';
+
+/** 列車進行方向（CW/CCW: 山手線外回り/内回り, UP/DOWN: 上り/下り） */
+export type DirectionId = 'CW' | 'CCW' | 'UP' | 'DOWN';
+
+/** 保安装置方式 */
+export type SignalSystem = 'D-ATC' | 'ATS-P' | 'CS-ATC';
+
+/** 信号現示（停止/警戒/注意/減速/進行） */
+export type SignalAspect = 'R' | 'YY' | 'Y' | 'YG' | 'G';
+
+/** 列車種別 */
+export type TrainType =
+  | 'LOCAL'
+  | 'RAPID'
+  | 'SPECIAL_RAPID'
+  | 'COMMUTER_RAPID'
+  | 'LIMITED_EXPRESS'
+  | 'OUT_OF_SERVICE';
+
+/** ダイヤ時間帯 */
+export type TimePeriod =
+  | 'MORNING_RUSH'
+  | 'DAYTIME'
+  | 'EVENING_RUSH'
+  | 'LATE_NIGHT';
+
+/** 車両基地・電留線 ID (8拠点) */
+export type DepotId =
+  | 'depot-osaki'
+  | 'depot-oku'
+  | 'depot-nakano'
+  | 'depot-kamata'
+  | 'depot-kinshicho'
+  | 'depot-tamachi'
+  | 'depot-itabashi'
+  | 'depot-ikebukuro';
+
+/** 直通運転・特殊運行系統切替キー */
+export type ThroughServiceKey =
+  | 'UENO_TOKYO'
+  | 'SOBU_YOKOSUKA'
+  | 'SHONAN_SHINJUKU'
+  | 'OCHANOMIZU_CROSSOVER'
+  | 'KEIHIN_RAPID_SUSPEND';
+
+/** 信号場・分岐点の優先制御モード（主に蛇窪信号場 JO/JS 平面交差） */
+export type JunctionPriorityMode = 'FIFO' | 'JO_PRIORITY' | 'JS_PRIORITY';
+
+/** 列車走行状態 */
+export type TrainRunState =
+  | 'RUNNING'
+  | 'STOPPED_STATION'
+  | 'HELD'
+  | 'TURNBACK'
+  | 'FAULTED'
+  | 'FINISHED'
+  | 'WAITING_SIGNAL'
+  | 'CANCELLED';
+
+/** 異常事態・輸送障害種別 */
+export type IncidentType =
+  | 'MEDICAL_EMERGENCY'
+  | 'VEHICLE_FAULT'
+  | 'SIGNAL_FAILURE'
+  | 'TRESPASS'
+  | 'HUMAN_ACCIDENT'
+  | 'HIGH_WIND'
+  | 'HEAVY_RAIN'
+  | 'OVERHEAD_WIRE';
+
+/** 異常事態の深刻度 */
+export type IncidentSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+/** 気象状態種別 */
+export type WeatherCondition =
+  | 'CLEAR'
+  | 'CLOUDY'
+  | 'RAIN'
+  | 'HEAVY_RAIN'
+  | 'HIGH_WIND'
+  | 'STORM';
+
+/** 照明オーバーライド設定 */
+export type LightingOverride = 'AUTO' | 'DAY' | 'NIGHT';
+
+/** 時間帯フェーズ（マップ明暗表現用） */
+export type TimeOfDayPhase = 'DAWN' | 'DAY' | 'DUSK' | 'NIGHT';
+
+/** Web Audio 合成サウンドイベント */
+export type AudioEvent =
+  | 'ALARM_EMERGENCY'
+  | 'PROTECTION_RADIO'
+  | 'ALARM_WIND'
+  | 'CLICK_OK'
+  | 'ROUTE_LOCK'
+  | 'BLOCK_REJECT'
+  | 'ATOS_CHIME'
+  | 'RADIO_BEEP';
+
+/** 無線・運行ログカテゴリ */
+export type RadioCategory =
+  | 'EMERGENCY'
+  | 'DRIVER'
+  | 'STATION'
+  | 'DISPATCH'
+  | 'ATOS'
+  | 'WEATHER';
+
+/** シナリオ評価グレード */
+export type ScenarioGrade = 'S' | 'A' | 'B' | 'C' | 'D';
+
+/** 発車標表示ステータス */
+export type DepartureStatus =
+  | 'APPROACHING'
+  | 'BOARDING'
+  | 'DEPARTING'
+  | 'HELD'
+  | 'DELAYED'
+  | 'ON_TIME'
+  | 'CANCELLED';
+
+// ============================================================================
+// 2. Static Railway Infrastructure & Rolling Stock Definitions
+// ============================================================================
+
+/** 駅・信号場マスタ定義 */
+export interface StationDef {
+  id: string;
+  nameJa: string;
+  nameEn: string;
+  ward: string;
+  x: number;
+  y: number;
+  isMajorHub: boolean;
+  isJunction?: boolean;
+  isPortal?: boolean;
+  numbers: Partial<Record<LineId, string>>;
+  canTurnbackLines: LineId[];
+  depotIds?: DepotId[];
+  hasOvertake?: boolean;
+  platformStyle?: string;
+}
+
+/** 車両基地・電留線マスタ定義 */
+export interface DepotDef {
+  id: DepotId;
+  nameJa: string;
+  stationId: string;
+  supportedLines: LineId[];
+  capacity: number;
+  initialSpareCount: number;
+  x: number;
+  y: number;
+}
+
+/** 駅間線区メタ情報 */
+export interface LineSegmentMeta {
+  fromStationId: string;
+  toStationId: string;
+  distanceM: number;
+  maxSpeedKmh: number;
+  isBridgeWindProne?: boolean;
+  bridgeName?: string;
+  isTunnel?: boolean;
+}
+
+/** 路線マスタ定義 */
+export interface LineDef {
+  id: LineId;
+  nameJa: string;
+  shortName: string;
+  color: string;
+  signalSystem: SignalSystem;
+  maxSpeedKmh: number;
+  stations: string[];
+  segments: LineSegmentMeta[];
+  rapidPassStations?: Record<string, string[]>;
+  isLoop?: boolean;
+  directions: [DirectionId, DirectionId];
+  directionLabels: Partial<Record<DirectionId, string>>;
+  defaultRollingStockId: string;
+  expressRollingStockId?: string;
+  northPortalName?: string;
+  southPortalName?: string;
+}
+
+/** 車両形式・性能マスタ定義 */
+export interface RollingStockDef {
+  id: string;
+  nameJa: string;
+  lineIds: LineId[];
+  carCount: number;
+  lengthM: number;
+  maxSpeedKmh: number;
+  accelKmhPerSec: number;
+  decelKmhPerSec: number;
+  serviceDecelKmhPerSec: number;
+  emergencyDecelKmhPerSec: number;
+  minDwellSec: number;
+  standardDwellSec: number;
+  liveryPrimary: string;
+  liveryAccent?: string;
+}
+
+// ============================================================================
+// 3. Track Network, Block Sections & Station Interlocking Layouts
+// ============================================================================
+
+/** 閉塞区間状態 */
+export interface BlockSection {
+  id: string;
+  corridorId: string;
+  lineIds: LineId[];
+  fromStationId: string;
+  toStationId: string;
+  direction: DirectionId;
+  orderIndex: number;
+  lengthM: number;
+  baseSpeedLimitKmh: number;
+  tsrSpeedKmh: number | null;
+  suspended: boolean;
+  signalFailed: boolean;
+  occupiedByTrainIds: string[];
+  aspect: SignalAspect;
+  atcLimitKmh: number;
+  nextBlockIds: string[];
+  prevBlockIds: string[];
+  startProgress: number;
+  endProgress: number;
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  isWindProne?: boolean;
+}
+
+/** 駅配線図上の番線（ホーム軌道回路）定義・状態 */
+export interface PlatformTrack {
+  id: string;
+  label: string;
+  lineIds: LineId[];
+  directions: DirectionId[];
+  lengthM: number;
+  x: number;
+  y: number;
+  width: number;
+  isTurnback: boolean;
+  isThroughTrack: boolean;
+  isUnderground?: boolean;
+  isGroundTerminal?: boolean;
+  isDepotLink?: boolean;
+  occupiedByTrainId: string | null;
+  lockedRouteId: string | null;
+  held: boolean;
+  faulted: boolean;
+  blockId: string;
+}
+
+/** 分岐器（転轍機）定義・状態 */
+export interface TurnoutDef {
+  id: string;
+  label: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  branchX: number;
+  branchY: number;
+  position: 'NORMAL' | 'REVERSE';
+  locked: boolean;
+  lockedByRouteId: string | null;
+  linkedBlockId?: string;
+}
+
+/** 駅連動装置管轄の信号機定義・状態 */
+export interface StationSignalDef {
+  id: string;
+  label: string;
+  kind: 'HOME' | 'STARTER' | 'SHUNT';
+  lineId: LineId;
+  direction: DirectionId;
+  x: number;
+  y: number;
+  aspect: SignalAspect;
+  heldByDispatcher: boolean;
+  linkedPlatformId?: string;
+  routeIds: string[];
+}
+
+/** 連動進路（場内・出発・入換）定義・鎖錠状態 */
+export interface InterlockingRouteDef {
+  id: string;
+  label: string;
+  fromId: string;
+  toId: string;
+  signalId: string;
+  lineIds: LineId[];
+  direction: DirectionId;
+  blockIds: string[];
+  turnoutSettings: Array<{ turnoutId: string; position: 'NORMAL' | 'REVERSE' }>;
+  conflictingRouteIds: string[];
+  locked: boolean;
+  lockedByTrainId: string | null;
+  isDiamondCrossing?: boolean;
+  crossingGroup?: 'JO' | 'JS';
+}
+
+/** 駅配線図トラック描画要素 */
+export interface StationLayoutTrack {
+  id: string;
+  d: string;
+  blockId?: string;
+  lineId?: LineId;
+  isUnderground?: boolean;
+  isGround?: boolean;
+  label?: string;
+}
+
+/** 駅配線図上の基地連絡線要素 */
+export interface StationDepotLink {
+  depotId: DepotId;
+  label: string;
+  x: number;
+  y: number;
+  supportedLines: LineId[];
+}
+
+/** 駅配線図注釈ラベル */
+export interface StationLayoutAnnotation {
+  x: number;
+  y: number;
+  text: string;
+  color?: string;
+}
+
+/** 駅単位の詳細連動・配線図データ */
+export interface StationLayout {
+  stationId: string;
+  nameJa: string;
+  isMajorHub: boolean;
+  viewBoxWidth: number;
+  viewBoxHeight: number;
+  tracks: StationLayoutTrack[];
+  platforms: PlatformTrack[];
+  turnouts: TurnoutDef[];
+  signals: StationSignalDef[];
+  routes: InterlockingRouteDef[];
+  depotLinks: StationDepotLink[];
+  annotations?: StationLayoutAnnotation[];
+}
+
+/** 車両基地の実行時状態 */
+export interface DepotRuntimeState {
+  def: DepotDef;
+  spareCount: number;
+  dispatchedCount: number;
+}
+
+/** 駅間線区選択キー定義 */
+export interface SectionKeyEntry {
+  key: string;
+  lineId: LineId;
+  fromStationId: string;
+  toStationId: string;
+  label: string;
+}
+
+/** 路線網全体のランタイム軌道トポロジ・閉塞・連動状態 */
+export interface TrackNetwork {
+  blocks: Record<string, BlockSection>;
+  blockOrder: string[];
+  corridorBlocks: Record<string, string[]>;
+  stationLayouts: Record<string, StationLayout>;
+  depots: Record<DepotId, DepotRuntimeState>;
+  junctionPriority: Record<string, JunctionPriorityMode>;
+  sectionKeys: SectionKeyEntry[];
+}
+
+// ============================================================================
+// 4. Timetable & Live Train State
+// ============================================================================
+
+/** 列車停車・通過ダイヤ要素 */
+export interface TimetableStop {
+  stationId: string;
+  arrivalOffsetSec: number;
+  departureOffsetSec: number;
+  dwellSec: number;
+  pass?: boolean;
+  preferredPlatformId?: string;
+}
+
+/** ダイヤ定義（スジ） */
+export interface ScheduledTrain {
+  id: string;
+  trainNumber: string;
+  lineId: LineId;
+  direction: DirectionId;
+  trainType: TrainType;
+  rollingStockId: string;
+  departureTimeSec: number;
+  routeStations: string[];
+  stops: TimetableStop[];
+  originName: string;
+  destinationName: string;
+  startStationIndex?: number;
+  startProgressM?: number;
+  isExtra?: boolean;
+  cancelled?: boolean;
+}
+
+/** 走行中・待機中列車のリアルタイム状態 */
+export interface TrainState {
+  id: string;
+  trainNumber: string;
+  lineId: LineId;
+  direction: DirectionId;
+  trainType: TrainType;
+  rollingStockId: string;
+  carCount: number;
+  lengthM: number;
+  originName: string;
+  destinationName: string;
+  routeStations: string[];
+  routeStationIndex: number;
+  stops: TimetableStop[];
+  scheduledDepartureSec: number;
+  currentBlockId: string;
+  blockProgressM: number;
+  occupiedBlockIds: string[];
+  speedKmh: number;
+  targetSpeedKmh: number;
+  maxSpeedKmh: number;
+  aspect: SignalAspect;
+  atcLimitKmh: number;
+  state: TrainRunState;
+  currentStationId: string | null;
+  nextStationId: string | null;
+  assignedPlatformId: string | null;
+  dwellRemainingSec: number;
+  delaySec: number;
+  heldByDispatcher: boolean;
+  holdStationId: string | null;
+  shortTurnStationId: string | null;
+  autoTurnback: boolean;
+  yieldForOvertake: boolean;
+  isExtra: boolean;
+  cautionMode25: boolean;
+  faultRemainingSec: number;
+  turnbackPending: boolean;
+  mapX: number;
+  mapY: number;
+  headingRad: number;
+  distanceTraveledM: number;
+}
+
+// ============================================================================
+// 5. Incidents & Weather
+// ============================================================================
+
+/** 発生中の輸送障害・異常事態状態 */
+export interface IncidentState {
+  id: string;
+  type: IncidentType;
+  severity: IncidentSeverity;
+  title: string;
+  description: string;
+  lineId: LineId | null;
+  stationId: string | null;
+  toStationId: string | null;
+  trainId: string | null;
+  blockIds: string[];
+  tsrSpeedKmh: number | null;
+  suspendsTrack: boolean;
+  startedAtSec: number;
+  durationSec: number;
+  remainingSec: number;
+  resolved: boolean;
+  active: boolean;
+  protectionRadioActive: boolean;
+}
+
+/** 降水エコーセル */
+export interface RainCell {
+  id: string;
+  x: number;
+  y: number;
+  radius: number;
+  intensityMmH: number;
+  vx: number;
+  vy: number;
+}
+
+/** 強風規制エリア（橋梁・高架区間） */
+export interface WindZone {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  radius: number;
+  windSpeedMs: number;
+  affectedLineIds: LineId[];
+  affectedStationPairs: Array<[string, string]>;
+}
+
+/** 気象・時間帯環境状態 */
+export interface WeatherState {
+  condition: WeatherCondition;
+  precipitationMmH: number;
+  windSpeedMs: number;
+  rainCells: RainCell[];
+  windZones: WindZone[];
+  timeOfDayPhase: TimeOfDayPhase;
+  lightingOverride: LightingOverride;
+}
+
+// ============================================================================
+// 6. Dispatch Commands, Results, Radio Logs & Departure Boards
+// ============================================================================
+
+/** 指令コマンド（主要9種＋手動連動制御・優先制御） */
+export type DispatchCommand =
+  | { type: 'HOLD_TRAIN'; trainId: string }
+  | { type: 'RESUME_TRAIN'; trainId: string }
+  | { type: 'HOLD_STATION'; stationId: string }
+  | { type: 'RESUME_STATION'; stationId: string }
+  | {
+      type: 'SUSPEND_SECTION';
+      lineId: LineId;
+      fromStationId: string;
+      toStationId: string;
+      reason?: string;
+    }
+  | {
+      type: 'RESUME_SECTION';
+      lineId: LineId;
+      fromStationId: string;
+      toStationId: string;
+    }
+  | {
+      type: 'SET_TSR';
+      lineId: LineId;
+      fromStationId: string;
+      toStationId: string;
+      speedKmh: number | null;
+      reason?: string;
+    }
+  | { type: 'SHORT_TURN'; trainId: string; turnStationId: string }
+  | {
+      type: 'CHANGE_PLATFORM';
+      trainId: string;
+      stationId: string;
+      platformId: string;
+    }
+  | { type: 'SET_OVERTAKE'; trainId: string; enabled: boolean }
+  | {
+      type: 'DISPATCH_EXTRA';
+      depotId: DepotId;
+      lineId: LineId;
+      direction: DirectionId;
+      trainType?: TrainType;
+      destinationName?: string;
+    }
+  | { type: 'CANCEL_TRAIN'; trainId: string; reason?: string }
+  | { type: 'SET_THROUGH_SERVICE'; key: ThroughServiceKey; active: boolean }
+  | {
+      type: 'MANUAL_SET_ROUTE';
+      stationId: string;
+      routeId: string;
+      trainId?: string | null;
+    }
+  | {
+      type: 'MANUAL_TOGGLE_SIGNAL_HOLD';
+      stationId: string;
+      signalId: string;
+      held: boolean;
+    }
+  | {
+      type: 'SET_JUNCTION_PRIORITY';
+      stationId: string;
+      mode: JunctionPriorityMode;
+    };
+
+/** 指令実行結果 */
+export interface DispatchResult {
+  ok: boolean;
+  code: string;
+  message: string;
+  soundCue: AudioEvent;
+}
+
+/** 無線・指令・ATOS通知ログ項目 */
+export interface RadioLogEntry {
+  id: string;
+  simTimeSec: number;
+  timestampStr: string;
+  category: RadioCategory;
+  lineId: LineId | null;
+  stationId: string | null;
+  trainNumber: string | null;
+  text: string;
+}
+
+/** 駅発車標エントリ */
+export interface StationDepartureEntry {
+  platformId: string;
+  platformLabel: string;
+  lineId: LineId;
+  trainId: string;
+  trainNumber: string;
+  trainType: TrainType;
+  destinationName: string;
+  scheduledTimeStr: string;
+  delayMin: number;
+  carCount: number;
+  status: DepartureStatus;
+}
+
+// ============================================================================
+// 7. Scenarios, KPIs, Render Frame & UI Snapshots
+// ============================================================================
+
+/** シナリオ内スクリプト障害定義 */
+export interface ScriptedIncidentDef {
+  triggerOffsetSec: number;
+  type: IncidentType;
+  severity: IncidentSeverity;
+  title: string;
+  description: string;
+  lineId: LineId | null;
+  stationId: string | null;
+  toStationId?: string;
+  durationSec: number;
+  tsrSpeedKmh?: number | null;
+  suspendsTrack?: boolean;
+  radioMessages: Array<{
+    delayOffsetSec: number;
+    category: RadioCategory;
+    text: string;
+  }>;
+}
+
+/** シナリオ評価基準しきい値 */
+export interface ScenarioGradeThreshold {
+  minScore: number;
+  minOnTimePct: number;
+  maxAvgDelayMin: number;
+}
+
+/** シナリオ定義 */
+export interface ScenarioDef {
+  id: string;
+  code: string;
+  difficulty: '初級' | '中級' | '上級' | '特級';
+  title: string;
+  subtitle: string;
+  description: string;
+  period: TimePeriod;
+  startTimeSec: number;
+  durationSec: number;
+  initialWeather: WeatherCondition;
+  initialWindMs: number;
+  initialPrecipitationMmH: number;
+  scriptedIncidents: ScriptedIncidentDef[];
+  focusLineIds: LineId[];
+  focusStationId: string;
+  objectives: string[];
+  gradeThresholds: Record<ScenarioGrade, ScenarioGradeThreshold>;
+}
+
+/** シナリオ終了時リザルト */
+export interface ScenarioResult {
+  scenarioId: string;
+  grade: ScenarioGrade;
+  score: number;
+  onTimeRatePct: number;
+  avgDelayMin: number;
+  completedTrains: number;
+  cancelledTrains: number;
+  safetyViolations: number;
+  incidentsResolved: number;
+  summaryText: string;
+}
+
+/** 運行KPI集計スナップショット */
+export interface KpiSnapshot {
+  onTimeRatePct: number;
+  avgDelayMin: number;
+  activeTrains: number;
+  delayedTrains: number;
+  heldTrains: number;
+  faultedTrains: number;
+  completedTrains: number;
+  cancelledTrains: number;
+  safetyViolations: number;
+  reliabilityScore: number;
+  activeIncidents: number;
+}
+
+/** 路線別サマリー */
+export interface LineSummary {
+  lineId: LineId;
+  activeCount: number;
+  delayedCount: number;
+  heldCount: number;
+  faultedCount: number;
+  avgDelayMin: number;
+  suspendedSections: number;
+}
+
+/** Canvas 60fps 描画専用フレーム（React再レンダー非経由） */
+export interface LiveRenderFrame {
+  simTimeSec: number;
+  timeOfDayPhase: TimeOfDayPhase;
+  weather: WeatherState;
+  trains: TrainState[];
+  blocks: Record<string, BlockSection>;
+  incidents: IncidentState[];
+  throughServices: Record<ThroughServiceKey, boolean>;
+  stationHeld: Record<string, boolean>;
+}
+
+/** スナップショット内車両基地ビュー */
+export interface DepotSnapshotEntry {
+  id: DepotId;
+  nameJa: string;
+  stationId: string;
+  supportedLines: LineId[];
+  spareCount: number;
+  dispatchedCount: number;
+}
+
+/** React UI層向け低頻度スナップショット */
+export interface SimulationSnapshot {
+  mode: 'SCENARIO' | 'FREE';
+  scenario: ScenarioDef | null;
+  scenarioCompleted: boolean;
+  scenarioResult: ScenarioResult | null;
+  simTimeSec: number;
+  timestampStr: string;
+  paused: boolean;
+  speedMultiplier: number;
+  weather: WeatherState;
+  kpi: KpiSnapshot;
+  lineSummaries: LineSummary[];
+  trains: TrainState[];
+  incidents: IncidentState[];
+  throughServices: Record<ThroughServiceKey, boolean>;
+  stationHeld: Record<string, boolean>;
+  depots: DepotSnapshotEntry[];
+  junctionPriority: Record<string, JunctionPriorityMode>;
+  stationLayouts: Record<string, StationLayout>;
+  blocks: Record<string, BlockSection>;
+  radioLogs: RadioLogEntry[];
+  activeAlertText: string | null;
+}
+
+/** フリーモード初期設定 */
+export interface FreeModeConfig {
+  period: TimePeriod;
+  weather: WeatherCondition;
+  windSpeedMs: number;
+  lightingOverride: LightingOverride;
+}
+
+/** フリーモード手動障害発生入力 */
+export interface ManualIncidentInput {
+  type: IncidentType;
+  lineId: LineId;
+  stationId: string;
+  toStationId?: string;
+  durationSec?: number;
+  tsrSpeedKmh?: number | null;
+}
+
+/** 画面上の選択対象状態 */
+export type SelectionState =
+  | { kind: 'NONE' }
+  | { kind: 'TRAIN'; trainId: string }
+  | { kind: 'STATION'; stationId: string }
+  | {
+      kind: 'SECTION';
+      sectionKey: string;
+      lineId: LineId;
+      fromStationId: string;
+      toStationId: string;
+    };

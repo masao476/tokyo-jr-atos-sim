@@ -1,0 +1,1189 @@
+/**
+ * TOKYO ATOS-23 — Dispatch Command Executor & Safety Validator (src/sim/dispatch.ts)
+ *
+ * 全16種の指令コマンド（主要9種＋手動連動制御・平面交差優先制御・直通運転系統分離）を
+ * 厳格な保安検証・連鎖閉塞保護・日本語応答メッセージ・AudioEvent キューとともに実装する。
+ *
+ * === throughServices Polarity Contract ===
+ * - `UENO_TOKYO`:           `true` = 直通運転中（通常）, `false` = 上野・東京折返し（直通中止）
+ * - `SOBU_YOKOSUKA`:        `true` = 直通運転中（通常）, `false` = 東京地下折返し（直通中止）
+ * - `SHONAN_SHINJUKU`:      `true` = 直通運転中（通常）, `false` = 池袋/大崎打切り・蛇窪回避（直通中止）
+ * - `OCHANOMIZU_CROSSOVER`: `true` = 御茶ノ水緊急緩急渡り運用 有効, `false` = 通常分離運転
+ * - `KEIHIN_RAPID_SUSPEND`: `true` = 京浜東北線 快速運転中止（全列各駅停車化）, `false` = 通常ダイヤ種別
+ *
+ * NOTE: ZERO DOM / React imports.
+ */
+
+import type {
+  AudioEvent,
+  BlockSection,
+  DepotId,
+  DirectionId,
+  DispatchCommand,
+  DispatchResult,
+  LineId,
+  PlatformTrack,
+  RadioCategory,
+  ThroughServiceKey,
+  TimetableStop,
+  TrackNetwork,
+  TrainState,
+  TrainType,
+} from './types';
+import { LINES } from './data/lines';
+import { ROLLING_STOCK } from './data/rollingStock';
+import { STATIONS } from './data/stations';
+import { getSegmentBlocks } from './data/tracks';
+import {
+  releaseAllRoutesForTrain,
+  releaseRoute,
+  requestRoute,
+  setJunctionPriority,
+  toggleSignalHold,
+} from './interlocking';
+
+// ============================================================================
+// 1. Public Dispatch Context & Default Through-Service State
+// ============================================================================
+
+/**
+ * 指令実行コンテキスト。`AtosSimulationEngine` やテストハーネスから注入する。
+ */
+export interface DispatchContext {
+  network: TrackNetwork;
+  trainsById: Record<string, TrainState>;
+  stationHeld: Record<string, boolean>;
+  throughServices: Record<ThroughServiceKey, boolean>;
+  simTimeSec: number;
+  addLog: (
+    category: RadioCategory,
+    lineId: LineId | null,
+    stationId: string | null,
+    trainNumber: string | null,
+    text: string,
+  ) => void;
+  emitAudio: (cue: AudioEvent) => void;
+  spawnExtraTrain: (
+    depotId: DepotId,
+    lineId: LineId,
+    direction: DirectionId,
+    trainType?: TrainType,
+  ) => { ok: boolean; train?: TrainState; message: string };
+  executeTurnbackNow?: (train: TrainState) => void;
+  resolveSectionIncidents?: (lineId: LineId, fromStationId: string, toStationId: string) => void;
+}
+
+/**
+ * 直通運転・特殊運行系統のデフォルト状態。
+ *
+ * Polarity:
+ * - `UENO_TOKYO`, `SOBU_YOKOSUKA`, `SHONAN_SHINJUKU`: `true` = 通常直通運転中
+ * - `OCHANOMIZU_CROSSOVER`: `true` = 御茶ノ水緊急渡り線運用 有効
+ * - `KEIHIN_RAPID_SUSPEND`: `true` = 京浜東北線 快速中止（各駅停車化）
+ */
+export const DEFAULT_THROUGH_SERVICES: Record<ThroughServiceKey, boolean> = {
+  UENO_TOKYO: true,
+  SOBU_YOKOSUKA: true,
+  SHONAN_SHINJUKU: true,
+  OCHANOMIZU_CROSSOVER: false,
+  KEIHIN_RAPID_SUSPEND: false,
+};
+
+// ============================================================================
+// 2. Shared Topology & Safety Helpers
+// ============================================================================
+
+function reject(
+  ctx: DispatchContext,
+  code: string,
+  message: string,
+  soundCue: AudioEvent = 'BLOCK_REJECT',
+): DispatchResult {
+  ctx.emitAudio(soundCue);
+  return { ok: false, code, message, soundCue };
+}
+
+function succeed(
+  ctx: DispatchContext,
+  code: string,
+  message: string,
+  soundCue: AudioEvent = 'CLICK_OK',
+): DispatchResult {
+  ctx.emitAudio(soundCue);
+  return { ok: true, code, message, soundCue };
+}
+
+function getStationName(stationId: string): string {
+  return STATIONS[stationId]?.nameJa ?? stationId;
+}
+
+function getLineShortName(lineId: LineId): string {
+  return LINES[lineId]?.shortName ?? lineId;
+}
+
+function isActiveTrain(train: TrainState): boolean {
+  return train.state !== 'FINISHED' && train.state !== 'CANCELLED';
+}
+
+function getOptionalCaution25(cmd: DispatchCommand): boolean | undefined {
+  if ('caution25' in cmd) {
+    const val = (cmd as { caution25?: unknown }).caution25;
+    if (typeof val === 'boolean') return val;
+  }
+  return undefined;
+}
+
+/**
+ * 路線上の2駅間（隣接・非隣接問わず）を結ぶ両方向の閉塞区間を取得する。
+ * 共用区間（JA/JS, JT/JJ, JO/JS）も `getSegmentBlocks` 経由で同一の物理閉塞を返す。
+ */
+export function getSectionBlocksBothDirections(
+  network: TrackNetwork,
+  lineId: LineId,
+  fromStationId: string,
+  toStationId: string,
+): BlockSection[] {
+  const line = LINES[lineId];
+  const dirs: DirectionId[] = line ? [...line.directions] : ['UP', 'DOWN'];
+  const collected = new Map<string, BlockSection>();
+
+  const collectAdjacentPair = (a: string, b: string): void => {
+    for (const dir of dirs) {
+      for (const blk of getSegmentBlocks(network, lineId, a, b, dir)) {
+        collected.set(blk.id, blk);
+      }
+      for (const blk of getSegmentBlocks(network, lineId, b, a, dir)) {
+        collected.set(blk.id, blk);
+      }
+    }
+  };
+
+  collectAdjacentPair(fromStationId, toStationId);
+  if (collected.size > 0) {
+    return Array.from(collected.values());
+  }
+
+  // 非隣接の2駅が渡された場合は路線配列上の最短経路を辿る
+  if (line) {
+    const stations = line.stations;
+    const n = stations.length;
+    const iA = stations.indexOf(fromStationId);
+    const iB = stations.indexOf(toStationId);
+    if (iA !== -1 && iB !== -1 && iA !== iB) {
+      if (line.isLoop) {
+        const cwSteps = (iB - iA + n) % n;
+        const ccwSteps = (iA - iB + n) % n;
+        if (cwSteps <= ccwSteps) {
+          for (let step = 0; step < cwSteps; step += 1) {
+            collectAdjacentPair(stations[(iA + step) % n], stations[(iA + step + 1) % n]);
+          }
+        } else {
+          for (let step = 0; step < ccwSteps; step += 1) {
+            collectAdjacentPair(stations[(iA - step + n) % n], stations[(iA - step - 1 + n) % n]);
+          }
+        }
+      } else {
+        const lo = Math.min(iA, iB);
+        const hi = Math.max(iA, iB);
+        for (let i = lo; i < hi; i += 1) {
+          collectAdjacentPair(stations[i], stations[i + 1]);
+        }
+      }
+    }
+  }
+
+  return Array.from(collected.values());
+}
+
+function getStationIndexAhead(train: TrainState, stationId: string): number {
+  const start = Math.max(0, train.routeStationIndex);
+  for (let i = start; i < train.routeStations.length; i += 1) {
+    if (train.routeStations[i] === stationId) return i;
+  }
+  return -1;
+}
+
+function canStationTurnbackLine(
+  network: TrackNetwork,
+  stationId: string,
+  lineId: LineId,
+): boolean {
+  const st = STATIONS[stationId];
+  if (!st || st.isJunction) return false;
+  if (st.canTurnbackLines.includes(lineId)) return true;
+
+  const layout = network.stationLayouts[stationId];
+  if (!layout) return false;
+  return layout.platforms.some((p) => p.isTurnback && p.lineIds.includes(lineId));
+}
+
+function pickPreferredTurnbackPlatform(
+  network: TrackNetwork,
+  stationId: string,
+  train: TrainState,
+  preferGroundTerminal: boolean = false,
+): PlatformTrack | null {
+  const layout = network.stationLayouts[stationId];
+  if (!layout) return null;
+
+  const candidates = layout.platforms.filter(
+    (p) =>
+      p.lineIds.includes(train.lineId) &&
+      !p.faulted &&
+      !p.held &&
+      (p.occupiedByTrainId === null || p.occupiedByTrainId === train.id),
+  );
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    const score = (p: PlatformTrack): number => {
+      let s = 0;
+      if (preferGroundTerminal && p.isGroundTerminal) s += 200;
+      if (p.isTurnback) s += 100;
+      if (p.directions.includes(train.direction)) s += 40;
+      if (!p.isThroughTrack) s += 20;
+      if (p.lockedRouteId === null) s += 15;
+      return s;
+    };
+    return score(b) - score(a);
+  });
+
+  return candidates[0] ?? null;
+}
+
+function removeTrainOccupancyEverywhere(network: TrackNetwork, train: TrainState): void {
+  const blockIds = new Set<string>([...train.occupiedBlockIds, train.currentBlockId]);
+  for (const bid of blockIds) {
+    const blk = network.blocks[bid];
+    if (!blk) continue;
+    if (blk.occupiedByTrainIds.includes(train.id)) {
+      blk.occupiedByTrainIds = blk.occupiedByTrainIds.filter((id) => id !== train.id);
+    }
+    if (bid.startsWith('PLAT:')) {
+      const layout = network.stationLayouts[blk.fromStationId];
+      const plat = layout?.platforms.find((p) => p.blockId === bid);
+      if (plat && plat.occupiedByTrainId === train.id) {
+        plat.occupiedByTrainId = null;
+      }
+    }
+  }
+  train.occupiedBlockIds = [];
+  releaseAllRoutesForTrain(network, train.id);
+}
+
+function applyCaution25ToResumedSection(
+  ctx: DispatchContext,
+  blocks: BlockSection[],
+  lineId: LineId,
+): TrainState[] {
+  const blockSet = new Set(blocks.map((b) => b.id));
+  const endpoints = new Set<string>();
+  for (const b of blocks) {
+    endpoints.add(b.fromStationId);
+    endpoints.add(b.toStationId);
+  }
+
+  const flaggedByDir = new Map<DirectionId, TrainState>();
+
+  for (const train of Object.values(ctx.trainsById)) {
+    if (!isActiveTrain(train)) continue;
+    const curBlk = ctx.network.blocks[train.currentBlockId];
+    const sharesLine = train.lineId === lineId || Boolean(curBlk?.lineIds.includes(lineId));
+    if (!sharesLine) continue;
+
+    const insideSection = blockSet.has(train.currentBlockId);
+    const nextPairFrom = train.routeStations[train.routeStationIndex];
+    const nextPairTo = train.routeStations[train.routeStationIndex + 1];
+    const headingIntoSection =
+      (nextPairFrom !== undefined &&
+        nextPairTo !== undefined &&
+        endpoints.has(nextPairFrom) &&
+        endpoints.has(nextPairTo)) ||
+      Boolean(curBlk && curBlk.nextBlockIds.some((nid) => blockSet.has(nid)));
+
+    if (!insideSection && !headingIntoSection) continue;
+
+    const existing = flaggedByDir.get(train.direction);
+    if (!existing) {
+      flaggedByDir.set(train.direction, train);
+    } else if (
+      (insideSection && !blockSet.has(existing.currentBlockId)) ||
+      (train.state === 'WAITING_SIGNAL' && existing.state !== 'WAITING_SIGNAL')
+    ) {
+      flaggedByDir.set(train.direction, train);
+    }
+  }
+
+  const selected = Array.from(flaggedByDir.values());
+  for (const train of selected) {
+    train.cautionMode25 = true;
+  }
+  return selected;
+}
+
+function convertKeihinTrainType(train: TrainState, toLocal: boolean): void {
+  if (train.lineId !== 'JK' || !isActiveTrain(train)) return;
+  const rapidPassSet = new Set(LINES.JK.rapidPassStations?.['RAPID'] ?? []);
+  const minDwell = ROLLING_STOCK[train.rollingStockId]?.minDwellSec ?? 18;
+  const stdDwell = ROLLING_STOCK[train.rollingStockId]?.standardDwellSec ?? 26;
+
+  if (toLocal && train.trainType === 'RAPID') {
+    train.trainType = 'LOCAL';
+    train.stops = train.stops.map((stop: TimetableStop, idx: number) => {
+      if (idx <= train.routeStationIndex || !stop.pass) return stop;
+      return {
+        ...stop,
+        pass: false,
+        dwellSec: Math.max(minDwell, stdDwell - 4),
+      };
+    });
+  } else if (!toLocal && train.trainType === 'LOCAL') {
+    train.trainType = 'RAPID';
+    train.stops = train.stops.map((stop: TimetableStop, idx: number) => {
+      // 既に停車中・直近の駅は急停止や飛ばし防止のため通過変更しない
+      if (idx <= train.routeStationIndex + 1) return stop;
+      if (idx === train.stops.length - 1) return stop;
+      if (!rapidPassSet.has(stop.stationId)) return stop;
+      return {
+        ...stop,
+        pass: true,
+        dwellSec: 0,
+      };
+    });
+  }
+}
+
+function isSectionSuspendedBetween(
+  network: TrackNetwork,
+  lineId: LineId,
+  fromStationId: string,
+  toStationId: string,
+): boolean {
+  const blocks = getSectionBlocksBothDirections(network, lineId, fromStationId, toStationId);
+  return blocks.some((b) => b.suspended);
+}
+
+// ============================================================================
+// 3. Through-Service / Special Mode Handler
+// ============================================================================
+
+function handleSetThroughService(
+  key: ThroughServiceKey,
+  active: boolean,
+  ctx: DispatchContext,
+): DispatchResult {
+  ctx.throughServices[key] = active;
+  let affected = 0;
+
+  switch (key) {
+    case 'UENO_TOKYO': {
+      if (!active) {
+        // 直通中止: 北側発(南行)→上野地平折返し / 南側発(北行)→東京・品川折返し
+        for (const train of Object.values(ctx.trainsById)) {
+          if (!isActiveTrain(train)) continue;
+          if (train.lineId !== 'JT' && train.lineId !== 'JJ') continue;
+
+          if (train.direction === 'DOWN') {
+            const uenoIdx = getStationIndexAhead(train, 'ueno');
+            if (uenoIdx > train.routeStationIndex) {
+              train.shortTurnStationId = 'ueno';
+              train.autoTurnback = true;
+              train.destinationName = '上野（直通中止）';
+              const gndPlat = pickPreferredTurnbackPlatform(ctx.network, 'ueno', train, true);
+              if (gndPlat && uenoIdx === train.routeStationIndex + 1) {
+                train.assignedPlatformId = gndPlat.id;
+              }
+              affected += 1;
+            }
+          } else if (train.direction === 'UP') {
+            const tokyoIdx = getStationIndexAhead(train, 'tokyo');
+            const shinagawaIdx = getStationIndexAhead(train, 'shinagawa');
+            const target = tokyoIdx > train.routeStationIndex
+              ? 'tokyo'
+              : shinagawaIdx > train.routeStationIndex
+                ? 'shinagawa'
+                : null;
+            if (target) {
+              train.shortTurnStationId = target;
+              train.autoTurnback = true;
+              train.destinationName = `${getStationName(target)}（直通中止）`;
+              affected += 1;
+            }
+          }
+        }
+        const msg = `上野東京ライン直通運転を中止しました（対象 ${affected} 編成を上野・東京/品川折返しへ設定）。`;
+        ctx.addLog('DISPATCH', 'JT', 'ueno', null, msg);
+        return succeed(ctx, 'THROUGH_SPLIT_UTL', msg, 'ATOS_CHIME');
+      }
+
+      for (const train of Object.values(ctx.trainsById)) {
+        if (!isActiveTrain(train) || train.state === 'TURNBACK') continue;
+        if (train.lineId !== 'JT' && train.lineId !== 'JJ') continue;
+        if (
+          train.shortTurnStationId === 'ueno' ||
+          train.shortTurnStationId === 'tokyo' ||
+          train.shortTurnStationId === 'shinagawa'
+        ) {
+          train.shortTurnStationId = null;
+          train.destinationName =
+            train.lineId === 'JJ'
+              ? train.direction === 'DOWN'
+                ? '品川'
+                : '取手'
+              : train.direction === 'DOWN'
+                ? '熱海'
+                : '宇都宮';
+          affected += 1;
+        }
+      }
+      const msg = `上野東京ライン直通運転を再開しました（${affected} 編成の打切り設定を解除）。`;
+      ctx.addLog('ATOS', 'JT', 'tokyo', null, msg);
+      return succeed(ctx, 'THROUGH_RESUME_UTL', msg, 'ATOS_CHIME');
+    }
+
+    case 'SOBU_YOKOSUKA': {
+      if (!active) {
+        // 東京地下ホーム折返しへ系統分離
+        for (const train of Object.values(ctx.trainsById)) {
+          if (!isActiveTrain(train) || train.lineId !== 'JO') continue;
+          const tokyoIdx = getStationIndexAhead(train, 'tokyo');
+          if (tokyoIdx > train.routeStationIndex) {
+            train.shortTurnStationId = 'tokyo';
+            train.autoTurnback = true;
+            train.destinationName = '東京地下（直通中止）';
+            const plat = pickPreferredTurnbackPlatform(ctx.network, 'tokyo', train, false);
+            if (plat && tokyoIdx === train.routeStationIndex + 1) {
+              train.assignedPlatformId = plat.id;
+            }
+            affected += 1;
+          }
+        }
+        const msg = `横須賀・総武快速線の直通運転を中止し、東京駅地下ホーム折返し（対象 ${affected} 編成）へ分離しました。`;
+        ctx.addLog('DISPATCH', 'JO', 'tokyo', null, msg);
+        return succeed(ctx, 'THROUGH_SPLIT_JO', msg, 'ATOS_CHIME');
+      }
+
+      for (const train of Object.values(ctx.trainsById)) {
+        if (!isActiveTrain(train) || train.lineId !== 'JO' || train.state === 'TURNBACK') continue;
+        if (train.shortTurnStationId === 'tokyo') {
+          train.shortTurnStationId = null;
+          train.destinationName = train.direction === 'DOWN' ? '逗子' : '千葉';
+          affected += 1;
+        }
+      }
+      const msg = `横須賀・総武快速線の直通運転を再開しました（${affected} 編成の東京折返しを解除）。`;
+      ctx.addLog('ATOS', 'JO', 'tokyo', null, msg);
+      return succeed(ctx, 'THROUGH_RESUME_JO', msg, 'ATOS_CHIME');
+    }
+
+    case 'SHONAN_SHINJUKU': {
+      if (!active) {
+        // 蛇窪・埼京共用区間負荷軽減のため池袋/大崎で打切り折返し
+        for (const train of Object.values(ctx.trainsById)) {
+          if (!isActiveTrain(train) || train.lineId !== 'JS') continue;
+          const ikeIdx = getStationIndexAhead(train, 'ikebukuro');
+          const osakiIdx = getStationIndexAhead(train, 'osaki');
+
+          let turnTarget: string | null = null;
+          if (train.direction === 'DOWN') {
+            if (ikeIdx > train.routeStationIndex) turnTarget = 'ikebukuro';
+            else if (osakiIdx > train.routeStationIndex) turnTarget = 'osaki';
+          } else {
+            if (osakiIdx > train.routeStationIndex) turnTarget = 'osaki';
+            else if (ikeIdx > train.routeStationIndex) turnTarget = 'ikebukuro';
+          }
+
+          if (turnTarget) {
+            train.shortTurnStationId = turnTarget;
+            train.autoTurnback = true;
+            train.destinationName = `${getStationName(turnTarget)}（直通中止）`;
+            affected += 1;
+          }
+        }
+        const msg = `湘南新宿ラインの直通運転を中止しました（対象 ${affected} 編成を池袋・大崎折返しに設定し蛇窪交差負荷を軽減）。`;
+        ctx.addLog('DISPATCH', 'JS', 'hebikubo-jn', null, msg);
+        return succeed(ctx, 'THROUGH_SPLIT_JS', msg, 'ATOS_CHIME');
+      }
+
+      for (const train of Object.values(ctx.trainsById)) {
+        if (!isActiveTrain(train) || train.lineId !== 'JS' || train.state === 'TURNBACK') continue;
+        if (train.shortTurnStationId === 'ikebukuro' || train.shortTurnStationId === 'osaki') {
+          train.shortTurnStationId = null;
+          train.destinationName = train.direction === 'DOWN' ? '小田原' : '宇都宮';
+          affected += 1;
+        }
+      }
+      const msg = `湘南新宿ラインの直通運転を再開しました（${affected} 編成の打切り設定を解除）。`;
+      ctx.addLog('ATOS', 'JS', 'hebikubo-jn', null, msg);
+      return succeed(ctx, 'THROUGH_RESUME_JS', msg, 'ATOS_CHIME');
+    }
+
+    case 'OCHANOMIZU_CROSSOVER': {
+      if (active) {
+        const westBlocked = isSectionSuspendedBetween(ctx.network, 'JC', 'ochanomizu', 'yotsuya');
+        const eastBlocked = isSectionSuspendedBetween(ctx.network, 'JC', 'kanda', 'ochanomizu');
+
+        if (westBlocked || eastBlocked) {
+          for (const train of Object.values(ctx.trainsById)) {
+            if (!isActiveTrain(train) || train.lineId !== 'JC') continue;
+            const ocIdx = getStationIndexAhead(train, 'ochanomizu');
+            if (ocIdx <= train.routeStationIndex) continue;
+            if ((westBlocked && train.direction === 'DOWN') || (eastBlocked && train.direction === 'UP')) {
+              train.shortTurnStationId = 'ochanomizu';
+              train.autoTurnback = true;
+              train.destinationName = '御茶ノ水（緊急振替）';
+              affected += 1;
+            }
+          }
+        }
+
+        const msg =
+          affected > 0
+            ? `御茶ノ水緊急渡り線（緩急振替モード）を有効化しました。支障区間手前の ${affected} 編成を御茶ノ水折返しへ手配します。`
+            : '御茶ノ水緊急渡り線（緩急振替モード）を有効化しました。R_OC_EMERG_JC1_JB2 / JB3_JC4 進路の緊急取扱いが可能です。';
+        ctx.addLog('DISPATCH', 'JC', 'ochanomizu', null, msg);
+        return succeed(ctx, 'OCHANOMIZU_XOVER_ON', msg, 'ROUTE_LOCK');
+      }
+
+      for (const train of Object.values(ctx.trainsById)) {
+        if (!isActiveTrain(train) || train.lineId !== 'JC' || train.state === 'TURNBACK') continue;
+        if (train.shortTurnStationId === 'ochanomizu') {
+          train.shortTurnStationId = null;
+          train.destinationName = train.direction === 'DOWN' ? '立川' : '東京';
+          affected += 1;
+        }
+      }
+      const msg = `御茶ノ水緊急渡り線運用を解除し、中央快速・総武各駅の通常分離運転へ復帰しました。`;
+      ctx.addLog('ATOS', 'JC', 'ochanomizu', null, msg);
+      return succeed(ctx, 'OCHANOMIZU_XOVER_OFF', msg, 'CLICK_OK');
+    }
+
+    case 'KEIHIN_RAPID_SUSPEND': {
+      // Polarity: active === true means RAPID IS SUSPENDED (convert JK RAPID -> LOCAL).
+      for (const train of Object.values(ctx.trainsById)) {
+        if (train.lineId !== 'JK' || !isActiveTrain(train)) continue;
+        if (active && train.trainType === 'RAPID') {
+          convertKeihinTrainType(train, true);
+          affected += 1;
+        } else if (!active && train.trainType === 'LOCAL') {
+          convertKeihinTrainType(train, false);
+          affected += 1;
+        }
+      }
+      const msg = active
+        ? `京浜東北線の快速運転を中止しました（${affected} 編成を各駅停車へ種別変更し、6駅に臨時停車）。`
+        : `京浜東北線の快速運転中止を解除しました（${affected} 編成を快速パターンへ復帰）。`;
+      ctx.addLog('ATOS', 'JK', 'tokyo', null, msg);
+      return succeed(ctx, active ? 'JK_RAPID_SUSPENDED' : 'JK_RAPID_RESUMED', msg, 'ATOS_CHIME');
+    }
+  }
+}
+
+// ============================================================================
+// 4. Main Dispatch Command Entry Point (All 16 Variants)
+// ============================================================================
+
+/**
+ * 指令コマンドを保安検証のうえで実行し、ログ・サウンドイベント・詳細結果を返す。
+ */
+export function executeDispatchCommand(
+  cmd: DispatchCommand,
+  ctx: DispatchContext,
+): DispatchResult {
+  switch (cmd.type) {
+    // ------------------------------------------------------------------------
+    // 1. HOLD_TRAIN (列車抑止)
+    // ------------------------------------------------------------------------
+    case 'HOLD_TRAIN': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+      if (train.heldByDispatcher && train.state === 'HELD') {
+        return succeed(ctx, 'ALREADY_HELD', `${train.trainNumber} は既に抑止中です。`);
+      }
+
+      train.heldByDispatcher = true;
+      train.targetSpeedKmh = 0;
+      if (train.state !== 'FAULTED' && train.state !== 'TURNBACK') {
+        train.state = 'HELD';
+      }
+      const stLabel = train.currentStationId ? getStationName(train.currentStationId) : '駅間';
+      const msg = `${train.trainNumber}（${getLineShortName(train.lineId)}）を ${stLabel} で抑止手配しました。`;
+      ctx.addLog('DISPATCH', train.lineId, train.currentStationId, train.trainNumber, msg);
+      return succeed(ctx, 'TRAIN_HELD', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 2. RESUME_TRAIN (運転再開)
+    // ------------------------------------------------------------------------
+    case 'RESUME_TRAIN': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+      if (train.state === 'FAULTED') {
+        return reject(
+          ctx,
+          'TRAIN_FAULTED',
+          `${train.trainNumber} は車両故障点検中のため運転再開できません。`,
+        );
+      }
+      const curBlk = ctx.network.blocks[train.currentBlockId];
+      if (curBlk?.suspended) {
+        return reject(
+          ctx,
+          'BLOCK_SUSPENDED',
+          `${train.trainNumber} の在線区間は運転見合わせ中です。先に区間再開を実施してください。`,
+        );
+      }
+
+      const caution25 = getOptionalCaution25(cmd);
+      train.heldByDispatcher = false;
+      train.holdStationId = null;
+      if (caution25 === true) {
+        train.cautionMode25 = true;
+      }
+
+      if (train.state === 'HELD') {
+        train.state =
+          train.currentBlockId.startsWith('PLAT:') && train.currentStationId !== null
+            ? 'STOPPED_STATION'
+            : 'RUNNING';
+      }
+
+      const cautionNote = train.cautionMode25 ? '（次駅まで25km/h警戒運転）' : '';
+      const msg = `${train.trainNumber}（${getLineShortName(train.lineId)}）の抑止を解除し運転再開しました${cautionNote}。`;
+      ctx.addLog('DISPATCH', train.lineId, train.currentStationId, train.trainNumber, msg);
+      return succeed(ctx, 'TRAIN_RESUMED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 3. HOLD_STATION (駅抑止)
+    // ------------------------------------------------------------------------
+    case 'HOLD_STATION': {
+      if (!STATIONS[cmd.stationId] && !ctx.network.stationLayouts[cmd.stationId]) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が存在しません。`);
+      }
+      ctx.stationHeld[cmd.stationId] = true;
+      const stoppedCount = Object.values(ctx.trainsById).filter(
+        (t) => isActiveTrain(t) && t.currentStationId === cmd.stationId,
+      ).length;
+      const msg = `${getStationName(cmd.stationId)} 駅に発車抑止を設定しました（現在在線 ${stoppedCount} 編成）。`;
+      ctx.addLog('DISPATCH', null, cmd.stationId, null, msg);
+      return succeed(ctx, 'STATION_HELD', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 4. RESUME_STATION (駅抑止解除)
+    // ------------------------------------------------------------------------
+    case 'RESUME_STATION': {
+      if (!STATIONS[cmd.stationId] && !ctx.network.stationLayouts[cmd.stationId]) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が存在しません。`);
+      }
+      ctx.stationHeld[cmd.stationId] = false;
+      const caution25 = getOptionalCaution25(cmd) === true;
+
+      let released = 0;
+      const seenDirLine = new Set<string>();
+      for (const train of Object.values(ctx.trainsById)) {
+        if (!isActiveTrain(train)) continue;
+        if (train.holdStationId === cmd.stationId) {
+          train.holdStationId = null;
+          released += 1;
+        }
+        if (train.currentStationId === cmd.stationId) {
+          const key = `${train.lineId}:${train.direction}`;
+          if (caution25 && !seenDirLine.has(key)) {
+            train.cautionMode25 = true;
+            seenDirLine.add(key);
+          }
+          released += 1;
+        }
+      }
+      const cautionNote = caution25 ? '（一番列車25km/h安全確認運転）' : '';
+      const msg = `${getStationName(cmd.stationId)} 駅の抑止を解除しました${cautionNote}。`;
+      ctx.addLog('DISPATCH', null, cmd.stationId, null, msg);
+      return succeed(ctx, 'STATION_RESUMED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 5. SUSPEND_SECTION (区間運転見合わせ)
+    // ------------------------------------------------------------------------
+    case 'SUSPEND_SECTION': {
+      const blocks = getSectionBlocksBothDirections(
+        ctx.network,
+        cmd.lineId,
+        cmd.fromStationId,
+        cmd.toStationId,
+      );
+      if (blocks.length === 0) {
+        return reject(
+          ctx,
+          'SECTION_NOT_FOUND',
+          `指定区間（${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)}）の閉塞が見つかりません。`,
+        );
+      }
+
+      for (const blk of blocks) {
+        blk.suspended = true;
+        blk.aspect = 'R';
+        blk.atcLimitKmh = 0;
+      }
+
+      const reasonStr = cmd.reason ? `【理由: ${cmd.reason}】` : '';
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間（上下 ${blocks.length} 閉塞）の運転を見合わせました。${reasonStr}`;
+      ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
+      return succeed(ctx, 'SECTION_SUSPENDED', msg, 'ALARM_EMERGENCY');
+    }
+
+    // ------------------------------------------------------------------------
+    // 6. RESUME_SECTION (区間運転再開)
+    // ------------------------------------------------------------------------
+    case 'RESUME_SECTION': {
+      const blocks = getSectionBlocksBothDirections(
+        ctx.network,
+        cmd.lineId,
+        cmd.fromStationId,
+        cmd.toStationId,
+      );
+      if (blocks.length === 0) {
+        return reject(
+          ctx,
+          'SECTION_NOT_FOUND',
+          `指定区間（${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)}）の閉塞が見つかりません。`,
+        );
+      }
+
+      const wasSuspended = blocks.some((b) => b.suspended);
+      for (const blk of blocks) {
+        blk.suspended = false;
+      }
+      ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
+
+      const explicitCaution = getOptionalCaution25(cmd);
+      const shouldCaution = explicitCaution ?? wasSuspended;
+      const flagged = shouldCaution
+        ? applyCaution25ToResumedSection(ctx, blocks, cmd.lineId)
+        : [];
+
+      const cautionText =
+        flagged.length > 0
+          ? ` 一番列車（${flagged.map((t) => t.trainNumber).join('・')}）は25km/h安全確認運転を実施します。`
+          : shouldCaution
+            ? ' 進入一番列車は25km/h注意運転で安全確認を行ってください。'
+            : '';
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間の運転見合わせを解除しました。${cautionText}`;
+      ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
+      return succeed(ctx, 'SECTION_RESUMED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 7. SET_TSR (徐行規制設定・解除)
+    // ------------------------------------------------------------------------
+    case 'SET_TSR': {
+      const blocks = getSectionBlocksBothDirections(
+        ctx.network,
+        cmd.lineId,
+        cmd.fromStationId,
+        cmd.toStationId,
+      );
+      if (blocks.length === 0) {
+        return reject(
+          ctx,
+          'SECTION_NOT_FOUND',
+          `指定区間（${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)}）が見つかりません。`,
+        );
+      }
+
+      if (cmd.speedKmh !== null) {
+        if (!Number.isFinite(cmd.speedKmh) || cmd.speedKmh < 5 || cmd.speedKmh > 130) {
+          return reject(
+            ctx,
+            'INVALID_SPEED',
+            '徐行速度は 5〜130 km/h の範囲（または解除時は null）で指定してください。',
+          );
+        }
+        const limit = Math.round(cmd.speedKmh);
+        for (const blk of blocks) {
+          blk.tsrSpeedKmh = limit;
+        }
+        const reasonStr = cmd.reason ? `（${cmd.reason}）` : '';
+        const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間に ${limit}km/h 徐行規制を設定しました${reasonStr}。`;
+        ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
+        return succeed(ctx, 'TSR_SET', msg, 'CLICK_OK');
+      }
+
+      for (const blk of blocks) {
+        blk.tsrSpeedKmh = null;
+      }
+      const msg = `${getLineShortName(cmd.lineId)} ${getStationName(cmd.fromStationId)}〜${getStationName(cmd.toStationId)} 間の徐行規制を解除しました。`;
+      ctx.addLog('DISPATCH', cmd.lineId, cmd.fromStationId, null, msg);
+      return succeed(ctx, 'TSR_CLEARED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. SHORT_TURN (途中打切り・折返し運転)
+    // ------------------------------------------------------------------------
+    case 'SHORT_TURN': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+
+      const st = STATIONS[cmd.turnStationId];
+      if (!st) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.turnStationId}) が存在しません。`);
+      }
+
+      if (!canStationTurnbackLine(ctx.network, cmd.turnStationId, train.lineId)) {
+        return reject(
+          ctx,
+          'NO_TURNBACK_EQUIPMENT',
+          `${st.nameJa} 駅には ${getLineShortName(train.lineId)} の折り返し設備（渡り線・中線）がありません。`,
+          'BLOCK_REJECT',
+        );
+      }
+
+      const idxAhead = getStationIndexAhead(train, cmd.turnStationId);
+      if (idxAhead === -1) {
+        return reject(
+          ctx,
+          'STATION_NOT_ON_ROUTE',
+          `${st.nameJa} 駅は ${train.trainNumber} の前方経路上にありません。`,
+          'BLOCK_REJECT',
+        );
+      }
+
+      train.shortTurnStationId = cmd.turnStationId;
+      train.autoTurnback = true;
+      train.destinationName = `${st.nameJa}（打切）`;
+
+      const prefPlat = pickPreferredTurnbackPlatform(
+        ctx.network,
+        cmd.turnStationId,
+        train,
+        cmd.turnStationId === 'ueno' && !ctx.throughServices.UENO_TOKYO,
+      );
+      if (prefPlat && idxAhead === train.routeStationIndex + 1) {
+        train.assignedPlatformId = prefPlat.id;
+      }
+
+      if (train.currentStationId === cmd.turnStationId) {
+        if (train.state === 'TURNBACK' && ctx.executeTurnbackNow) {
+          ctx.executeTurnbackNow(train);
+        } else if (train.state === 'STOPPED_STATION') {
+          train.turnbackPending = true;
+          train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 10);
+        }
+      }
+
+      const msg = `${train.trainNumber} を ${st.nameJa} 駅で途中打切り・折返し運転に設定しました。`;
+      ctx.addLog('DISPATCH', train.lineId, cmd.turnStationId, train.trainNumber, msg);
+      return succeed(ctx, 'SHORT_TURN_SET', msg, 'ROUTE_LOCK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 9. CHANGE_PLATFORM (着発番線変更)
+    // ------------------------------------------------------------------------
+    case 'CHANGE_PLATFORM': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+
+      const layout = ctx.network.stationLayouts[cmd.stationId];
+      if (!layout) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) の配線データがありません。`);
+      }
+
+      const plat = layout.platforms.find((p) => p.id === cmd.platformId);
+      if (!plat) {
+        return reject(
+          ctx,
+          'PLATFORM_NOT_FOUND',
+          `${layout.nameJa} 駅に番線 (${cmd.platformId}) が存在しません。`,
+        );
+      }
+
+      if (train.currentStationId === cmd.stationId) {
+        return reject(
+          ctx,
+          'ALREADY_AT_STATION',
+          `${train.trainNumber} は既に ${layout.nameJa} 駅へ停車中のため番線変更できません。`,
+        );
+      }
+
+      const idxAhead = getStationIndexAhead(train, cmd.stationId);
+      if (idxAhead === -1) {
+        return reject(
+          ctx,
+          'STATION_NOT_ON_ROUTE',
+          `${layout.nameJa} 駅は ${train.trainNumber} の前方経路上にありません。`,
+        );
+      }
+
+      if (!plat.lineIds.includes(train.lineId)) {
+        return reject(
+          ctx,
+          'LINE_INCOMPATIBLE',
+          `${layout.nameJa} ${plat.label} は ${getLineShortName(train.lineId)} 非対応番線です。`,
+        );
+      }
+
+      if (!plat.directions.includes(train.direction) && !plat.isTurnback) {
+        return reject(
+          ctx,
+          'DIRECTION_INCOMPATIBLE',
+          `${layout.nameJa} ${plat.label} は進行方向非対応かつ折り返し設備がありません。`,
+        );
+      }
+
+      if (plat.faulted) {
+        return reject(
+          ctx,
+          'PLATFORM_FAULTED',
+          `${layout.nameJa} ${plat.label} は設備障害のため進入できません。`,
+        );
+      }
+
+      if (plat.held) {
+        return reject(
+          ctx,
+          'PLATFORM_HELD',
+          `${layout.nameJa} ${plat.label} は抑止設定中です。`,
+        );
+      }
+
+      if (plat.occupiedByTrainId !== null && plat.occupiedByTrainId !== train.id) {
+        return reject(
+          ctx,
+          'PLATFORM_OCCUPIED',
+          `${layout.nameJa} ${plat.label} は他列車 (${plat.occupiedByTrainId}) が在線中です。`,
+        );
+      }
+
+      const platBlk = ctx.network.blocks[plat.blockId];
+      if (platBlk) {
+        if (platBlk.suspended) {
+          return reject(
+            ctx,
+            'PLATFORM_SUSPENDED',
+            `${layout.nameJa} ${plat.label} の軌道回路は運転見合わせ中です。`,
+          );
+        }
+        const otherOccupant = platBlk.occupiedByTrainIds.find((id) => id !== train.id);
+        if (otherOccupant !== undefined) {
+          return reject(
+            ctx,
+            'PLATFORM_BLOCK_OCCUPIED',
+            `${layout.nameJa} ${plat.label} の軌道回路に他列車 (${otherOccupant}) が在線中です。`,
+          );
+        }
+      }
+
+      if (plat.lockedRouteId !== null) {
+        const owner = layout.routes.find((r) => r.id === plat.lockedRouteId);
+        if (
+          owner &&
+          owner.locked &&
+          owner.lockedByTrainId !== null &&
+          owner.lockedByTrainId !== train.id
+        ) {
+          return reject(
+            ctx,
+            'PLATFORM_LOCKED',
+            `${layout.nameJa} ${plat.label} は他列車 (${owner.lockedByTrainId}) の進路 (${owner.label}) により鎖錠中です。`,
+          );
+        }
+      }
+
+      const curBlk = ctx.network.blocks[train.currentBlockId];
+      if (
+        curBlk &&
+        !curBlk.id.startsWith('PLAT:') &&
+        curBlk.toStationId === cmd.stationId &&
+        curBlk.nextBlockIds.length > 0 &&
+        !curBlk.nextBlockIds.includes(plat.blockId)
+      ) {
+        return reject(
+          ctx,
+          'NO_ROUTE_GRAPH_LINK',
+          `現在の接近線区から ${layout.nameJa} ${plat.label} への渡り線接続がありません。`,
+        );
+      }
+
+      // 既に同駅に予約していた旧進路を安全解錠
+      const oldRoutes = layout.routes.filter(
+        (r) =>
+          r.locked &&
+          r.lockedByTrainId === train.id &&
+          r.toId !== plat.id &&
+          !r.blockIds.includes(plat.blockId),
+      );
+      for (const oldRoute of oldRoutes) {
+        releaseRoute(ctx.network, cmd.stationId, oldRoute.id, train.id);
+      }
+
+      // ダイヤ停車情報と直近割当番線を更新
+      if (idxAhead >= 0 && idxAhead < train.stops.length) {
+        train.stops[idxAhead] = {
+          ...train.stops[idxAhead],
+          preferredPlatformId: plat.id,
+        };
+      }
+      if (idxAhead === train.routeStationIndex + 1 || curBlk?.toStationId === cmd.stationId) {
+        train.assignedPlatformId = plat.id;
+      }
+
+      const msg = `${train.trainNumber} の ${layout.nameJa} 着発番線を ${plat.label} へ変更しました。`;
+      ctx.addLog('DISPATCH', train.lineId, cmd.stationId, train.trainNumber, msg);
+      return succeed(ctx, 'PLATFORM_CHANGED', msg, 'ROUTE_LOCK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 10. SET_OVERTAKE (待避変更)
+    // ------------------------------------------------------------------------
+    case 'SET_OVERTAKE': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+
+      train.yieldForOvertake = cmd.enabled;
+      if (train.state === 'STOPPED_STATION') {
+        if (cmd.enabled) {
+          train.dwellRemainingSec = Math.max(train.dwellRemainingSec, 65);
+        } else {
+          train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 15);
+        }
+      }
+
+      const msg = cmd.enabled
+        ? `${train.trainNumber} に待避指示を設定しました（優等列車通過待ち）。`
+        : `${train.trainNumber} の待避指示を解除しました。`;
+      ctx.addLog('DISPATCH', train.lineId, train.currentStationId, train.trainNumber, msg);
+      return succeed(ctx, 'OVERTAKE_UPDATED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 11. DISPATCH_EXTRA (臨時特発出区)
+    // ------------------------------------------------------------------------
+    case 'DISPATCH_EXTRA': {
+      const spawnRes = ctx.spawnExtraTrain(cmd.depotId, cmd.lineId, cmd.direction, cmd.trainType);
+      if (!spawnRes.ok || !spawnRes.train) {
+        return reject(ctx, 'DEPOT_REJECT', spawnRes.message, 'BLOCK_REJECT');
+      }
+      if (cmd.destinationName) {
+        spawnRes.train.destinationName = cmd.destinationName;
+      }
+      const depotName = ctx.network.depots[cmd.depotId]?.def.nameJa ?? cmd.depotId;
+      const msg = `${depotName} より臨時特発 ${spawnRes.train.trainNumber}（${getLineShortName(cmd.lineId)}・${spawnRes.train.destinationName}行）を出区させました。`;
+      ctx.addLog('DISPATCH', cmd.lineId, spawnRes.train.currentStationId, spawnRes.train.trainNumber, msg);
+      return succeed(ctx, 'EXTRA_DISPATCHED', msg, 'ATOS_CHIME');
+    }
+
+    // ------------------------------------------------------------------------
+    // 12. CANCEL_TRAIN (運休・在線解放)
+    // ------------------------------------------------------------------------
+    case 'CANCEL_TRAIN': {
+      const train = ctx.trainsById[cmd.trainId];
+      if (!train || !isActiveTrain(train)) {
+        return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は既に終了または運休済みです。`);
+      }
+
+      const prevStation = train.currentStationId;
+      removeTrainOccupancyEverywhere(ctx.network, train);
+      train.speedKmh = 0;
+      train.targetSpeedKmh = 0;
+      train.heldByDispatcher = false;
+      train.aspect = 'R';
+      train.state = 'CANCELLED';
+
+      const reasonStr = cmd.reason ? `（理由: ${cmd.reason}）` : '';
+      const msg = `${train.trainNumber}（${getLineShortName(train.lineId)}）を運休扱いとし、在線閉塞・進路鎖錠を安全解放しました${reasonStr}。`;
+      ctx.addLog('DISPATCH', train.lineId, prevStation, train.trainNumber, msg);
+      return succeed(ctx, 'TRAIN_CANCELLED', msg, 'CLICK_OK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 13. SET_THROUGH_SERVICE (直通運転中止・系統分離)
+    // ------------------------------------------------------------------------
+    case 'SET_THROUGH_SERVICE': {
+      return handleSetThroughService(cmd.key, cmd.active, ctx);
+    }
+
+    // ------------------------------------------------------------------------
+    // 14. MANUAL_SET_ROUTE (手動進路鎖錠)
+    // ------------------------------------------------------------------------
+    case 'MANUAL_SET_ROUTE': {
+      const layout = ctx.network.stationLayouts[cmd.stationId];
+      if (!layout) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が見つかりません。`);
+      }
+      const route = layout.routes.find((r) => r.id === cmd.routeId);
+      if (!route) {
+        return reject(
+          ctx,
+          'ROUTE_NOT_FOUND',
+          `${layout.nameJa} 駅に進路 (${cmd.routeId}) が存在しません。`,
+        );
+      }
+
+      let requesterId = cmd.trainId ?? null;
+      if (!requesterId) {
+        const candidate = Object.values(ctx.trainsById).find(
+          (t) =>
+            isActiveTrain(t) &&
+            route.lineIds.includes(t.lineId) &&
+            ((t.currentStationId === cmd.stationId && t.assignedPlatformId === route.fromId) ||
+              route.blockIds.includes(t.currentBlockId)),
+        );
+        requesterId = candidate?.id ?? `MANUAL:${cmd.stationId}:${cmd.routeId}`;
+      }
+
+      const res = requestRoute(ctx.network, cmd.stationId, cmd.routeId, requesterId);
+      if (!res.ok) {
+        return reject(
+          ctx,
+          res.code ?? 'ROUTE_CONFLICT',
+          res.reason ?? `${layout.nameJa} 進路「${route.label}」の鎖錠が連動条件により拒否されました。`,
+          'BLOCK_REJECT',
+        );
+      }
+
+      const msg = `${layout.nameJa} 進路「${route.label}」を手動鎖錠しました。`;
+      ctx.addLog('DISPATCH', route.lineIds[0] ?? null, cmd.stationId, cmd.trainId ?? null, msg);
+      return succeed(ctx, 'ROUTE_LOCKED', msg, 'ROUTE_LOCK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 15. MANUAL_TOGGLE_SIGNAL_HOLD (信号機手動抑止)
+    // ------------------------------------------------------------------------
+    case 'MANUAL_TOGGLE_SIGNAL_HOLD': {
+      const res = toggleSignalHold(ctx.network, cmd.stationId, cmd.signalId, cmd.held);
+      if (!res.ok) {
+        return reject(ctx, 'SIGNAL_NOT_FOUND', res.message, 'BLOCK_REJECT');
+      }
+      ctx.addLog('DISPATCH', null, cmd.stationId, null, res.message);
+      return succeed(
+        ctx,
+        res.held ? 'SIGNAL_HELD' : 'SIGNAL_RELEASED',
+        res.message,
+        'CLICK_OK',
+      );
+    }
+
+    // ------------------------------------------------------------------------
+    // 16. SET_JUNCTION_PRIORITY (平面交差優先制御)
+    // ------------------------------------------------------------------------
+    case 'SET_JUNCTION_PRIORITY': {
+      const res = setJunctionPriority(ctx.network, cmd.stationId, cmd.mode);
+      if (!res.ok) {
+        return reject(ctx, 'JUNCTION_NOT_FOUND', res.message, 'BLOCK_REJECT');
+      }
+      ctx.addLog('DISPATCH', null, cmd.stationId, null, res.message);
+      return succeed(ctx, 'JUNCTION_PRIORITY_SET', res.message, 'CLICK_OK');
+    }
+  }
+}

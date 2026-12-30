@@ -1,0 +1,656 @@
+/**
+ * TOKYO ATOS-23 — Scenario Selector, Manual Incident/Weather Injector & Result Modal
+ * (src/components/IncidentControlModal.tsx)
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import { LINE_ORDER, LINES } from '../sim/data/lines';
+import {
+  FREE_MODE_PRESETS,
+  MANUAL_INCIDENT_TEMPLATES,
+  SCENARIOS,
+} from '../sim/data/scenarios';
+import { STATIONS } from '../sim/data/stations';
+import { formatClockHHMM } from '../sim/engine';
+import type {
+  FreeModeConfig,
+  IncidentType,
+  LightingOverride,
+  LineId,
+  ManualIncidentInput,
+  ScenarioResult,
+  TimePeriod,
+  WeatherCondition,
+  WeatherState,
+} from '../sim/types';
+
+export type IncidentModalMode = 'SCENARIO_SELECT' | 'MANUAL_INCIDENT' | 'SCENARIO_RESULT';
+
+export interface IncidentControlModalProps {
+  mode: IncidentModalMode | null;
+  currentScenarioId: string | null;
+  scenarioResult: ScenarioResult | null;
+  currentWeather: WeatherState;
+  onClose: () => void;
+  onSelectScenario: (scenarioId: string) => void;
+  onStartFreeMode: (config: FreeModeConfig) => void;
+  onTriggerIncident: (input: ManualIncidentInput) => void;
+  onApplyWeather: (condition: WeatherCondition, windSpeedMs: number) => void;
+}
+
+const PERIOD_OPTIONS: Array<{ value: TimePeriod; label: string }> = [
+  { value: 'MORNING_RUSH', label: '朝ラッシュ (08:00)' },
+  { value: 'DAYTIME', label: '日中 (12:00)' },
+  { value: 'EVENING_RUSH', label: '夕ラッシュ (17:30)' },
+  { value: 'LATE_NIGHT', label: '深夜 (23:30)' },
+];
+
+const WEATHER_OPTIONS: Array<{ value: WeatherCondition; label: string; defaultWind: number }> = [
+  { value: 'CLEAR', label: '晴', defaultWind: 4 },
+  { value: 'CLOUDY', label: '曇', defaultWind: 6 },
+  { value: 'RAIN', label: '雨', defaultWind: 9 },
+  { value: 'HEAVY_RAIN', label: '豪雨', defaultWind: 14 },
+  { value: 'HIGH_WIND', label: '強風', defaultWind: 22 },
+  { value: 'STORM', label: '嵐', defaultWind: 28 },
+];
+
+const LIGHTING_OPTIONS: Array<{ value: LightingOverride; label: string }> = [
+  { value: 'AUTO', label: '自動' },
+  { value: 'DAY', label: '昼固定' },
+  { value: 'NIGHT', label: '夜固定' },
+];
+
+const TSR_OPTIONS: Array<{ value: number | null; label: string }> = [
+  { value: null, label: 'なし' },
+  { value: 25, label: '25 km/h' },
+  { value: 45, label: '45 km/h' },
+  { value: 55, label: '55 km/h' },
+  { value: 60, label: '60 km/h' },
+];
+
+export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
+  mode,
+  currentScenarioId,
+  scenarioResult,
+  currentWeather,
+  onClose,
+  onSelectScenario,
+  onStartFreeMode,
+  onTriggerIncident,
+  onApplyWeather,
+}) => {
+  // Custom Free Mode config
+  const [freePeriod, setFreePeriod] = useState<TimePeriod>('MORNING_RUSH');
+  const [freeWeather, setFreeWeather] = useState<WeatherCondition>('CLEAR');
+  const [freeWind, setFreeWind] = useState(4);
+  const [freeLighting, setFreeLighting] = useState<LightingOverride>('AUTO');
+
+  // Manual Incident injector state
+  const [incType, setIncType] = useState<IncidentType>('MEDICAL_EMERGENCY');
+  const [incLineId, setIncLineId] = useState<LineId>('JY');
+  const [incStationId, setIncStationId] = useState<string>('shinjuku');
+  const [incToStationId, setIncToStationId] = useState<string>('');
+  const [incDurationMin, setIncDurationMin] = useState<number>(6);
+  const [incTsrKmh, setIncTsrKmh] = useState<number | null>(null);
+
+  // Weather injector state
+  const [weatherCond, setWeatherCond] = useState<WeatherCondition>(currentWeather.condition);
+  const [windMs, setWindMs] = useState<number>(Math.round(currentWeather.windSpeedMs));
+
+  useEffect(() => {
+    if (mode === 'MANUAL_INCIDENT') {
+      setWeatherCond(currentWeather.condition);
+      setWindMs(Math.round(currentWeather.windSpeedMs));
+    }
+  }, [mode, currentWeather.condition, currentWeather.windSpeedMs]);
+
+  const lineStations = useMemo(() => LINES[incLineId].stations, [incLineId]);
+
+  useEffect(() => {
+    if (!lineStations.includes(incStationId)) {
+      setIncStationId(lineStations[0] ?? 'tokyo');
+    }
+  }, [lineStations, incStationId]);
+
+  const adjacentStations = useMemo(() => {
+    const line = LINES[incLineId];
+    const idx = line.stations.indexOf(incStationId);
+    if (idx === -1) return [];
+    const n = line.stations.length;
+    const adj: string[] = [];
+    if (line.isLoop) {
+      adj.push(line.stations[(idx - 1 + n) % n]);
+      adj.push(line.stations[(idx + 1) % n]);
+    } else {
+      if (idx > 0) adj.push(line.stations[idx - 1]);
+      if (idx < n - 1) adj.push(line.stations[idx + 1]);
+    }
+    return adj;
+  }, [incLineId, incStationId]);
+
+  useEffect(() => {
+    if (incToStationId && !adjacentStations.includes(incToStationId)) {
+      setIncToStationId(adjacentStations[0] ?? '');
+    }
+  }, [adjacentStations, incToStationId]);
+
+  if (!mode) return null;
+
+  const handleTemplateSelect = (type: IncidentType) => {
+    setIncType(type);
+    const tpl = MANUAL_INCIDENT_TEMPLATES.find((t) => t.type === type);
+    if (tpl) {
+      setIncDurationMin(Math.max(1, Math.round(tpl.defaultDurationSec / 60)));
+      setIncTsrKmh(tpl.defaultTsrKmh);
+    }
+  };
+
+  const nextScenario = (() => {
+    const idx = SCENARIOS.findIndex((s) => s.id === (scenarioResult?.scenarioId ?? currentScenarioId));
+    if (idx >= 0 && idx + 1 < SCENARIOS.length) return SCENARIOS[idx + 1];
+    return null;
+  })();
+
+  const resultScenario = scenarioResult
+    ? SCENARIOS.find((s) => s.id === scenarioResult.scenarioId) ?? null
+    : null;
+
+  return (
+    <div
+      className="atos-modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label={
+        mode === 'SCENARIO_SELECT'
+          ? 'シナリオ・フリーモード選択'
+          : mode === 'MANUAL_INCIDENT'
+            ? '手動障害・気象インジェクタ'
+            : 'シナリオ評価レポート'
+      }
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className={`atos-modal${mode === 'SCENARIO_RESULT' ? ' atos-modal--narrow' : ''}`}>
+        <div className="atos-modal-header">
+          <div className="atos-modal-title">
+            {mode === 'SCENARIO_SELECT' && 'シナリオ選択 / フリーモード起動'}
+            {mode === 'MANUAL_INCIDENT' && '輸送障害・気象コントロール（手動投入）'}
+            {mode === 'SCENARIO_RESULT' && 'シナリオ運行評価レポート'}
+          </div>
+          <button type="button" className="atos-btn atos-btn--xs" onClick={onClose}>
+            閉じる (Esc)
+          </button>
+        </div>
+
+        {/* SCENARIO SELECT */}
+        {mode === 'SCENARIO_SELECT' && (
+          <div className="atos-modal-body">
+            <div>
+              <div className="atos-section-label" style={{ marginBottom: 8 }}>
+                承認済み障害シナリオ（全5件）
+              </div>
+              <div className="atos-scenario-grid">
+                {SCENARIOS.map((sc) => {
+                  const isCurrent = sc.id === currentScenarioId;
+                  const diffTone =
+                    sc.difficulty === '特級'
+                      ? { color: 'var(--atos-danger-soft)', borderColor: 'var(--atos-danger-border)', backgroundColor: 'var(--atos-danger-bg)' }
+                      : sc.difficulty === '上級'
+                        ? { color: 'var(--atos-warn-soft)', borderColor: 'var(--atos-warn-border)', backgroundColor: 'var(--atos-warn-bg)' }
+                        : {};
+
+                  return (
+                    <div
+                      key={sc.id}
+                      className={`atos-scenario-card${isCurrent ? ' is-current' : ''}`}
+                    >
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                            <span className="atos-scenario-diff" style={diffTone}>
+                              {sc.difficulty}
+                            </span>
+                            <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-muted)' }}>
+                              {sc.code}
+                            </span>
+                          </span>
+                          <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-secondary)' }}>
+                            {formatClockHHMM(sc.startTimeSec)}–{formatClockHHMM(sc.startTimeSec + sc.durationSec)}
+                          </span>
+                        </div>
+
+                        <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--atos-text-primary)' }}>
+                          {sc.title.replace(/^【[^】]+】/, '')}
+                        </div>
+
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                          {sc.focusLineIds.map((lid) => (
+                            <span
+                              key={lid}
+                              className="atos-line-code"
+                              style={{
+                                backgroundColor: LINES[lid].color,
+                                color: lid === 'JB' || lid === 'JY' ? '#0B1016' : '#F8FAFC',
+                              }}
+                            >
+                              {lid}
+                            </span>
+                          ))}
+                        </div>
+
+                        <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.45 }}>
+                          {sc.description}
+                        </div>
+
+                        <ul className="atos-scenario-obj">
+                          {sc.objectives.map((obj) => (
+                            <li key={obj}>{obj}</li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <button
+                        type="button"
+                        className={`atos-btn atos-btn--sm ${isCurrent ? 'atos-btn--ok' : 'atos-btn--active'}`}
+                        onClick={() => onSelectScenario(sc.id)}
+                      >
+                        {isCurrent ? 'このシナリオを最初から再開' : 'このシナリオを開始'}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="atos-console-section">
+              <div className="atos-section-label">フリーモード（時間制限なし・障害手動投入対応）</div>
+              <div className="atos-free-grid">
+                {FREE_MODE_PRESETS.map((preset) => (
+                  <div
+                    key={preset.id}
+                    style={{
+                      display: 'flex',
+                      flexDirection: 'column',
+                      justifyContent: 'space-between',
+                      gap: 6,
+                      padding: 9,
+                      backgroundColor: 'var(--atos-bg-deep)',
+                      border: '1px solid var(--atos-border)',
+                      borderRadius: 4,
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 3 }}>
+                        {preset.label}
+                      </div>
+                      <div style={{ fontSize: 10, color: 'var(--atos-text-secondary)', lineHeight: 1.4 }}>
+                        {preset.description}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--xs"
+                      onClick={() => onStartFreeMode(preset.config)}
+                    >
+                      プリセット起動
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div
+                style={{
+                  marginTop: 6,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--atos-border-subtle)',
+                  display: 'flex',
+                  flexWrap: 'wrap',
+                  alignItems: 'flex-end',
+                  gap: 8,
+                }}
+              >
+                <label className="atos-form-field">
+                  <span>時間帯</span>
+                  <select
+                    className="atos-select"
+                    value={freePeriod}
+                    onChange={(e) => setFreePeriod(e.target.value as TimePeriod)}
+                  >
+                    {PERIOD_OPTIONS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atos-form-field">
+                  <span>天候</span>
+                  <select
+                    className="atos-select"
+                    value={freeWeather}
+                    onChange={(e) => {
+                      const val = e.target.value as WeatherCondition;
+                      setFreeWeather(val);
+                      const found = WEATHER_OPTIONS.find((w) => w.value === val);
+                      if (found) setFreeWind(found.defaultWind);
+                    }}
+                  >
+                    {WEATHER_OPTIONS.map((w) => (
+                      <option key={w.value} value={w.value}>
+                        {w.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atos-form-field" style={{ minWidth: 130 }}>
+                  <span>風速: <strong className="tabular">{freeWind} m/s</strong></span>
+                  <input
+                    type="range"
+                    className="atos-sound-slider"
+                    min={0}
+                    max={35}
+                    value={freeWind}
+                    onChange={(e) => setFreeWind(Number(e.target.value))}
+                  />
+                </label>
+
+                <label className="atos-form-field">
+                  <span>照明</span>
+                  <select
+                    className="atos-select"
+                    value={freeLighting}
+                    onChange={(e) => setFreeLighting(e.target.value as LightingOverride)}
+                  >
+                    {LIGHTING_OPTIONS.map((l) => (
+                      <option key={l.value} value={l.value}>
+                        {l.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--ok"
+                  onClick={() =>
+                    onStartFreeMode({
+                      period: freePeriod,
+                      weather: freeWeather,
+                      windSpeedMs: freeWind,
+                      lightingOverride: freeLighting,
+                    })
+                  }
+                >
+                  カスタム起動
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* MANUAL INCIDENT & WEATHER INJECTOR */}
+        {mode === 'MANUAL_INCIDENT' && (
+          <div className="atos-modal-body">
+            <div className="atos-console-section">
+              <div className="atos-section-label">1. 輸送障害種別（全8種テンプレート）</div>
+              <div className="atos-inc-type-grid">
+                {MANUAL_INCIDENT_TEMPLATES.map((tpl) => (
+                  <button
+                    key={tpl.type}
+                    type="button"
+                    className={`atos-btn atos-btn--sm ${incType === tpl.type ? 'atos-btn--danger' : 'atos-btn--ghost'}`}
+                    onClick={() => handleTemplateSelect(tpl.type)}
+                    title={tpl.description}
+                  >
+                    {tpl.label}
+                  </button>
+                ))}
+              </div>
+              <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)' }}>
+                {MANUAL_INCIDENT_TEMPLATES.find((t) => t.type === incType)?.description}
+              </div>
+
+              <div className="atos-form-grid" style={{ marginTop: 4 }}>
+                <label className="atos-form-field">
+                  <span>対象路線</span>
+                  <select
+                    className="atos-select"
+                    value={incLineId}
+                    onChange={(e) => setIncLineId(e.target.value as LineId)}
+                  >
+                    {LINE_ORDER.map((lid) => (
+                      <option key={lid} value={lid}>
+                        {lid} {LINES[lid].nameJa}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atos-form-field">
+                  <span>発生駅・信号場</span>
+                  <select
+                    className="atos-select"
+                    value={incStationId}
+                    onChange={(e) => setIncStationId(e.target.value)}
+                  >
+                    {lineStations.map((sid) => (
+                      <option key={sid} value={sid}>
+                        {STATIONS[sid]?.nameJa ?? sid}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="atos-form-field">
+                  <span>隣接区間（任意）</span>
+                  <select
+                    className="atos-select"
+                    value={incToStationId}
+                    onChange={(e) => setIncToStationId(e.target.value)}
+                  >
+                    <option value="">指定なし（駅単体）</option>
+                    {adjacentStations.map((sid) => (
+                      <option key={sid} value={sid}>
+                        〜 {STATIONS[sid]?.nameJa ?? sid} 間
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <label className="atos-form-field">
+                    <span>継続時間 (分)</span>
+                    <input
+                      type="number"
+                      className="atos-input tabular"
+                      min={1}
+                      max={120}
+                      value={incDurationMin}
+                      onChange={(e) => setIncDurationMin(Math.max(1, Number(e.target.value) || 1))}
+                    />
+                  </label>
+                  <label className="atos-form-field">
+                    <span>徐行速度制限</span>
+                    <select
+                      className="atos-select"
+                      value={incTsrKmh === null ? '' : String(incTsrKmh)}
+                      onChange={(e) =>
+                        setIncTsrKmh(e.target.value === '' ? null : Number(e.target.value))
+                      }
+                    >
+                      {TSR_OPTIONS.map((opt) => (
+                        <option key={opt.label} value={opt.value === null ? '' : String(opt.value)}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 4 }}>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--danger"
+                  onClick={() =>
+                    onTriggerIncident({
+                      type: incType,
+                      lineId: incLineId,
+                      stationId: incStationId,
+                      ...(incToStationId ? { toStationId: incToStationId } : {}),
+                      durationSec: incDurationMin * 60,
+                      tsrSpeedKmh: incTsrKmh,
+                    })
+                  }
+                >
+                  障害を投入する
+                </button>
+              </div>
+            </div>
+
+            <div className="atos-console-section">
+              <div className="atos-section-label">2. 気象・強風規制コントロール</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {WEATHER_OPTIONS.map((w) => (
+                  <button
+                    key={w.value}
+                    type="button"
+                    className={`atos-btn atos-btn--sm ${
+                      weatherCond === w.value
+                        ? w.value === 'STORM' || w.value === 'HEAVY_RAIN'
+                          ? 'atos-btn--danger'
+                          : w.value === 'HIGH_WIND' || w.value === 'RAIN'
+                            ? 'atos-btn--warn'
+                            : 'atos-btn--active'
+                        : 'atos-btn--ghost'
+                    }`}
+                    onClick={() => {
+                      setWeatherCond(w.value);
+                      setWindMs(w.defaultWind);
+                    }}
+                  >
+                    {w.label}
+                  </button>
+                ))}
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
+                <label className="atos-form-field" style={{ flex: '1 1 auto' }}>
+                  <span>基準風速: <strong className="tabular">{windMs} m/s</strong>（20m/s以上で橋梁強風徐行、25m/s以上で規制強化）</span>
+                  <input
+                    type="range"
+                    className="atos-sound-slider"
+                    min={0}
+                    max={35}
+                    value={windMs}
+                    onChange={(e) => setWindMs(Number(e.target.value))}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--active"
+                  onClick={() => onApplyWeather(weatherCond, windMs)}
+                >
+                  気象を適用
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SCENARIO RESULT */}
+        {mode === 'SCENARIO_RESULT' && scenarioResult && (
+          <div className="atos-modal-body">
+            <div className="atos-result-hero">
+              <div className={`atos-grade-stamp grade-${scenarioResult.grade}`}>
+                {scenarioResult.grade}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                <div style={{ fontSize: 13.5, fontWeight: 800 }}>
+                  {resultScenario?.title ?? 'シナリオ完了'}
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--atos-text-secondary)', lineHeight: 1.5 }}>
+                  {scenarioResult.summaryText}
+                </div>
+              </div>
+            </div>
+
+            <div className="atos-result-kpis">
+              <div className="atos-result-kpi">
+                <span>総合スコア</span>
+                <span>{scenarioResult.score}</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>定時運行率</span>
+                <span>{scenarioResult.onTimeRatePct.toFixed(1)}%</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>平均遅延</span>
+                <span>{scenarioResult.avgDelayMin.toFixed(1)}分</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>完了列車</span>
+                <span>{scenarioResult.completedTrains}本</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>運休列車</span>
+                <span>{scenarioResult.cancelledTrains}本</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>保安違反</span>
+                <span style={{ color: scenarioResult.safetyViolations > 0 ? 'var(--atos-danger-soft)' : 'var(--atos-ok-soft)' }}>
+                  {scenarioResult.safetyViolations}件
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>解決障害</span>
+                <span>{scenarioResult.incidentsResolved}件</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>評価</span>
+                <span>{scenarioResult.grade} ランク</span>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 }}>
+              <button
+                type="button"
+                className="atos-btn"
+                onClick={() => onSelectScenario(scenarioResult.scenarioId)}
+              >
+                再挑戦
+              </button>
+              {nextScenario && (
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--active"
+                  onClick={() => onSelectScenario(nextScenario.id)}
+                >
+                  次のシナリオ ({nextScenario.code})
+                </button>
+              )}
+              <button
+                type="button"
+                className="atos-btn atos-btn--ok"
+                onClick={() => onStartFreeMode(FREE_MODE_PRESETS[0].config)}
+              >
+                フリーモードへ
+              </button>
+            </div>
+          </div>
+        )}
+
+        <div className="atos-modal-footer">
+          <button type="button" className="atos-btn atos-btn--ghost" onClick={onClose}>
+            閉じる
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+export default IncidentControlModal;

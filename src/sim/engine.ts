@@ -1,0 +1,1589 @@
+/**
+ * TOKYO ATOS-23 — Unified Simulation Engine (src/sim/engine.ts)
+ *
+ * 東京23区 JR在来線 11路線・77駅+蛇窪信号場・8車両基地を統合実行する
+ * 純粋 TypeScript 決定論的シミュレーションエンジン。
+ *
+ * - 固定 0.25s サブステップ物理積分（最大 20x 倍速対応）
+ * - 初期在線配置（二重在線ゼロ構造保証）
+ * - 折り返し自動列番生成・臨時特発出区・直通運転系統分離連携
+ * - KPI 集計 & S/A/B/C/D シナリオ評価グレード算出
+ * - 60fps Canvas 向け軽量 LiveRenderFrame & React UI 向け SimulationSnapshot
+ * - 駅発車標（LED 案内表示）生成
+ *
+ * NOTE: ZERO DOM / React imports.
+ */
+
+import type {
+  AudioEvent,
+  DepotId,
+  DepotSnapshotEntry,
+  DepartureStatus,
+  DirectionId,
+  DispatchCommand,
+  DispatchResult,
+  FreeModeConfig,
+  IncidentState,
+  KpiSnapshot,
+  LightingOverride,
+  LineId,
+  LineSummary,
+  LiveRenderFrame,
+  ManualIncidentInput,
+  RadioCategory,
+  RadioLogEntry,
+  ScenarioDef,
+  ScenarioGrade,
+  ScenarioResult,
+  ScheduledTrain,
+  SectionKeyEntry,
+  SimulationSnapshot,
+  StationDepartureEntry,
+  ThroughServiceKey,
+  TimePeriod,
+  TimetableStop,
+  TrackNetwork,
+  TrainState,
+  TrainType,
+  WeatherCondition,
+} from './types';
+import { LINE_ORDER, LINES } from './data/lines';
+import { ROLLING_STOCK } from './data/rollingStock';
+import { getScenarioById, SCENARIOS } from './data/scenarios';
+import { STATIONS } from './data/stations';
+import { buildTrackNetwork, getSegmentBlocks } from './data/tracks';
+import { generateTimetable } from './data/timetables';
+import {
+  DEFAULT_THROUGH_SERVICES,
+  executeDispatchCommand,
+} from './dispatch';
+import { IncidentManager } from './incidents';
+import { releaseAllRoutesForTrain, selectBestPlatformForTrain } from './interlocking';
+import {
+  occupyBlockExclusive,
+  recomputeTrainCoordinates,
+  stepTrainPhysics,
+  type PhysicsEvent,
+} from './physics';
+import { canEnterBlock, evaluateAllBlockSignals } from './signaling';
+
+export { DEFAULT_THROUGH_SERVICES } from './dispatch';
+
+// ============================================================================
+// 1. Constants & Formatting Helpers
+// ============================================================================
+
+const FIXED_SUBSTEP_SEC = 0.25;
+const MAX_REAL_DELTA_SEC = 0.25;
+const MAX_SUBSTEPS_PER_TICK = 40;
+const MAX_RADIO_LOGS = 250;
+const MAX_AUDIO_QUEUE = 32;
+const ON_TIME_THRESHOLD_SEC = 120;
+const DELAYED_KPI_THRESHOLD_SEC = 60;
+const FREE_MODE_HORIZON_SEC = 14400; // 4 hours of rolling timetable
+
+const PERIOD_START_SEC: Record<TimePeriod, number> = {
+  MORNING_RUSH: 28800, // 08:00
+  DAYTIME: 43200, // 12:00
+  EVENING_RUSH: 63000, // 17:30
+  LATE_NIGHT: 84600, // 23:30
+};
+
+const TRAIN_NUMBER_SUFFIX: Record<LineId, Record<string, string>> = {
+  JY: { CW: 'G', CCW: 'G' },
+  JK: { DOWN: 'A', UP: 'B' },
+  JC: { DOWN: 'T', UP: 'H' },
+  JB: { DOWN: 'B', UP: 'C' },
+  JO: { DOWN: 'F', UP: 'F' },
+  JT: { DOWN: 'E', UP: 'E' },
+  JJ: { DOWN: 'H', UP: 'H' },
+  JL: { DOWN: 'K', UP: 'K' },
+  JA: { DOWN: 'K', UP: 'K' },
+  JS: { DOWN: 'Y', UP: 'Y' },
+  JE: { DOWN: 'Y', UP: 'Y' },
+};
+
+/** 秒数を `HH:MM:SS`（24時間折り返し）に整形 */
+export function formatClockHHMMSS(sec: number): string {
+  const norm = Math.floor(((sec % 86400) + 86400) % 86400);
+  const hh = Math.floor(norm / 3600);
+  const mm = Math.floor((norm % 3600) / 60);
+  const ss = norm % 60;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+/** 秒数を `HH:MM`（24時間折り返し）に整形 */
+export function formatClockHHMM(sec: number): string {
+  const norm = Math.floor(((sec % 86400) + 86400) % 86400);
+  const hh = Math.floor(norm / 3600);
+  const mm = Math.floor((norm % 3600) / 60);
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+}
+
+function getReverseDirection(lineId: LineId, dir: DirectionId): DirectionId {
+  const line = LINES[lineId];
+  if (line?.isLoop) {
+    return dir === 'CW' ? 'CCW' : 'CW';
+  }
+  return dir === 'DOWN' ? 'UP' : 'DOWN';
+}
+
+function buildRouteStationsFromStation(
+  lineId: LineId,
+  startStationId: string,
+  direction: DirectionId,
+): string[] {
+  const line = LINES[lineId];
+  if (!line) return [];
+  const base = line.stations;
+  const n = base.length;
+  const idx = base.indexOf(startStationId);
+  if (idx === -1 || n < 2) return [];
+
+  if (line.isLoop) {
+    const out: string[] = [];
+    const step = direction === 'CW' ? 1 : -1;
+    for (let k = 0; k < n; k += 1) {
+      out.push(base[((idx + k * step) % n + n) % n]);
+    }
+    out.push(base[idx]);
+    return out;
+  }
+
+  if (direction === 'DOWN') {
+    return base.slice(idx);
+  }
+  return base.slice(0, idx + 1).reverse();
+}
+
+function resolveDefaultDestination(
+  lineId: LineId,
+  direction: DirectionId,
+  trainType: TrainType,
+  rollingStockId: string,
+): string {
+  if (lineId === 'JY') {
+    return direction === 'CW' ? '渋谷・新宿方面' : '東京・上野方面';
+  }
+  if (lineId === 'JE' && rollingStockId === 'e231-musashino') {
+    return direction === 'DOWN' ? '府中本町' : '東京';
+  }
+  switch (lineId) {
+    case 'JK':
+      return direction === 'DOWN' ? '大船' : '大宮';
+    case 'JC':
+      return direction === 'DOWN' ? (trainType === 'SPECIAL_RAPID' ? '高尾' : '立川') : '東京';
+    case 'JB':
+      return direction === 'DOWN' ? '千葉' : '三鷹';
+    case 'JO':
+      return direction === 'DOWN' ? '逗子' : '千葉';
+    case 'JT':
+      return direction === 'DOWN' ? '熱海' : '宇都宮';
+    case 'JJ':
+      return direction === 'DOWN' ? '品川' : '取手';
+    case 'JL':
+      return direction === 'DOWN' ? '取手' : '代々木上原';
+    case 'JA':
+      return direction === 'DOWN' ? '大崎' : '大宮';
+    case 'JS':
+      return direction === 'DOWN' ? '小田原' : '宇都宮';
+    case 'JE':
+      return direction === 'DOWN' ? (trainType === 'RAPID' ? '蘇我' : '海浜幕張') : '東京';
+  }
+}
+
+function buildSimpleStops(
+  lineId: LineId,
+  routeStations: string[],
+  trainType: TrainType,
+  rollingStockId: string,
+  period: TimePeriod,
+): TimetableStop[] {
+  const line = LINES[lineId];
+  const stock = ROLLING_STOCK[rollingStockId];
+  const segLookup = new Map<string, { distanceM: number; maxSpeedKmh: number }>();
+  if (line) {
+    for (const seg of line.segments) {
+      segLookup.set(`${seg.fromStationId}__${seg.toStationId}`, seg);
+      segLookup.set(`${seg.toStationId}__${seg.fromStationId}`, seg);
+    }
+  }
+
+  const rapidPass = new Set<string>(
+    trainType === 'LOCAL' || trainType === 'OUT_OF_SERVICE'
+      ? []
+      : (line?.rapidPassStations?.[trainType] ??
+          ((trainType === 'SPECIAL_RAPID' || trainType === 'COMMUTER_RAPID')
+            ? (line?.rapidPassStations?.['RAPID'] ?? [])
+            : [])),
+  );
+  const periodBonus =
+    period === 'MORNING_RUSH' ? 4 : period === 'EVENING_RUSH' ? 3 : period === 'LATE_NIGHT' ? -4 : 0;
+
+  const accelMs2 = Math.max(0.45, (stock?.accelKmhPerSec ?? 2.8) / 3.6);
+  const decelMs2 = Math.max(0.55, (stock?.serviceDecelKmhPerSec ?? 3.8) / 3.6);
+  const minDwell = stock?.minDwellSec ?? 18;
+  const stdDwell = stock?.standardDwellSec ?? 26;
+
+  const stops: TimetableStop[] = [];
+  let cursorSec = 0;
+
+  for (let i = 0; i < routeStations.length; i += 1) {
+    const stationId = routeStations[i];
+    const isTerminal = i === 0 || i === routeStations.length - 1;
+    const isJunction = stationId === 'hebikubo-jn';
+    const isPass = isJunction || (!isTerminal && rapidPass.has(stationId));
+
+    if (i > 0) {
+      const prev = routeStations[i - 1];
+      const seg = segLookup.get(`${prev}__${stationId}`);
+      const distM = seg?.distanceM ?? 1400;
+      const segMax = Math.min(seg?.maxSpeedKmh ?? 95, line?.maxSpeedKmh ?? 95, stock?.maxSpeedKmh ?? 100);
+      const vCruise = Math.max(38, segMax * 0.9) / 3.6;
+      const dAcc = (vCruise * vCruise) / (2 * accelMs2);
+      const dDec = (vCruise * vCruise) / (2 * decelMs2);
+      const runSec =
+        dAcc + dDec <= distM
+          ? vCruise / accelMs2 + vCruise / decelMs2 + (distM - dAcc - dDec) / vCruise
+          : Math.sqrt(distM / (1 / (2 * accelMs2) + 1 / (2 * decelMs2))) * (1 / accelMs2 + 1 / decelMs2);
+      cursorSec += Math.max(20, Math.round(runSec + 7));
+    }
+
+    const arrivalOffsetSec = cursorSec;
+    const dwellSec = isPass
+      ? 0
+      : i === 0
+        ? 0
+        : isTerminal
+          ? 20
+          : Math.max(minDwell, stdDwell + periodBonus + (STATIONS[stationId]?.isMajorHub ? 8 : 0));
+    const departureOffsetSec = arrivalOffsetSec + dwellSec;
+
+    stops.push({
+      stationId,
+      arrivalOffsetSec,
+      departureOffsetSec,
+      dwellSec: isPass ? 0 : Math.max(i === 0 ? minDwell : dwellSec, 0),
+      ...(isPass ? { pass: true } : {}),
+    });
+
+    cursorSec = departureOffsetSec;
+  }
+
+  return stops;
+}
+
+function getLineShortName(lineId: LineId): string {
+  return LINES[lineId]?.shortName ?? lineId;
+}
+
+// ============================================================================
+// 2. AtosSimulationEngine Class
+// ============================================================================
+
+/**
+ * TOKYO ATOS-23 統合運行シミュレーションエンジン。
+ */
+export class AtosSimulationEngine {
+  private network: TrackNetwork;
+  private trainsById: Record<string, TrainState> = {};
+  private trainsListCache: TrainState[] = [];
+  private scheduledQueue: ScheduledTrain[] = [];
+  private cancelledEntries: Array<{ train: ScheduledTrain; cancelledAtSec: number }> = [];
+  private stationHeld: Record<string, boolean> = {};
+  private throughServices: Record<ThroughServiceKey, boolean> = { ...DEFAULT_THROUGH_SERVICES };
+  private incidentManager: IncidentManager;
+  private radioLogs: RadioLogEntry[] = [];
+  private audioQueue: AudioEvent[] = [];
+
+  private mode: 'SCENARIO' | 'FREE' = 'SCENARIO';
+  private period: TimePeriod = 'MORNING_RUSH';
+  private scenario: ScenarioDef | null = null;
+  private scenarioCompleted = false;
+  private scenarioResult: ScenarioResult | null = null;
+
+  private simTimeSec = 28800;
+  private paused = false;
+  private speedMultiplier = 1;
+
+  private completedTrains = 0;
+  private completedOnTimeTrains = 0;
+  private completedDelaySumSec = 0;
+  private cancelledTrains = 0;
+  private safetyViolations = 0;
+
+  private logSeq = 1;
+  private extraSeq = 1;
+  private turnbackSeq = 1;
+  private freeModeEndSec = 0;
+
+  constructor() {
+    this.network = buildTrackNetwork();
+    this.incidentManager = new IncidentManager();
+    const initialScenario = SCENARIOS[0];
+    if (initialScenario) {
+      this.loadScenario(initialScenario.id);
+    } else {
+      this.loadFreeMode({
+        period: 'MORNING_RUSH',
+        weather: 'CLEAR',
+        windSpeedMs: 4,
+        lightingOverride: 'AUTO',
+      });
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // Logging & Audio Queue Helpers
+  // --------------------------------------------------------------------------
+
+  private addLog = (
+    category: RadioCategory,
+    lineId: LineId | null,
+    stationId: string | null,
+    trainNumber: string | null,
+    text: string,
+  ): void => {
+    const entry: RadioLogEntry = {
+      id: `log-${this.logSeq}`,
+      simTimeSec: this.simTimeSec,
+      timestampStr: formatClockHHMMSS(this.simTimeSec),
+      category,
+      lineId,
+      stationId,
+      trainNumber,
+      text,
+    };
+    this.logSeq += 1;
+    this.radioLogs.push(entry);
+    if (this.radioLogs.length > MAX_RADIO_LOGS) {
+      this.radioLogs.splice(0, this.radioLogs.length - MAX_RADIO_LOGS);
+    }
+  };
+
+  private emitAudio = (cue: AudioEvent): void => {
+    this.audioQueue.push(cue);
+    if (this.audioQueue.length > MAX_AUDIO_QUEUE) {
+      this.audioQueue.splice(0, this.audioQueue.length - MAX_AUDIO_QUEUE);
+    }
+  };
+
+  private rebuildTrainsCache(): void {
+    this.trainsListCache = Object.values(this.trainsById).filter(
+      (t) => t.state !== 'FINISHED' && t.state !== 'CANCELLED',
+    );
+  }
+
+  private resetCommonState(startTimeSec: number, period: TimePeriod): void {
+    this.network = buildTrackNetwork();
+    this.trainsById = {};
+    this.trainsListCache = [];
+    this.scheduledQueue = [];
+    this.cancelledEntries = [];
+    this.stationHeld = {};
+    this.throughServices = { ...DEFAULT_THROUGH_SERVICES };
+    this.radioLogs = [];
+    this.audioQueue = [];
+    this.simTimeSec = startTimeSec;
+    this.period = period;
+    this.paused = false;
+    this.scenarioCompleted = false;
+    this.scenarioResult = null;
+    this.completedTrains = 0;
+    this.completedOnTimeTrains = 0;
+    this.completedDelaySumSec = 0;
+    this.cancelledTrains = 0;
+    this.safetyViolations = 0;
+    this.logSeq = 1;
+    this.extraSeq = 1;
+    this.turnbackSeq = 1;
+  }
+
+  // --------------------------------------------------------------------------
+  // Scenario & Free Mode Loaders
+  // --------------------------------------------------------------------------
+
+  loadScenario(scenarioId: string): void {
+    const sc = getScenarioById(scenarioId) ?? SCENARIOS[0];
+    if (!sc) return;
+
+    this.mode = 'SCENARIO';
+    this.scenario = sc;
+    this.resetCommonState(sc.startTimeSec, sc.period);
+    this.incidentManager.initForScenario(sc);
+
+    const timetable = generateTimetable(sc.period, sc.startTimeSec, sc.durationSec + 900);
+    this.scheduledQueue = timetable;
+    this.freeModeEndSec = sc.startTimeSec + sc.durationSec + 900;
+
+    this.spawnInitialTrains();
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+    );
+
+    this.addLog(
+      'ATOS',
+      sc.focusLineIds[0] ?? null,
+      sc.focusStationId,
+      null,
+      `【業務開始】${sc.title} を開始しました。現在 ${this.trainsListCache.length} 編成が管内で稼働中です。`,
+    );
+  }
+
+  loadFreeMode(config: FreeModeConfig): void {
+    const startSec = PERIOD_START_SEC[config.period] ?? 28800;
+    this.mode = 'FREE';
+    this.scenario = null;
+    this.resetCommonState(startSec, config.period);
+    this.incidentManager.initForFreeMode(config, startSec);
+
+    if (config.windSpeedMs >= 20 || config.weather === 'HIGH_WIND' || config.weather === 'STORM') {
+      this.incidentManager.setWeatherCondition(
+        config.weather,
+        config.windSpeedMs,
+        this.network,
+        this.simTimeSec,
+        { addLog: this.addLog, emitAudio: this.emitAudio },
+      );
+    }
+
+    const timetable = generateTimetable(config.period, startSec, FREE_MODE_HORIZON_SEC);
+    this.scheduledQueue = timetable;
+    this.freeModeEndSec = startSec + FREE_MODE_HORIZON_SEC;
+
+    this.spawnInitialTrains();
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+    );
+
+    this.addLog(
+      'ATOS',
+      null,
+      'tokyo',
+      null,
+      `【フリーモード起動】全11路線 ${this.trainsListCache.length} 編成で運行管理を開始しました。`,
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Runtime Controls
+  // --------------------------------------------------------------------------
+
+  setPaused(paused: boolean): void {
+    this.paused = paused;
+  }
+
+  setSpeedMultiplier(mult: number): void {
+    if (!Number.isFinite(mult)) return;
+    this.speedMultiplier = Math.max(0.5, Math.min(20, mult));
+  }
+
+  setLightingOverride(override: LightingOverride): void {
+    this.incidentManager.setLightingOverride(override, this.simTimeSec);
+  }
+
+  setWeatherCondition(condition: WeatherCondition, windSpeedMs?: number): void {
+    this.incidentManager.setWeatherCondition(
+      condition,
+      windSpeedMs,
+      this.network,
+      this.simTimeSec,
+      { addLog: this.addLog, emitAudio: this.emitAudio },
+    );
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+    );
+  }
+
+  triggerManualIncident(input: ManualIncidentInput): DispatchResult {
+    const inc = this.incidentManager.triggerManualIncident(
+      input,
+      this.network,
+      this.trainsById,
+      this.simTimeSec,
+      { addLog: this.addLog, emitAudio: this.emitAudio },
+    );
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+    );
+    return {
+      ok: true,
+      code: 'INCIDENT_TRIGGERED',
+      message: `${inc.title} を発生させました。`,
+      soundCue: inc.protectionRadioActive
+        ? 'PROTECTION_RADIO'
+        : inc.type === 'HIGH_WIND'
+          ? 'ALARM_WIND'
+          : 'ALARM_EMERGENCY',
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // Dispatch Bridge
+  // --------------------------------------------------------------------------
+
+  dispatch(cmd: DispatchCommand): DispatchResult {
+    const result = executeDispatchCommand(cmd, {
+      network: this.network,
+      trainsById: this.trainsById,
+      stationHeld: this.stationHeld,
+      throughServices: this.throughServices,
+      simTimeSec: this.simTimeSec,
+      addLog: this.addLog,
+      emitAudio: this.emitAudio,
+      spawnExtraTrain: (depotId, lineId, direction, trainType) =>
+        this.spawnExtraTrain(depotId, lineId, direction, trainType),
+      executeTurnbackNow: (train) => this.executeTurnback(train),
+      resolveSectionIncidents: (lineId, fromStationId, toStationId) => {
+        this.incidentManager.resolveSectionIncidents(
+          lineId,
+          fromStationId,
+          toStationId,
+          this.network,
+          this.trainsById,
+          { addLog: this.addLog, emitAudio: this.emitAudio },
+        );
+      },
+    });
+
+    if (cmd.type === 'CANCEL_TRAIN' && result.ok) {
+      this.cancelledTrains += 1;
+    }
+
+    this.rebuildTrainsCache();
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+    );
+    return result;
+  }
+
+  // --------------------------------------------------------------------------
+  // Train Spawning (Pre-populated, Scheduled & Depot Extra)
+  // --------------------------------------------------------------------------
+
+  private applyThroughServicePolicyToScheduled(sched: ScheduledTrain): {
+    skip: boolean;
+    trainType: TrainType;
+    stops: TimetableStop[];
+    shortTurnStationId: string | null;
+    destinationName: string;
+  } {
+    let trainType = sched.trainType;
+    let stops = sched.stops.map((s) => ({ ...s }));
+    let shortTurnStationId: string | null = null;
+    let destinationName = sched.destinationName;
+
+    // 湘南新宿ライン直通中止時は新規投入を抑止して蛇窪・埼京共用区間を空ける
+    if (!this.throughServices.SHONAN_SHINJUKU && sched.lineId === 'JS' && sched.startStationIndex === undefined) {
+      return { skip: true, trainType, stops, shortTurnStationId, destinationName };
+    }
+
+    // 京浜東北線 快速中止（KEIHIN_RAPID_SUSPEND === true）時は各駅停車へ変換
+    if (this.throughServices.KEIHIN_RAPID_SUSPEND && sched.lineId === 'JK' && trainType === 'RAPID') {
+      trainType = 'LOCAL';
+      const minDwell = ROLLING_STOCK[sched.rollingStockId]?.minDwellSec ?? 18;
+      stops = stops.map((s) =>
+        s.pass ? { ...s, pass: false, dwellSec: Math.max(minDwell, 22) } : s,
+      );
+    }
+
+    // 上野東京ライン直通中止時
+    if (!this.throughServices.UENO_TOKYO && (sched.lineId === 'JT' || sched.lineId === 'JJ')) {
+      const startIdx = sched.startStationIndex ?? 0;
+      if (sched.direction === 'DOWN') {
+        const uenoIdx = sched.routeStations.indexOf('ueno', startIdx);
+        if (uenoIdx > startIdx) {
+          shortTurnStationId = 'ueno';
+          destinationName = '上野（直通中止）';
+        }
+      } else {
+        const tokyoIdx = sched.routeStations.indexOf('tokyo', startIdx);
+        if (tokyoIdx > startIdx) {
+          shortTurnStationId = 'tokyo';
+          destinationName = '東京（直通中止）';
+        }
+      }
+    }
+
+    // 横須賀・総武快速直通中止時
+    if (!this.throughServices.SOBU_YOKOSUKA && sched.lineId === 'JO') {
+      const startIdx = sched.startStationIndex ?? 0;
+      const tokyoIdx = sched.routeStations.indexOf('tokyo', startIdx);
+      if (tokyoIdx > startIdx) {
+        shortTurnStationId = 'tokyo';
+        destinationName = '東京地下（直通中止）';
+      }
+    }
+
+    return { skip: false, trainType, stops, shortTurnStationId, destinationName };
+  }
+
+  private trySpawnScheduledTrain(sched: ScheduledTrain, staggerIndex: number, isInitial: boolean): boolean {
+    if (sched.cancelled) return true;
+    const policy = this.applyThroughServicePolicyToScheduled(sched);
+    if (policy.skip) {
+      return true;
+    }
+
+    const startIdx = Math.max(0, Math.min(sched.routeStations.length - 2, sched.startStationIndex ?? 0));
+    const startStationId = sched.routeStations[startIdx];
+    const nextStationId = sched.routeStations[startIdx + 1];
+    if (!startStationId || !nextStationId) return true;
+
+    const stock = ROLLING_STOCK[sched.rollingStockId];
+    const line = LINES[sched.lineId];
+    const maxSpeedKmh = Math.min(stock?.maxSpeedKmh ?? 100, line?.maxSpeedKmh ?? 100);
+
+    const draftTrain: TrainState = {
+      id: sched.id,
+      trainNumber: sched.trainNumber,
+      lineId: sched.lineId,
+      direction: sched.direction,
+      trainType: policy.trainType,
+      rollingStockId: sched.rollingStockId,
+      carCount: stock?.carCount ?? 10,
+      lengthM: stock?.lengthM ?? 200,
+      originName: sched.originName,
+      destinationName: policy.destinationName,
+      routeStations: [...sched.routeStations],
+      routeStationIndex: startIdx,
+      stops: policy.stops,
+      scheduledDepartureSec: sched.departureTimeSec,
+      currentBlockId: '',
+      blockProgressM: 0,
+      occupiedBlockIds: [],
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      maxSpeedKmh,
+      aspect: 'G',
+      atcLimitKmh: maxSpeedKmh,
+      state: 'STOPPED_STATION',
+      currentStationId: startStationId,
+      nextStationId,
+      assignedPlatformId: null,
+      dwellRemainingSec: isInitial ? 6 + (staggerIndex % 6) * 4 : Math.max(12, stock?.minDwellSec ?? 18),
+      delaySec: 0,
+      heldByDispatcher: false,
+      holdStationId: null,
+      shortTurnStationId: policy.shortTurnStationId,
+      autoTurnback: policy.shortTurnStationId !== null,
+      yieldForOvertake: false,
+      isExtra: Boolean(sched.isExtra),
+      cautionMode25: false,
+      faultRemainingSec: 0,
+      turnbackPending: false,
+      mapX: STATIONS[startStationId]?.x ?? 1200,
+      mapY: STATIONS[startStationId]?.y ?? 900,
+      headingRad: 0,
+      distanceTraveledM: 0,
+    };
+
+    // 1) 空き適合ホームへの排他配置を試行
+    const plat = selectBestPlatformForTrain(this.network, startStationId, draftTrain, null);
+    if (plat) {
+      const platBlk = this.network.blocks[plat.blockId];
+      if (platBlk && canEnterBlock(platBlk, draftTrain.id, false) && occupyBlockExclusive(platBlk, draftTrain.id)) {
+        plat.occupiedByTrainId = draftTrain.id;
+        draftTrain.currentBlockId = platBlk.id;
+        draftTrain.occupiedBlockIds = [platBlk.id];
+        draftTrain.assignedPlatformId = plat.id;
+        draftTrain.blockProgressM = Math.min(platBlk.lengthM, Math.max(platBlk.lengthM * 0.65, draftTrain.lengthM));
+        draftTrain.state = 'STOPPED_STATION';
+        recomputeTrainCoordinates(draftTrain, this.network);
+        this.trainsById[draftTrain.id] = draftTrain;
+        return true;
+      }
+    }
+
+    // 2) ホーム満線時、初期在線列車は駅間の空き閉塞へ配置（二重在線ゼロ維持）
+    if (isInitial) {
+      const segBlocks = getSegmentBlocks(
+        this.network,
+        draftTrain.lineId,
+        startStationId,
+        nextStationId,
+        draftTrain.direction,
+      );
+      for (let i = 0; i < segBlocks.length; i += 1) {
+        const blk = segBlocks[i];
+        if (canEnterBlock(blk, draftTrain.id, false) && occupyBlockExclusive(blk, draftTrain.id)) {
+          draftTrain.currentBlockId = blk.id;
+          draftTrain.occupiedBlockIds = [blk.id];
+          draftTrain.blockProgressM = blk.lengthM * 0.25;
+          draftTrain.currentStationId = null;
+          draftTrain.assignedPlatformId = null;
+          draftTrain.state = 'RUNNING';
+          draftTrain.speedKmh = Math.min(48, blk.baseSpeedLimitKmh * 0.6);
+          draftTrain.targetSpeedKmh = draftTrain.speedKmh;
+          recomputeTrainCoordinates(draftTrain, this.network);
+          this.trainsById[draftTrain.id] = draftTrain;
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  private spawnInitialTrains(): void {
+    const remaining: ScheduledTrain[] = [];
+    let initialIdx = 0;
+
+    for (const sched of this.scheduledQueue) {
+      if (sched.departureTimeSec <= this.simTimeSec) {
+        const placed = this.trySpawnScheduledTrain(sched, initialIdx, sched.startStationIndex !== undefined);
+        initialIdx += 1;
+        if (!placed) {
+          remaining.push({ ...sched, departureTimeSec: this.simTimeSec + 18 + (initialIdx % 5) * 4 });
+        }
+      } else {
+        remaining.push(sched);
+      }
+    }
+
+    remaining.sort((a, b) => a.departureTimeSec - b.departureTimeSec);
+    this.scheduledQueue = remaining;
+    this.rebuildTrainsCache();
+  }
+
+  private drainDueSpawns(): void {
+    if (this.scheduledQueue.length === 0) return;
+    let changed = false;
+    let processed = 0;
+
+    while (processed < this.scheduledQueue.length && this.scheduledQueue[processed].departureTimeSec <= this.simTimeSec) {
+      processed += 1;
+    }
+    if (processed === 0) return;
+
+    const due = this.scheduledQueue.splice(0, processed);
+    const deferred: ScheduledTrain[] = [];
+
+    for (let i = 0; i < due.length; i += 1) {
+      const sched = due[i];
+      if (sched.cancelled) {
+        this.cancelledEntries.push({ train: sched, cancelledAtSec: this.simTimeSec });
+        continue;
+      }
+      const placed = this.trySpawnScheduledTrain(sched, i, false);
+      if (placed) {
+        changed = true;
+      } else {
+        // 入口ホームが在線中なら数秒後に再試行（二重在線絶対に防止）
+        const retryAt = this.simTimeSec + 15;
+        if (retryAt - sched.departureTimeSec < 900) {
+          deferred.push({ ...sched, departureTimeSec: retryAt });
+        }
+      }
+    }
+
+    if (deferred.length > 0) {
+      this.scheduledQueue.push(...deferred);
+      this.scheduledQueue.sort((a, b) => a.departureTimeSec - b.departureTimeSec);
+    }
+    if (changed) {
+      this.rebuildTrainsCache();
+    }
+  }
+
+  private resolveDepotSpawnStationId(depotId: DepotId, lineId: LineId): string | null {
+    const depot = this.network.depots[depotId];
+    const line = LINES[lineId];
+    if (!depot || !line) return null;
+
+    if (line.stations.includes(depot.def.stationId)) {
+      return depot.def.stationId;
+    }
+    if (depotId === 'depot-tamachi' && lineId === 'JT') {
+      return 'shinagawa';
+    }
+    if (depotId === 'depot-oku' && lineId === 'JS') {
+      return 'akabane';
+    }
+
+    // 近接駅フォールバック
+    let bestId: string | null = null;
+    let bestDist = Infinity;
+    for (const sid of line.stations) {
+      const st = STATIONS[sid];
+      if (!st) continue;
+      const d = Math.hypot(st.x - depot.def.x, st.y - depot.def.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestId = sid;
+      }
+    }
+    return bestId;
+  }
+
+  private spawnExtraTrain(
+    depotId: DepotId,
+    lineId: LineId,
+    direction: DirectionId,
+    trainType?: TrainType,
+  ): { ok: boolean; train?: TrainState; message: string } {
+    const depot = this.network.depots[depotId];
+    if (!depot) {
+      return { ok: false, message: `指定された車両基地 (${depotId}) が存在しません。` };
+    }
+    if (!depot.def.supportedLines.includes(lineId)) {
+      return {
+        ok: false,
+        message: `${depot.def.nameJa} は ${getLineShortName(lineId)} に対応していません。`,
+      };
+    }
+    if (depot.spareCount <= 0) {
+      return {
+        ok: false,
+        message: `${depot.def.nameJa} に出区可能な予備編成がありません（残 0 編成）。`,
+      };
+    }
+
+    const line = LINES[lineId];
+    if (!line || !line.directions.includes(direction)) {
+      return {
+        ok: false,
+        message: `${getLineShortName(lineId)} に進行方向 (${direction}) は存在しません。`,
+      };
+    }
+
+    const stationId = this.resolveDepotSpawnStationId(depotId, lineId);
+    if (!stationId) {
+      return {
+        ok: false,
+        message: `${depot.def.nameJa} から ${getLineShortName(lineId)} へ出区できる接続駅が見つかりません。`,
+      };
+    }
+
+    const routeStations = buildRouteStationsFromStation(lineId, stationId, direction);
+    if (routeStations.length < 2) {
+      return {
+        ok: false,
+        message: `${STATIONS[stationId]?.nameJa ?? stationId} 駅から ${direction} 方向へは終端のため出区できません。反対方向を指定してください。`,
+      };
+    }
+
+    const chosenType: TrainType = trainType ?? (lineId === 'JC' || lineId === 'JO' || lineId === 'JJ' ? 'RAPID' : 'LOCAL');
+    const stockId =
+      chosenType === 'LIMITED_EXPRESS' && line.expressRollingStockId
+        ? line.expressRollingStockId
+        : line.defaultRollingStockId;
+    const stock = ROLLING_STOCK[stockId];
+    const seq = this.extraSeq;
+    const suffix = TRAIN_NUMBER_SUFFIX[lineId]?.[direction] ?? 'A';
+    const trainNumber = `90${String(seq % 100).padStart(2, '0')}${suffix}`;
+    const trainId = `extra-${depotId}-${lineId}-${seq}`;
+
+    const stops = buildSimpleStops(lineId, routeStations, chosenType, stockId, this.period);
+    const maxSpeedKmh = Math.min(stock?.maxSpeedKmh ?? 100, line.maxSpeedKmh);
+
+    const train: TrainState = {
+      id: trainId,
+      trainNumber,
+      lineId,
+      direction,
+      trainType: chosenType,
+      rollingStockId: stockId,
+      carCount: stock?.carCount ?? 10,
+      lengthM: stock?.lengthM ?? 200,
+      originName: STATIONS[stationId]?.nameJa ?? stationId,
+      destinationName: resolveDefaultDestination(lineId, direction, chosenType, stockId),
+      routeStations,
+      routeStationIndex: 0,
+      stops,
+      scheduledDepartureSec: Math.round(this.simTimeSec + 12),
+      currentBlockId: '',
+      blockProgressM: 0,
+      occupiedBlockIds: [],
+      speedKmh: 0,
+      targetSpeedKmh: 0,
+      maxSpeedKmh,
+      aspect: 'G',
+      atcLimitKmh: maxSpeedKmh,
+      state: 'STOPPED_STATION',
+      currentStationId: stationId,
+      nextStationId: routeStations[1] ?? null,
+      assignedPlatformId: null,
+      dwellRemainingSec: 12,
+      delaySec: 0,
+      heldByDispatcher: false,
+      holdStationId: null,
+      shortTurnStationId: null,
+      autoTurnback: false,
+      yieldForOvertake: false,
+      isExtra: true,
+      cautionMode25: false,
+      faultRemainingSec: 0,
+      turnbackPending: false,
+      mapX: STATIONS[stationId]?.x ?? depot.def.x,
+      mapY: STATIONS[stationId]?.y ?? depot.def.y,
+      headingRad: 0,
+      distanceTraveledM: 0,
+    };
+
+    // 基地連絡線または折返し対応番線を優先選定
+    const layout = this.network.stationLayouts[stationId];
+    const preferredDepotPlat = layout?.platforms.find(
+      (p) =>
+        p.lineIds.includes(lineId) &&
+        (p.isDepotLink || p.isTurnback) &&
+        !p.faulted &&
+        !p.held &&
+        p.occupiedByTrainId === null &&
+        (!this.network.blocks[p.blockId] || canEnterBlock(this.network.blocks[p.blockId], trainId, false)),
+    );
+    const plat = selectBestPlatformForTrain(
+      this.network,
+      stationId,
+      train,
+      preferredDepotPlat?.id ?? null,
+    );
+
+    if (!plat) {
+      return {
+        ok: false,
+        message: `${STATIONS[stationId]?.nameJa ?? stationId} 駅の対応番線・入出区線が満線のため出区できません。`,
+      };
+    }
+
+    const platBlk = this.network.blocks[plat.blockId];
+    if (!platBlk || !occupyBlockExclusive(platBlk, train.id)) {
+      return {
+        ok: false,
+        message: `${STATIONS[stationId]?.nameJa ?? stationId} ${plat.label} が閉塞占有中のため出区できません。`,
+      };
+    }
+
+    plat.occupiedByTrainId = train.id;
+    train.currentBlockId = platBlk.id;
+    train.occupiedBlockIds = [platBlk.id];
+    train.assignedPlatformId = plat.id;
+    train.blockProgressM = Math.min(platBlk.lengthM, Math.max(platBlk.lengthM * 0.65, train.lengthM));
+    recomputeTrainCoordinates(train, this.network);
+
+    this.trainsById[train.id] = train;
+    this.extraSeq += 1;
+    depot.spareCount -= 1;
+    depot.dispatchedCount += 1;
+    this.rebuildTrainsCache();
+
+    return {
+      ok: true,
+      train,
+      message: `${depot.def.nameJa} から臨時特発 ${trainNumber} を出区させました（${plat.label}）。`,
+    };
+  }
+
+  // --------------------------------------------------------------------------
+  // Turnback Execution
+  // --------------------------------------------------------------------------
+
+  private executeTurnback(train: TrainState): void {
+    const stationId = train.currentStationId ?? this.network.blocks[train.currentBlockId]?.fromStationId;
+    if (!stationId) return;
+
+    // 既存進路鎖錠は全解錠しつつ現在ホームの占有は維持
+    releaseAllRoutesForTrain(this.network, train.id);
+    for (const bid of [...train.occupiedBlockIds]) {
+      if (bid === train.currentBlockId) continue;
+      const blk = this.network.blocks[bid];
+      if (blk) {
+        blk.occupiedByTrainIds = blk.occupiedByTrainIds.filter((id) => id !== train.id);
+      }
+      if (bid.startsWith('PLAT:')) {
+        const l = this.network.stationLayouts[blk?.fromStationId ?? ''];
+        const p = l?.platforms.find((pl) => pl.blockId === bid);
+        if (p && p.occupiedByTrainId === train.id) p.occupiedByTrainId = null;
+      }
+    }
+    train.occupiedBlockIds = [train.currentBlockId];
+
+    const revDir = getReverseDirection(train.lineId, train.direction);
+    const revRoute = buildRouteStationsFromStation(train.lineId, stationId, revDir);
+
+    if (revRoute.length < 2) {
+      // 折返し先が存在しない場合は安全に営業終了・閉塞解放
+      const curBlk = this.network.blocks[train.currentBlockId];
+      if (curBlk) {
+        curBlk.occupiedByTrainIds = curBlk.occupiedByTrainIds.filter((id) => id !== train.id);
+      }
+      const layout = this.network.stationLayouts[stationId];
+      const plat = layout?.platforms.find((p) => p.blockId === train.currentBlockId);
+      if (plat && plat.occupiedByTrainId === train.id) plat.occupiedByTrainId = null;
+      train.occupiedBlockIds = [];
+      train.state = 'FINISHED';
+      train.speedKmh = 0;
+      train.targetSpeedKmh = 0;
+      this.completedTrains += 1;
+      if (train.delaySec < ON_TIME_THRESHOLD_SEC) this.completedOnTimeTrains += 1;
+      this.completedDelaySumSec += train.delaySec;
+      this.rebuildTrainsCache();
+      return;
+    }
+
+    const oldNum = train.trainNumber;
+    const revSuffix = TRAIN_NUMBER_SUFFIX[train.lineId]?.[revDir] ?? 'A';
+    const numericPart = Number.parseInt(oldNum.replace(/\D/g, ''), 10);
+    const baseNum = Number.isFinite(numericPart) ? numericPart : 700;
+    const nextNum = `${baseNum + 1}${revSuffix}`;
+    this.turnbackSeq += 1;
+
+    const effectiveType: TrainType =
+      this.throughServices.KEIHIN_RAPID_SUSPEND && train.lineId === 'JK' && train.trainType === 'RAPID'
+        ? 'LOCAL'
+        : train.trainType;
+
+    train.trainNumber = nextNum || `7${String(this.turnbackSeq).padStart(2, '0')}${revSuffix}`;
+    train.direction = revDir;
+    train.trainType = effectiveType;
+    train.routeStations = revRoute;
+    train.routeStationIndex = 0;
+    train.stops = buildSimpleStops(train.lineId, revRoute, effectiveType, train.rollingStockId, this.period);
+    train.scheduledDepartureSec = Math.round(this.simTimeSec + 25);
+    train.originName = STATIONS[stationId]?.nameJa ?? stationId;
+    train.destinationName = resolveDefaultDestination(
+      train.lineId,
+      revDir,
+      effectiveType,
+      train.rollingStockId,
+    );
+    train.nextStationId = revRoute[1] ?? null;
+    train.shortTurnStationId = null;
+    train.turnbackPending = false;
+    train.autoTurnback = false;
+    train.state = 'STOPPED_STATION';
+    train.dwellRemainingSec = 25;
+    train.speedKmh = 0;
+    train.targetSpeedKmh = 0;
+    train.delaySec = 0;
+    train.cautionMode25 = false;
+
+    recomputeTrainCoordinates(train, this.network);
+
+    this.addLog(
+      'ATOS',
+      train.lineId,
+      stationId,
+      train.trainNumber,
+      `${STATIONS[stationId]?.nameJa ?? stationId} 駅で折り返し運転を実施（${oldNum} → ${train.trainNumber} ${train.destinationName}行）。`,
+    );
+  }
+
+  // --------------------------------------------------------------------------
+  // Main Fixed-Step Tick Loop
+  // --------------------------------------------------------------------------
+
+  tick(realDeltaSec: number): void {
+    if (this.paused || this.scenarioCompleted) return;
+    if (!Number.isFinite(realDeltaSec) || realDeltaSec <= 0) return;
+
+    const clampedReal = Math.min(realDeltaSec, MAX_REAL_DELTA_SEC);
+    const simDelta = clampedReal * this.speedMultiplier;
+    const rawSubsteps = Math.ceil(simDelta / FIXED_SUBSTEP_SEC);
+    const substeps = Math.max(1, Math.min(MAX_SUBSTEPS_PER_TICK, rawSubsteps));
+    const dt = simDelta / substeps;
+
+    const callbacks = { addLog: this.addLog, emitAudio: this.emitAudio };
+
+    for (let s = 0; s < substeps; s += 1) {
+      this.simTimeSec += dt;
+
+      // フリーモードでダイヤ末尾に近づいたら自動補充
+      if (this.mode === 'FREE' && this.simTimeSec + 1800 >= this.freeModeEndSec) {
+        const extra = generateTimetable(this.period, this.freeModeEndSec, FREE_MODE_HORIZON_SEC);
+        const freshOnly = extra.filter((st) => st.startStationIndex === undefined);
+        this.scheduledQueue.push(...freshOnly);
+        this.scheduledQueue.sort((a, b) => a.departureTimeSec - b.departureTimeSec);
+        this.freeModeEndSec += FREE_MODE_HORIZON_SEC;
+      }
+
+      this.drainDueSpawns();
+      this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
+
+      evaluateAllBlockSignals(
+        this.network,
+        this.trainsById,
+        this.stationHeld,
+        this.incidentManager.getActiveIncidents(),
+      );
+
+      let listDirty = false;
+      const pendingTurnbacks: TrainState[] = [];
+
+      const onPhysicsEvent = (evt: PhysicsEvent): void => {
+        if (evt.type === 'FINISHED') {
+          this.completedTrains += 1;
+          if (evt.delaySec < ON_TIME_THRESHOLD_SEC) {
+            this.completedOnTimeTrains += 1;
+          }
+          this.completedDelaySumSec += evt.delaySec;
+          listDirty = true;
+        } else if (evt.type === 'TURNBACK_TRIGGERED') {
+          const t = this.trainsById[evt.trainId];
+          if (t) pendingTurnbacks.push(t);
+        } else if (evt.type === 'SAFETY_VIOLATION') {
+          this.safetyViolations += 1;
+          this.addLog(
+            'EMERGENCY',
+            this.trainsById[evt.trainId]?.lineId ?? null,
+            null,
+            this.trainsById[evt.trainId]?.trainNumber ?? null,
+            `【保安違反検知】${evt.reason}`,
+          );
+          this.emitAudio('ALARM_EMERGENCY');
+        }
+      };
+
+      for (const train of this.trainsListCache) {
+        if (train.state === 'FINISHED' || train.state === 'CANCELLED') continue;
+        stepTrainPhysics(
+          train,
+          dt,
+          this.simTimeSec,
+          this.network,
+          this.trainsById,
+          this.stationHeld,
+          onPhysicsEvent,
+        );
+      }
+
+      for (const t of pendingTurnbacks) {
+        this.executeTurnback(t);
+      }
+
+      if (listDirty) {
+        this.rebuildTrainsCache();
+      }
+
+      if (
+        this.mode === 'SCENARIO' &&
+        this.scenario &&
+        this.simTimeSec >= this.scenario.startTimeSec + this.scenario.durationSec
+      ) {
+        this.completeScenario();
+        break;
+      }
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // KPI Calculation & Scenario Grading
+  // --------------------------------------------------------------------------
+
+  private computeKpi(): KpiSnapshot {
+    const active = this.trainsListCache;
+    let delayedTrains = 0;
+    let heldTrains = 0;
+    let faultedTrains = 0;
+    let activeOnTime = 0;
+    let activeDelaySum = 0;
+
+    for (const t of active) {
+      if (t.delaySec >= DELAYED_KPI_THRESHOLD_SEC) delayedTrains += 1;
+      if (t.delaySec < ON_TIME_THRESHOLD_SEC) activeOnTime += 1;
+      if (t.state === 'HELD' || t.heldByDispatcher) heldTrains += 1;
+      if (t.state === 'FAULTED') faultedTrains += 1;
+      activeDelaySum += t.delaySec;
+    }
+
+    const totalEvaluated = this.completedTrains + active.length;
+    const totalOnTime = this.completedOnTimeTrains + activeOnTime;
+    const totalDelaySec = this.completedDelaySumSec + activeDelaySum;
+
+    const onTimeRatePct =
+      totalEvaluated > 0 ? Math.round((totalOnTime / totalEvaluated) * 1000) / 10 : 100;
+    const avgDelayMin =
+      totalEvaluated > 0 ? Math.round((totalDelaySec / totalEvaluated / 60) * 10) / 10 : 0;
+
+    const resolved = this.incidentManager.getResolvedCount();
+    const rawScore =
+      onTimeRatePct * 0.55 +
+      Math.max(0, 100 - avgDelayMin * 7) * 0.35 +
+      10 -
+      this.safetyViolations * 25 -
+      Math.min(15, this.cancelledTrains * 2) +
+      Math.min(5, resolved * 1.5);
+    const reliabilityScore = Math.max(0, Math.min(100, Math.round(rawScore)));
+
+    return {
+      onTimeRatePct,
+      avgDelayMin,
+      activeTrains: active.length,
+      delayedTrains,
+      heldTrains,
+      faultedTrains,
+      completedTrains: this.completedTrains,
+      cancelledTrains: this.cancelledTrains,
+      safetyViolations: this.safetyViolations,
+      reliabilityScore,
+      activeIncidents: this.incidentManager.getActiveIncidents().length,
+    };
+  }
+
+  private computeLineSummaries(): LineSummary[] {
+    const activeByLine = new Map<LineId, TrainState[]>();
+    for (const lid of LINE_ORDER) {
+      activeByLine.set(lid, []);
+    }
+    for (const t of this.trainsListCache) {
+      activeByLine.get(t.lineId)?.push(t);
+    }
+
+    // 路線別見合わせ区間カウント（重複する方向・閉塞は駅間ペアで集約）
+    const suspPairsByLine = new Map<LineId, Set<string>>();
+    for (const lid of LINE_ORDER) {
+      suspPairsByLine.set(lid, new Set<string>());
+    }
+    for (const blk of Object.values(this.network.blocks)) {
+      if (!blk.suspended || blk.id.startsWith('PLAT:')) continue;
+      const pairKey = [blk.fromStationId, blk.toStationId].sort().join('__');
+      for (const lid of blk.lineIds) {
+        suspPairsByLine.get(lid)?.add(pairKey);
+      }
+    }
+
+    return LINE_ORDER.map((lineId) => {
+      const list = activeByLine.get(lineId) ?? [];
+      let delayedCount = 0;
+      let heldCount = 0;
+      let faultedCount = 0;
+      let delaySum = 0;
+
+      for (const t of list) {
+        if (t.delaySec >= DELAYED_KPI_THRESHOLD_SEC) delayedCount += 1;
+        if (t.state === 'HELD' || t.heldByDispatcher) heldCount += 1;
+        if (t.state === 'FAULTED') faultedCount += 1;
+        delaySum += t.delaySec;
+      }
+
+      return {
+        lineId,
+        activeCount: list.length,
+        delayedCount,
+        heldCount,
+        faultedCount,
+        avgDelayMin: list.length > 0 ? Math.round((delaySum / list.length / 60) * 10) / 10 : 0,
+        suspendedSections: suspPairsByLine.get(lineId)?.size ?? 0,
+      };
+    });
+  }
+
+  private completeScenario(): void {
+    if (!this.scenario || this.scenarioCompleted) return;
+    this.scenarioCompleted = true;
+
+    const kpi = this.computeKpi();
+    const incidentsResolved = this.incidentManager.getResolvedCount();
+    const grades: readonly ScenarioGrade[] = ['S', 'A', 'B', 'C', 'D'];
+    let grade: ScenarioGrade = 'D';
+
+    for (const g of grades) {
+      const th = this.scenario.gradeThresholds[g];
+      if (
+        kpi.reliabilityScore >= th.minScore &&
+        kpi.onTimeRatePct >= th.minOnTimePct &&
+        kpi.avgDelayMin <= th.maxAvgDelayMin
+      ) {
+        grade = g;
+        break;
+      }
+    }
+    if (kpi.safetyViolations > 0 && (grade === 'S' || grade === 'A' || grade === 'B')) {
+      grade = 'C';
+    }
+
+    const gradeComment: Record<ScenarioGrade, string> = {
+      S: '模範的な総合指令判断です。首都圏の過密ダイヤを高精度で維持しました。',
+      A: '優れた指令さばきで障害波及を最小限に抑え込みました。',
+      B: '安定した運行管理で完走しました。さらに早い折り返し判断で S 評価が狙えます。',
+      C: '一部で遅延が拡大しましたが、復旧まで運行を維持できました。',
+      D: '輸送障害の波及が大きく大幅な遅延・保安違反が発生しました。再挑戦をお勧めします。',
+    };
+
+    this.scenarioResult = {
+      scenarioId: this.scenario.id,
+      grade,
+      score: kpi.reliabilityScore,
+      onTimeRatePct: kpi.onTimeRatePct,
+      avgDelayMin: kpi.avgDelayMin,
+      completedTrains: kpi.completedTrains,
+      cancelledTrains: kpi.cancelledTrains,
+      safetyViolations: kpi.safetyViolations,
+      incidentsResolved,
+      summaryText: gradeComment[grade],
+    };
+
+    this.addLog(
+      'ATOS',
+      this.scenario.focusLineIds[0] ?? null,
+      this.scenario.focusStationId,
+      null,
+      `【シナリオ完了】評価 ${grade}（スコア ${kpi.reliabilityScore} / 定時率 ${kpi.onTimeRatePct}% / 平均遅延 ${kpi.avgDelayMin}分）`,
+    );
+    this.emitAudio('ATOS_CHIME');
+  }
+
+  // --------------------------------------------------------------------------
+  // Audio Drain, Live Render Frame & UI Snapshot
+  // --------------------------------------------------------------------------
+
+  drainAudioEvents(): AudioEvent[] {
+    if (this.audioQueue.length === 0) return [];
+    const drained = this.audioQueue;
+    this.audioQueue = [];
+    return drained;
+  }
+
+  getLiveRenderFrame(): LiveRenderFrame {
+    return {
+      simTimeSec: this.simTimeSec,
+      timeOfDayPhase: this.incidentManager.getWeather().timeOfDayPhase,
+      weather: this.incidentManager.getWeather(),
+      trains: this.trainsListCache,
+      blocks: this.network.blocks,
+      incidents: this.incidentManager.getIncidents(),
+      throughServices: this.throughServices,
+      stationHeld: this.stationHeld,
+    };
+  }
+
+  getSnapshot(): SimulationSnapshot {
+    const activeIncidents = this.incidentManager.getActiveIncidents();
+    let activeAlertText: string | null = null;
+    if (activeIncidents.length > 0) {
+      const rank: Record<IncidentState['severity'], number> = {
+        CRITICAL: 4,
+        HIGH: 3,
+        MEDIUM: 2,
+        LOW: 1,
+      };
+      const top = [...activeIncidents].sort((a, b) => rank[b.severity] - rank[a.severity])[0];
+      const remMin = Math.max(1, Math.ceil(top.remainingSec / 60));
+      activeAlertText = `${top.protectionRadioActive ? '【防護無線】' : ''}${top.title}（残り約${remMin}分）`;
+    }
+
+    const depots: DepotSnapshotEntry[] = Object.values(this.network.depots).map((d) => ({
+      id: d.def.id,
+      nameJa: d.def.nameJa,
+      stationId: d.def.stationId,
+      supportedLines: [...d.def.supportedLines],
+      spareCount: d.spareCount,
+      dispatchedCount: d.dispatchedCount,
+    }));
+
+    return {
+      mode: this.mode,
+      scenario: this.scenario,
+      scenarioCompleted: this.scenarioCompleted,
+      scenarioResult: this.scenarioResult,
+      simTimeSec: this.simTimeSec,
+      timestampStr: formatClockHHMMSS(this.simTimeSec),
+      paused: this.paused,
+      speedMultiplier: this.speedMultiplier,
+      weather: this.incidentManager.getWeather(),
+      kpi: this.computeKpi(),
+      lineSummaries: this.computeLineSummaries(),
+      trains: this.trainsListCache,
+      incidents: this.incidentManager.getIncidents(),
+      throughServices: { ...this.throughServices },
+      stationHeld: { ...this.stationHeld },
+      depots,
+      junctionPriority: { ...this.network.junctionPriority },
+      stationLayouts: this.network.stationLayouts,
+      blocks: this.network.blocks,
+      radioLogs: this.radioLogs,
+      activeAlertText,
+    };
+  }
+
+  getSectionKeys(): SectionKeyEntry[] {
+    return this.network.sectionKeys;
+  }
+
+  getNetwork(): TrackNetwork {
+    return this.network;
+  }
+
+  // --------------------------------------------------------------------------
+  // Station Departure Board (LED Display)
+  // --------------------------------------------------------------------------
+
+  getStationDepartures(stationId: string): StationDepartureEntry[] {
+    const layout = this.network.stationLayouts[stationId];
+    if (!layout) return [];
+
+    type SortableEntry = StationDepartureEntry & { estDepSec: number };
+    const byPlatform = new Map<string, SortableEntry[]>();
+    const seenTrainIds = new Set<string>();
+    const isStHeld = Boolean(this.stationHeld[stationId]);
+
+    const findDisplayPlatform = (
+      lineId: LineId,
+      direction: DirectionId,
+      preferredId?: string | null,
+    ) => {
+      if (preferredId) {
+        const pref = layout.platforms.find((p) => p.id === preferredId);
+        if (pref) return pref;
+      }
+      return (
+        layout.platforms.find(
+          (p) => p.lineIds.includes(lineId) && p.directions.includes(direction) && p.isThroughTrack,
+        ) ??
+        layout.platforms.find((p) => p.lineIds.includes(lineId) && p.directions.includes(direction)) ??
+        layout.platforms.find((p) => p.lineIds.includes(lineId)) ??
+        layout.platforms[0]
+      );
+    };
+
+    const pushEntry = (entry: SortableEntry): void => {
+      if (seenTrainIds.has(entry.trainId)) return;
+      seenTrainIds.add(entry.trainId);
+      const list = byPlatform.get(entry.platformId) ?? [];
+      list.push(entry);
+      byPlatform.set(entry.platformId, list);
+    };
+
+    // 1. 運行中列車（停車中・接近中・前方停車予定）
+    for (const train of this.trainsListCache) {
+      const idx = train.routeStations.indexOf(stationId, Math.max(0, train.routeStationIndex));
+      if (idx === -1) continue;
+      const stop = train.stops[idx];
+      if (stop?.pass && train.shortTurnStationId !== stationId) continue;
+
+      const isHere = train.currentStationId === stationId;
+      const isNext = idx === train.routeStationIndex + 1 || (idx === train.routeStationIndex && isHere);
+      const plat = findDisplayPlatform(
+        train.lineId,
+        train.direction,
+        isHere ? train.assignedPlatformId : stop?.preferredPlatformId ?? (isNext ? train.assignedPlatformId : null),
+      );
+      if (!plat) continue;
+
+      const baseDepSec = stop
+        ? train.scheduledDepartureSec + stop.departureOffsetSec
+        : this.simTimeSec + 60;
+      const estDepSec = isHere ? this.simTimeSec + train.dwellRemainingSec : baseDepSec + train.delaySec;
+
+      let status: DepartureStatus;
+      if (train.state === 'FAULTED' || train.state === 'HELD' || train.heldByDispatcher || isStHeld || plat.held) {
+        status = 'HELD';
+      } else if (isHere) {
+        status = train.dwellRemainingSec <= 6 ? 'DEPARTING' : 'BOARDING';
+      } else if (isNext && idx === train.routeStationIndex + 1) {
+        status = 'APPROACHING';
+      } else if (train.delaySec >= DELAYED_KPI_THRESHOLD_SEC) {
+        status = 'DELAYED';
+      } else {
+        status = 'ON_TIME';
+      }
+
+      pushEntry({
+        platformId: plat.id,
+        platformLabel: plat.label,
+        lineId: train.lineId,
+        trainId: train.id,
+        trainNumber: train.trainNumber,
+        trainType: train.trainType,
+        destinationName: train.destinationName,
+        scheduledTimeStr: formatClockHHMM(baseDepSec),
+        delayMin: Math.floor(train.delaySec / 60),
+        carCount: train.carCount,
+        status,
+        estDepSec,
+      });
+    }
+
+    // 2. 近未来の投入予定列車（scheduledQueue）
+    const horizonSec = this.simTimeSec + 3600;
+    for (const sched of this.scheduledQueue) {
+      if (sched.departureTimeSec > horizonSec) break;
+      const startIdx = sched.startStationIndex ?? 0;
+      const idx = sched.routeStations.indexOf(stationId, startIdx);
+      if (idx === -1) continue;
+      const stop = sched.stops[idx];
+      if (stop?.pass) continue;
+
+      const schedDepSec = sched.departureTimeSec + (stop?.departureOffsetSec ?? 0);
+      if (schedDepSec < this.simTimeSec - 30) continue;
+
+      const plat = findDisplayPlatform(sched.lineId, sched.direction, stop?.preferredPlatformId);
+      if (!plat) continue;
+
+      const stock = ROLLING_STOCK[sched.rollingStockId];
+      pushEntry({
+        platformId: plat.id,
+        platformLabel: plat.label,
+        lineId: sched.lineId,
+        trainId: sched.id,
+        trainNumber: sched.trainNumber,
+        trainType:
+          this.throughServices.KEIHIN_RAPID_SUSPEND && sched.lineId === 'JK' && sched.trainType === 'RAPID'
+            ? 'LOCAL'
+            : sched.trainType,
+        destinationName: sched.destinationName,
+        scheduledTimeStr: formatClockHHMM(schedDepSec),
+        delayMin: 0,
+        carCount: stock?.carCount ?? 10,
+        status: sched.cancelled ? 'CANCELLED' : 'ON_TIME',
+        estDepSec: schedDepSec,
+      });
+    }
+
+    // 3. 運休直後の列車表示（任意・最新のみ）
+    for (const train of Object.values(this.trainsById)) {
+      if (train.state !== 'CANCELLED') continue;
+      const idx = train.routeStations.indexOf(stationId, Math.max(0, train.routeStationIndex));
+      if (idx === -1) continue;
+      const stop = train.stops[idx];
+      const baseDepSec = stop ? train.scheduledDepartureSec + stop.departureOffsetSec : train.scheduledDepartureSec;
+      if (baseDepSec < this.simTimeSec - 120 || baseDepSec > this.simTimeSec + 1800) continue;
+      const plat = findDisplayPlatform(train.lineId, train.direction, stop?.preferredPlatformId);
+      if (!plat) continue;
+      pushEntry({
+        platformId: plat.id,
+        platformLabel: plat.label,
+        lineId: train.lineId,
+        trainId: train.id,
+        trainNumber: train.trainNumber,
+        trainType: train.trainType,
+        destinationName: train.destinationName,
+        scheduledTimeStr: formatClockHHMM(baseDepSec),
+        delayMin: 0,
+        carCount: train.carCount,
+        status: 'CANCELLED',
+        estDepSec: baseDepSec,
+      });
+    }
+
+    // 4. 番線順・発車予定時刻順（各番線最大 4 本）で返却
+    const results: StationDepartureEntry[] = [];
+    for (const plat of layout.platforms) {
+      const list = byPlatform.get(plat.id);
+      if (!list || list.length === 0) continue;
+      list.sort((a, b) => a.estDepSec - b.estDepSec);
+      for (const item of list.slice(0, 4)) {
+        const { estDepSec: _unused, ...clean } = item;
+        void _unused;
+        results.push(clean);
+      }
+    }
+
+    return results;
+  }
+}

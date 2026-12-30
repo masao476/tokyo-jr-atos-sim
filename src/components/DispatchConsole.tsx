@@ -1,0 +1,1096 @@
+/**
+ * TOKYO ATOS-23 — Context-Aware Dispatch Console (src/components/DispatchConsole.tsx)
+ *
+ * Exposes all 9 core dispatch commands, overtake/cancel, all 5 through-service
+ * polarity-exact switches, and all 8 depot extra-train launchers.
+ */
+
+import React, { useEffect, useMemo, useState } from 'react';
+import { LINES } from '../sim/data/lines';
+import { STATIONS } from '../sim/data/stations';
+import type {
+  BlockSection,
+  DepotId,
+  DepotSnapshotEntry,
+  DirectionId,
+  DispatchCommand,
+  DispatchResult,
+  JunctionPriorityMode,
+  LineId,
+  SelectionState,
+  SignalAspect,
+  StationLayout,
+  ThroughServiceKey,
+  TrainState,
+  TrainType,
+} from '../sim/types';
+
+export interface DispatchConsoleProps {
+  selection: SelectionState;
+  trains: TrainState[];
+  blocks: Record<string, BlockSection>;
+  stationLayouts: Record<string, StationLayout>;
+  stationHeld: Record<string, boolean>;
+  throughServices: Record<ThroughServiceKey, boolean>;
+  depots: DepotSnapshotEntry[];
+  junctionPriority: Record<string, JunctionPriorityMode>;
+  lastResult: DispatchResult | null;
+  onDispatch: (cmd: DispatchCommand, options?: { autoTurnback?: boolean }) => void;
+  onOpenInterlocking: (stationId: string) => void;
+}
+
+type ConsoleTab = 'OPS' | 'THROUGH' | 'DEPOT';
+
+const TYPE_LABELS: Record<TrainType, string> = {
+  LOCAL: '各駅停車',
+  RAPID: '快速',
+  SPECIAL_RAPID: '特別快速',
+  COMMUTER_RAPID: '通勤快速',
+  LIMITED_EXPRESS: '特急',
+  OUT_OF_SERVICE: '回送',
+};
+
+const STATE_LABELS: Record<TrainState['state'], string> = {
+  RUNNING: '走行中',
+  STOPPED_STATION: '停車中',
+  HELD: '抑止中',
+  TURNBACK: '折返中',
+  FAULTED: '車両故障',
+  FINISHED: '営業終了',
+  WAITING_SIGNAL: '信号待ち',
+  CANCELLED: '運休',
+};
+
+const ASPECT_COLORS: Record<SignalAspect, string> = {
+  R: '#EF4444',
+  YY: '#F97316',
+  Y: '#FACC15',
+  YG: '#A3E635',
+  G: '#22C55E',
+};
+
+interface ThroughServiceMeta {
+  key: ThroughServiceKey;
+  title: string;
+  normalIsTrue: boolean;
+  onLabel: string;
+  offLabel: string;
+  onDesc: string;
+  offDesc: string;
+  actionToTrue: string;
+  actionToFalse: string;
+}
+
+/**
+ * Exact polarity contract matching src/sim/dispatch.ts & engine.ts:
+ * - UENO_TOKYO / SOBU_YOKOSUKA / SHONAN_SHINJUKU: true = 直通運転中（通常）
+ * - OCHANOMIZU_CROSSOVER: true = 御茶ノ水緊急緩急渡り運用 有効
+ * - KEIHIN_RAPID_SUSPEND: true = 京浜東北線 快速中止（全列各駅停車化）
+ */
+const THROUGH_SERVICES_META: ThroughServiceMeta[] = [
+  {
+    key: 'UENO_TOKYO',
+    title: '上野東京ライン（JT / JJ）',
+    normalIsTrue: true,
+    onLabel: '直通運転中（通常）',
+    offLabel: '上野・東京/品川折返し',
+    onDesc: '東海道・宇都宮・高崎・常磐快速線を直通運行しています。',
+    offDesc: '直通中止中。南行は上野地平、北行は東京・品川で折返します。',
+    actionToTrue: '直通を再開',
+    actionToFalse: '直通を中止',
+  },
+  {
+    key: 'SOBU_YOKOSUKA',
+    title: '横須賀・総武快速線（JO）',
+    normalIsTrue: true,
+    onLabel: '直通運転中（通常）',
+    offLabel: '東京地下折返し',
+    onDesc: '横須賀線〜総武快速線を東京地下経由で直通運行しています。',
+    offDesc: '直通中止中。東京駅地下ホームで系統分離・折返します。',
+    actionToTrue: '直通を再開',
+    actionToFalse: '東京折返しへ分離',
+  },
+  {
+    key: 'SHONAN_SHINJUKU',
+    title: '湘南新宿ライン（JS）',
+    normalIsTrue: true,
+    onLabel: '直通運転中（通常）',
+    offLabel: '池袋/大崎打切り・新規抑止',
+    onDesc: '大宮〜新宿〜大崎〜蛇窪〜西大井を通常直通運行しています。',
+    offDesc: '直通中止中。新規投入を抑止し、池袋・大崎で折返し蛇窪負荷を軽減。',
+    actionToTrue: '直通を再開',
+    actionToFalse: '直通を中止',
+  },
+  {
+    key: 'OCHANOMIZU_CROSSOVER',
+    title: '御茶ノ水 緊急緩急渡り線（JC/JB）',
+    normalIsTrue: false,
+    onLabel: '御茶ノ水緊急緩急渡り運用 有効',
+    offLabel: '通常分離運転',
+    onDesc: '中央快速〜総武各駅の緊急渡り進路を有効化。支障時は御茶ノ水折返し。',
+    offDesc: '中央快速線と中央・総武線各駅停車を通常どおり分離運行中。',
+    actionToTrue: '渡り運用を有効化',
+    actionToFalse: '通常分離へ戻す',
+  },
+  {
+    key: 'KEIHIN_RAPID_SUSPEND',
+    title: '京浜東北線 快速運転（JK）',
+    normalIsTrue: false,
+    onLabel: '京浜東北線 快速中止（全列各駅停車化）',
+    offLabel: '通常種別',
+    onDesc: '通過6駅（西日暮里・日暮里・鶯谷・御徒町・有楽町・新橋）へ臨時停車中。',
+    offDesc: '日中快速・各駅停車を通常ダイヤ種別どおり運行中。',
+    actionToTrue: '快速を中止（各停化）',
+    actionToFalse: '快速運転を再開',
+  },
+];
+
+function resolveDepotSpawnStation(depot: DepotSnapshotEntry, lineId: LineId): string | null {
+  const line = LINES[lineId];
+  if (!line) return null;
+  if (line.stations.includes(depot.stationId)) return depot.stationId;
+  if (depot.id === 'depot-tamachi' && lineId === 'JT') return 'shinagawa';
+  if (depot.id === 'depot-oku' && lineId === 'JS') return 'akabane';
+  return line.stations[0] ?? null;
+}
+
+function getValidDirectionsForDepot(depot: DepotSnapshotEntry, lineId: LineId): DirectionId[] {
+  const line = LINES[lineId];
+  if (!line) return ['UP'];
+  if (line.isLoop) return [...line.directions];
+  const stId = resolveDepotSpawnStation(depot, lineId);
+  if (!stId) return [...line.directions];
+  const idx = line.stations.indexOf(stId);
+  if (idx === -1) return [...line.directions];
+  const dirs: DirectionId[] = [];
+  if (idx > 0) dirs.push('UP');
+  if (idx < line.stations.length - 1) dirs.push('DOWN');
+  return dirs.length > 0 ? dirs : [...line.directions];
+}
+
+function getDirectionText(lineId: LineId, dir: DirectionId): string {
+  const line = LINES[lineId];
+  const label = line?.directionLabels[dir];
+  if (label) return `${dir} (${label})`;
+  return dir;
+}
+
+export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
+  selection,
+  trains,
+  blocks,
+  stationLayouts,
+  stationHeld,
+  throughServices,
+  depots,
+  junctionPriority,
+  lastResult,
+  onDispatch,
+  onOpenInterlocking,
+}) => {
+  const [tab, setTab] = useState<ConsoleTab>('OPS');
+  const [turnStationId, setTurnStationId] = useState('');
+  const [autoTurnbackChecked, setAutoTurnbackChecked] = useState(true);
+  const [targetPlatStationId, setTargetPlatStationId] = useState('');
+  const [targetPlatformId, setTargetPlatformId] = useState('');
+  const [depotSelections, setDepotSelections] = useState<
+    Partial<Record<DepotId, { lineId: LineId; direction: DirectionId }>>
+  >({});
+
+  // Switch back to OPS tab whenever user selects a new map/list entity
+  useEffect(() => {
+    if (selection.kind !== 'NONE') {
+      setTab('OPS');
+    }
+  }, [selection]);
+
+  const selectedTrain = useMemo(() => {
+    if (selection.kind !== 'TRAIN') return null;
+    return trains.find((t) => t.id === selection.trainId) ?? null;
+  }, [selection, trains]);
+
+  // Turnback station candidates on forward route
+  const turnbackCandidates = useMemo(() => {
+    if (!selectedTrain) return [];
+    const start = Math.max(0, selectedTrain.routeStationIndex);
+    const seen = new Set<string>();
+    const out: Array<{ id: string; name: string }> = [];
+    for (let i = start; i < selectedTrain.routeStations.length; i += 1) {
+      const sid = selectedTrain.routeStations[i];
+      if (seen.has(sid)) continue;
+      seen.add(sid);
+      const st = STATIONS[sid];
+      if (!st || st.isJunction) continue;
+      const layout = stationLayouts[sid];
+      const canTurn =
+        st.canTurnbackLines.includes(selectedTrain.lineId) ||
+        Boolean(layout?.platforms.some((p) => p.isTurnback && p.lineIds.includes(selectedTrain.lineId)));
+      if (canTurn) {
+        out.push({ id: sid, name: st.nameJa });
+      }
+    }
+    return out;
+  }, [selectedTrain, stationLayouts]);
+
+  useEffect(() => {
+    if (!selectedTrain) {
+      setTurnStationId('');
+      return;
+    }
+    if (turnbackCandidates.some((c) => c.id === turnStationId)) return;
+    setTurnStationId(turnbackCandidates[0]?.id ?? '');
+  }, [selectedTrain?.id, turnbackCandidates, turnStationId]);
+
+  // Upcoming stations for CHANGE_PLATFORM (must not be currentStationId)
+  const aheadStations = useMemo(() => {
+    if (!selectedTrain) return [];
+    const start = Math.max(0, selectedTrain.routeStationIndex);
+    const seen = new Set<string>();
+    const out: Array<{ id: string; name: string }> = [];
+    for (let i = start; i < selectedTrain.routeStations.length && out.length < 8; i += 1) {
+      const sid = selectedTrain.routeStations[i];
+      if (sid === selectedTrain.currentStationId || seen.has(sid)) continue;
+      seen.add(sid);
+      const st = STATIONS[sid];
+      if (!st || st.isJunction) continue;
+      if (stationLayouts[sid]?.platforms.some((p) => p.lineIds.includes(selectedTrain.lineId))) {
+        out.push({ id: sid, name: st.nameJa });
+      }
+    }
+    return out;
+  }, [selectedTrain, stationLayouts]);
+
+  useEffect(() => {
+    if (!selectedTrain) {
+      setTargetPlatStationId('');
+      setTargetPlatformId('');
+      return;
+    }
+    const nextValid = aheadStations.some((s) => s.id === targetPlatStationId)
+      ? targetPlatStationId
+      : selectedTrain.nextStationId && aheadStations.some((s) => s.id === selectedTrain.nextStationId)
+        ? selectedTrain.nextStationId
+        : aheadStations[0]?.id ?? '';
+    setTargetPlatStationId(nextValid);
+  }, [selectedTrain?.id, selectedTrain?.nextStationId, aheadStations, targetPlatStationId]);
+
+  const compatiblePlatforms = useMemo(() => {
+    if (!selectedTrain || !targetPlatStationId) return [];
+    const layout = stationLayouts[targetPlatStationId];
+    if (!layout) return [];
+    return layout.platforms.filter((p) => p.lineIds.includes(selectedTrain.lineId));
+  }, [selectedTrain, targetPlatStationId, stationLayouts]);
+
+  useEffect(() => {
+    if (compatiblePlatforms.some((p) => p.id === targetPlatformId)) return;
+    setTargetPlatformId(compatiblePlatforms[0]?.id ?? '');
+  }, [compatiblePlatforms, targetPlatformId]);
+
+  // Helper to resolve depot form state with guaranteed valid direction
+  const getDepotForm = (depot: DepotSnapshotEntry): { lineId: LineId; direction: DirectionId } => {
+    const saved = depotSelections[depot.id];
+    const lineId =
+      saved && depot.supportedLines.includes(saved.lineId)
+        ? saved.lineId
+        : depot.supportedLines[0] ?? 'JY';
+    const validDirs = getValidDirectionsForDepot(depot, lineId);
+    const direction = saved && validDirs.includes(saved.direction) ? saved.direction : validDirs[0];
+    return { lineId, direction };
+  };
+
+  const updateDepotForm = (
+    depot: DepotSnapshotEntry,
+    patch: Partial<{ lineId: LineId; direction: DirectionId }>,
+  ) => {
+    const cur = getDepotForm(depot);
+    const nextLine = patch.lineId ?? cur.lineId;
+    const validDirs = getValidDirectionsForDepot(depot, nextLine);
+    const nextDir =
+      patch.direction && validDirs.includes(patch.direction)
+        ? patch.direction
+        : validDirs.includes(cur.direction)
+          ? cur.direction
+          : validDirs[0];
+    setDepotSelections((prev) => ({
+      ...prev,
+      [depot.id]: { lineId: nextLine, direction: nextDir },
+    }));
+  };
+
+  // Section block info
+  const sectionInfo = useMemo(() => {
+    if (selection.kind !== 'SECTION') return null;
+    const segBlocks = Object.values(blocks).filter(
+      (b) =>
+        b.lineIds.includes(selection.lineId) &&
+        ((b.fromStationId === selection.fromStationId && b.toStationId === selection.toStationId) ||
+          (b.fromStationId === selection.toStationId && b.toStationId === selection.fromStationId)),
+    );
+    const suspended = segBlocks.some((b) => b.suspended);
+    const signalFailed = segBlocks.some((b) => b.signalFailed);
+    const minTsr = segBlocks.reduce<number | null>((acc, b) => {
+      if (b.tsrSpeedKmh === null) return acc;
+      return acc === null ? b.tsrSpeedKmh : Math.min(acc, b.tsrSpeedKmh);
+    }, null);
+    const occCount = segBlocks.reduce((acc, b) => acc + b.occupiedByTrainIds.length, 0);
+    return { segBlocks, suspended, signalFailed, minTsr, occCount };
+  }, [selection, blocks]);
+
+  const abnormalThroughCount = THROUGH_SERVICES_META.filter(
+    (m) => throughServices[m.key] !== m.normalIsTrue,
+  ).length;
+
+  return (
+    <section className="atos-console" aria-label="運転整理コンソール">
+      <div className="atos-console-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'OPS'}
+          className={`atos-dock-tab ${tab === 'OPS' ? 'is-active' : ''}`}
+          onClick={() => setTab('OPS')}
+        >
+          運転整理
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'THROUGH'}
+          className={`atos-dock-tab ${tab === 'THROUGH' ? 'is-active' : ''}`}
+          onClick={() => setTab('THROUGH')}
+        >
+          直通切替
+          {abnormalThroughCount > 0 && (
+            <span className="atos-badge-dot" style={{ backgroundColor: 'var(--atos-warn)', color: '#0b1016' }}>
+              {abnormalThroughCount}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'DEPOT'}
+          className={`atos-dock-tab ${tab === 'DEPOT' ? 'is-active' : ''}`}
+          onClick={() => setTab('DEPOT')}
+        >
+          臨時出区
+        </button>
+      </div>
+
+      <div className="atos-console-body">
+        {tab === 'OPS' && selection.kind === 'NONE' && (
+          <>
+            <div className="atos-empty-console">
+              <strong style={{ color: 'var(--atos-text-primary)', display: 'block', marginBottom: 4 }}>
+                操作対象が未選択です
+              </strong>
+              運行盤または左の在線一覧から <strong>列車</strong>・<strong>駅</strong>・<strong>駅間線区</strong> を選択してください。
+            </div>
+            <div className="atos-console-section">
+              <div className="atos-section-label">クイック操作</div>
+              <div className="atos-btn-grid">
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm"
+                  onClick={() => setTab('THROUGH')}
+                >
+                  広域直通運転切替
+                </button>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm"
+                  onClick={() => setTab('DEPOT')}
+                >
+                  車両基地 臨時出区
+                </button>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm"
+                  onClick={() => onOpenInterlocking('tokyo')}
+                >
+                  東京 連動盤
+                </button>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm"
+                  onClick={() => onOpenInterlocking('hebikubo-jn')}
+                >
+                  蛇窪(信) 連動盤
+                </button>
+              </div>
+            </div>
+          </>
+        )}
+
+        {/* TRAIN SELECTED */}
+        {tab === 'OPS' && selection.kind === 'TRAIN' && selectedTrain && (() => {
+          const line = LINES[selectedTrain.lineId];
+          const delayMin = Math.floor(selectedTrain.delaySec / 60);
+          const curSt = selectedTrain.currentStationId ? STATIONS[selectedTrain.currentStationId] : null;
+          const nextSt = selectedTrain.nextStationId ? STATIONS[selectedTrain.nextStationId] : null;
+          const ilTargetStation = selectedTrain.currentStationId ?? selectedTrain.nextStationId ?? 'tokyo';
+          const isHeld = selectedTrain.state === 'HELD' || selectedTrain.heldByDispatcher;
+
+          return (
+            <>
+              <div className="atos-console-section">
+                <div className="atos-entity-head">
+                  <div>
+                    <div className="atos-entity-title">
+                      <span
+                        className="atos-line-code"
+                        style={{
+                          backgroundColor: line.color,
+                          color:
+                            selectedTrain.lineId === 'JB' || selectedTrain.lineId === 'JY'
+                              ? '#0B1016'
+                              : '#F8FAFC',
+                        }}
+                      >
+                        {selectedTrain.lineId}
+                      </span>
+                      <span className="tabular">{selectedTrain.trainNumber}</span>
+                      <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--atos-text-secondary)' }}>
+                        {TYPE_LABELS[selectedTrain.trainType]}
+                      </span>
+                    </div>
+                    <div className="atos-entity-sub">
+                      {selectedTrain.originName} → {selectedTrain.destinationName}（{selectedTrain.carCount}両）
+                      {curSt ? ` · ${curSt.nameJa}停車` : nextSt ? ` · 次駅 ${nextSt.nameJa}` : ''}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--xs"
+                    onClick={() => onOpenInterlocking(ilTargetStation)}
+                  >
+                    連動盤
+                  </button>
+                </div>
+
+                <div className="atos-stat-grid">
+                  <div className="atos-stat-box">
+                    <span>状態</span>
+                    <span
+                      style={{
+                        color:
+                          selectedTrain.state === 'FAULTED'
+                            ? 'var(--atos-danger-soft)'
+                            : isHeld
+                              ? 'var(--atos-warn-soft)'
+                              : 'var(--atos-ok-soft)',
+                      }}
+                    >
+                      {STATE_LABELS[selectedTrain.state]}
+                    </span>
+                  </div>
+                  <div className="atos-stat-box">
+                    <span>現示/ATC</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                      <span
+                        className="atos-aspect-dot"
+                        style={{ backgroundColor: ASPECT_COLORS[selectedTrain.aspect] }}
+                      />
+                      {selectedTrain.aspect}/{Math.round(selectedTrain.atcLimitKmh)}
+                    </span>
+                  </div>
+                  <div className="atos-stat-box">
+                    <span>速度</span>
+                    <span>{Math.round(selectedTrain.speedKmh)}km/h</span>
+                  </div>
+                  <div className="atos-stat-box">
+                    <span>遅延</span>
+                    <span
+                      style={{
+                        color:
+                          delayMin >= 5
+                            ? 'var(--atos-danger-soft)'
+                            : delayMin >= 1
+                              ? 'var(--atos-warn-soft)'
+                              : 'var(--atos-ok-soft)',
+                      }}
+                    >
+                      {delayMin > 0 ? `+${delayMin}分` : '定刻'}
+                    </span>
+                  </div>
+                </div>
+
+                {(selectedTrain.cautionMode25 || selectedTrain.shortTurnStationId || selectedTrain.yieldForOvertake) && (
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 10 }}>
+                    {selectedTrain.cautionMode25 && (
+                      <span className="atos-scenario-diff" style={{ color: 'var(--atos-warn-soft)', borderColor: 'var(--atos-warn-border)', backgroundColor: 'var(--atos-warn-bg)' }}>
+                        25km/h注意運転中
+                      </span>
+                    )}
+                    {selectedTrain.shortTurnStationId && (
+                      <span className="atos-scenario-diff">
+                        折返予定: {STATIONS[selectedTrain.shortTurnStationId]?.nameJa ?? selectedTrain.shortTurnStationId}
+                      </span>
+                    )}
+                    {selectedTrain.yieldForOvertake && (
+                      <span className="atos-scenario-diff">待避設定中</span>
+                    )}
+                  </div>
+                )}
+
+                <div className="atos-btn-grid">
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--warn"
+                    onClick={() => onDispatch({ type: 'HOLD_TRAIN', trainId: selectedTrain.id })}
+                  >
+                    抑止
+                  </button>
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--ok"
+                    onClick={() => onDispatch({ type: 'RESUME_TRAIN', trainId: selectedTrain.id })}
+                  >
+                    運転再開
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm"
+                  onClick={() =>
+                    onDispatch({
+                      type: 'RESUME_TRAIN',
+                      trainId: selectedTrain.id,
+                      caution25: true,
+                    } as DispatchCommand)
+                  }
+                >
+                  安全確認 25km/h で再開
+                </button>
+              </div>
+
+              {/* Short Turn */}
+              <div className="atos-console-section">
+                <div className="atos-section-label">
+                  <span>途中打切り＆折返し</span>
+                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: 500, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={autoTurnbackChecked}
+                      onChange={(e) => setAutoTurnbackChecked(e.target.checked)}
+                    />
+                    自動折返
+                  </label>
+                </div>
+                {turnbackCandidates.length === 0 ? (
+                  <div style={{ fontSize: 10.5, color: 'var(--atos-text-muted)' }}>
+                    前方経路に折返し設備のある駅がありません
+                  </div>
+                ) : (
+                  <div className="atos-field-row">
+                    <select
+                      className="atos-select"
+                      value={turnStationId}
+                      onChange={(e) => setTurnStationId(e.target.value)}
+                      aria-label="折返し駅選択"
+                    >
+                      {turnbackCandidates.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} 駅
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--sm atos-btn--active"
+                      disabled={!turnStationId}
+                      onClick={() =>
+                        onDispatch(
+                          {
+                            type: 'SHORT_TURN',
+                            trainId: selectedTrain.id,
+                            turnStationId,
+                          },
+                          { autoTurnback: autoTurnbackChecked },
+                        )
+                      }
+                    >
+                      打切設定
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Change Platform */}
+              <div className="atos-console-section">
+                <div className="atos-section-label">着発番線変更</div>
+                {aheadStations.length === 0 ? (
+                  <div style={{ fontSize: 10.5, color: 'var(--atos-text-muted)' }}>
+                    前方駅に番線変更可能なホームがありません
+                  </div>
+                ) : (
+                  <>
+                    <div className="atos-field-row">
+                      <select
+                        className="atos-select"
+                        value={targetPlatStationId}
+                        onChange={(e) => setTargetPlatStationId(e.target.value)}
+                        aria-label="番線変更対象駅"
+                      >
+                        {aheadStations.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.name}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="atos-select"
+                        value={targetPlatformId}
+                        onChange={(e) => setTargetPlatformId(e.target.value)}
+                        aria-label="変更先番線"
+                      >
+                        {compatiblePlatforms.map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                            {p.occupiedByTrainId ? ' [在線]' : p.held ? ' [抑止]' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--sm"
+                      disabled={!targetPlatStationId || !targetPlatformId}
+                      onClick={() =>
+                        onDispatch({
+                          type: 'CHANGE_PLATFORM',
+                          trainId: selectedTrain.id,
+                          stationId: targetPlatStationId,
+                          platformId: targetPlatformId,
+                        })
+                      }
+                    >
+                      着発番線を変更
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Overtake & Cancel */}
+              <div className="atos-console-section">
+                <div className="atos-section-label">待避・運休</div>
+                <div className="atos-btn-grid">
+                  <button
+                    type="button"
+                    className={`atos-btn atos-btn--sm ${selectedTrain.yieldForOvertake ? 'atos-btn--active' : ''}`}
+                    onClick={() =>
+                      onDispatch({
+                        type: 'SET_OVERTAKE',
+                        trainId: selectedTrain.id,
+                        enabled: !selectedTrain.yieldForOvertake,
+                      })
+                    }
+                  >
+                    {selectedTrain.yieldForOvertake ? '待避解除' : '待避設定'}
+                  </button>
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--danger"
+                    onClick={() =>
+                      onDispatch({
+                        type: 'CANCEL_TRAIN',
+                        trainId: selectedTrain.id,
+                        reason: '運転整理による運休・回送手配',
+                      })
+                    }
+                  >
+                    運休・回送
+                  </button>
+                </div>
+              </div>
+            </>
+          );
+        })()}
+
+        {tab === 'OPS' && selection.kind === 'TRAIN' && !selectedTrain && (
+          <div className="atos-empty-console">
+            選択した列車は営業終了または運休となりました。
+          </div>
+        )}
+
+        {/* STATION SELECTED */}
+        {tab === 'OPS' && selection.kind === 'STATION' && (() => {
+          const st = STATIONS[selection.stationId];
+          if (!st) return null;
+          const isHeld = Boolean(stationHeld[st.id]);
+          const numberEntries = Object.entries(st.numbers) as Array<[LineId, string]>;
+          const stoppedCount = trains.filter((t) => t.currentStationId === st.id).length;
+          const isHebikubo = st.id === 'hebikubo-jn';
+          const jnMode = junctionPriority['hebikubo-jn'] ?? 'FIFO';
+
+          return (
+            <div className="atos-console-section">
+              <div className="atos-entity-head">
+                <div>
+                  <div className="atos-entity-title">
+                    <span>{st.nameJa}</span>
+                    {st.isJunction && (
+                      <span className="atos-scenario-diff" style={{ color: 'var(--atos-warn-soft)', borderColor: 'var(--atos-warn-border)', backgroundColor: 'var(--atos-warn-bg)' }}>
+                        信号場
+                      </span>
+                    )}
+                    {isHeld && (
+                      <span className="atos-scenario-diff" style={{ color: 'var(--atos-danger-soft)', borderColor: 'var(--atos-danger-border)', backgroundColor: 'var(--atos-danger-bg)' }}>
+                        駅抑止中
+                      </span>
+                    )}
+                  </div>
+                  <div className="atos-entity-sub">
+                    {st.nameEn} · {st.ward} · 現在停車 {stoppedCount}本
+                  </div>
+                  {numberEntries.length > 0 && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3, marginTop: 4 }}>
+                      {numberEntries.map(([lid, code]) => (
+                        <span
+                          key={lid}
+                          className="atos-line-code"
+                          style={{
+                            backgroundColor: '#0B1016',
+                            color: '#E5ECF3',
+                            border: `1px solid ${LINES[lid].color}`,
+                          }}
+                        >
+                          {code}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--xs atos-btn--active"
+                  onClick={() => onOpenInterlocking(st.id)}
+                >
+                  連動盤を開く
+                </button>
+              </div>
+
+              <div className="atos-entity-sub">
+                折返対応路線:{' '}
+                {st.canTurnbackLines.length > 0
+                  ? st.canTurnbackLines.map((l) => LINES[l].shortName).join(' / ')
+                  : 'なし'}
+              </div>
+
+              <div className="atos-btn-grid">
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--warn"
+                  onClick={() => onDispatch({ type: 'HOLD_STATION', stationId: st.id })}
+                >
+                  駅抑止
+                </button>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--ok"
+                  onClick={() => onDispatch({ type: 'RESUME_STATION', stationId: st.id })}
+                >
+                  駅抑止解除
+                </button>
+              </div>
+              <button
+                type="button"
+                className="atos-btn atos-btn--sm"
+                onClick={() =>
+                  onDispatch({
+                    type: 'RESUME_STATION',
+                    stationId: st.id,
+                    caution25: true,
+                  } as DispatchCommand)
+                }
+              >
+                安全確認 25km/h 再開
+              </button>
+
+              {isHebikubo && (
+                <div style={{ marginTop: 4, paddingTop: 6, borderTop: '1px solid var(--atos-border-subtle)' }}>
+                  <div className="atos-section-label" style={{ marginBottom: 4 }}>
+                    平面交差 優先制御（JO/JS）
+                  </div>
+                  <div className="atos-sort-tabs">
+                    {(
+                      [
+                        ['FIFO', '先着(FIFO)'],
+                        ['JO_PRIORITY', '横須賀優先'],
+                        ['JS_PRIORITY', '湘南新宿優先'],
+                      ] as Array<[JunctionPriorityMode, string]>
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className={`atos-btn atos-btn--xs ${jnMode === mode ? 'atos-btn--active' : ''}`}
+                        onClick={() =>
+                          onDispatch({
+                            type: 'SET_JUNCTION_PRIORITY',
+                            stationId: 'hebikubo-jn',
+                            mode,
+                          })
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* SECTION SELECTED */}
+        {tab === 'OPS' && selection.kind === 'SECTION' && sectionInfo && (() => {
+          const line = LINES[selection.lineId];
+          const fromName = STATIONS[selection.fromStationId]?.nameJa ?? selection.fromStationId;
+          const toName = STATIONS[selection.toStationId]?.nameJa ?? selection.toStationId;
+
+          return (
+            <div className="atos-console-section">
+              <div className="atos-entity-head">
+                <div>
+                  <div className="atos-entity-title">
+                    <span
+                      className="atos-line-code"
+                      style={{
+                        backgroundColor: line.color,
+                        color:
+                          selection.lineId === 'JB' || selection.lineId === 'JY'
+                            ? '#0B1016'
+                            : '#F8FAFC',
+                      }}
+                    >
+                      {selection.lineId}
+                    </span>
+                    <span>
+                      {fromName} 〜 {toName}
+                    </span>
+                  </div>
+                  <div className="atos-entity-sub">
+                    {line.nameJa} · 閉塞 {sectionInfo.segBlocks.length}区間 / 在線 {sectionInfo.occCount}本
+                    {sectionInfo.signalFailed ? ' · 信号故障中' : ''}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--xs"
+                  onClick={() => onOpenInterlocking(selection.fromStationId)}
+                >
+                  連動盤
+                </button>
+              </div>
+
+              <div className="atos-btn-grid">
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--danger"
+                  onClick={() =>
+                    onDispatch({
+                      type: 'SUSPEND_SECTION',
+                      lineId: selection.lineId,
+                      fromStationId: selection.fromStationId,
+                      toStationId: selection.toStationId,
+                      reason: '指令による区間抑止',
+                    })
+                  }
+                >
+                  運転見合わせ
+                </button>
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--ok"
+                  onClick={() =>
+                    onDispatch({
+                      type: 'RESUME_SECTION',
+                      lineId: selection.lineId,
+                      fromStationId: selection.fromStationId,
+                      toStationId: selection.toStationId,
+                      caution25: true,
+                    } as DispatchCommand)
+                  }
+                >
+                  運転再開 (25km確認)
+                </button>
+              </div>
+
+              <div style={{ marginTop: 4 }}>
+                <div className="atos-section-label" style={{ marginBottom: 4 }}>
+                  <span>徐行規制 (TSR)</span>
+                  <span className="tabular" style={{ color: sectionInfo.minTsr !== null ? 'var(--atos-warn-soft)' : 'var(--atos-text-muted)' }}>
+                    {sectionInfo.minTsr !== null ? `現在 ${sectionInfo.minTsr}km/h` : '規制なし'}
+                  </span>
+                </div>
+                <div className="atos-btn-grid-4">
+                  <button
+                    type="button"
+                    className={`atos-btn atos-btn--xs ${sectionInfo.minTsr === null ? 'atos-btn--active' : ''}`}
+                    onClick={() =>
+                      onDispatch({
+                        type: 'SET_TSR',
+                        lineId: selection.lineId,
+                        fromStationId: selection.fromStationId,
+                        toStationId: selection.toStationId,
+                        speedKmh: null,
+                      })
+                    }
+                  >
+                    解除
+                  </button>
+                  {[25, 45, 60].map((spd) => (
+                    <button
+                      key={spd}
+                      type="button"
+                      className={`atos-btn atos-btn--xs tabular ${sectionInfo.minTsr === spd ? 'atos-btn--warn' : ''}`}
+                      onClick={() =>
+                        onDispatch({
+                          type: 'SET_TSR',
+                          lineId: selection.lineId,
+                          fromStationId: selection.fromStationId,
+                          toStationId: selection.toStationId,
+                          speedKmh: spd,
+                          reason: `${spd}km/h 徐行手配`,
+                        })
+                      }
+                    >
+                      {spd}km
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* THROUGH SERVICES TAB */}
+        {tab === 'THROUGH' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="atos-section-label">広域直通運転・特殊系統切替</div>
+            {THROUGH_SERVICES_META.map((meta) => {
+              const value = throughServices[meta.key];
+              const isAbnormal = value !== meta.normalIsTrue;
+              return (
+                <div
+                  key={meta.key}
+                  className={`atos-through-card${isAbnormal ? ' is-abnormal' : ''}`}
+                >
+                  <div className="atos-through-head">
+                    <span className="atos-through-name">{meta.title}</span>
+                    <button
+                      type="button"
+                      className={`atos-btn atos-btn--xs ${
+                        isAbnormal ? 'atos-btn--ok' : 'atos-btn--warn'
+                      }`}
+                      onClick={() =>
+                        onDispatch({
+                          type: 'SET_THROUGH_SERVICE',
+                          key: meta.key,
+                          active: !value,
+                        })
+                      }
+                    >
+                      {value ? meta.actionToFalse : meta.actionToTrue}
+                    </button>
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 10.5,
+                      fontWeight: 700,
+                      color: isAbnormal ? 'var(--atos-warn-soft)' : 'var(--atos-ok-soft)',
+                    }}
+                  >
+                    状態: {value ? meta.onLabel : meta.offLabel}
+                  </div>
+                  <div className="atos-through-desc">{value ? meta.onDesc : meta.offDesc}</div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* DEPOT EXTRA LAUNCHER TAB */}
+        {tab === 'DEPOT' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div className="atos-section-label">車両基地 臨時特発出区（全8拠点）</div>
+            {depots.map((depot) => {
+              const { lineId, direction } = getDepotForm(depot);
+              const validDirs = getValidDirectionsForDepot(depot, lineId);
+              const isEmpty = depot.spareCount <= 0;
+
+              return (
+                <div key={depot.id} className="atos-depot-card">
+                  <div className="atos-depot-head">
+                    <span className="atos-depot-name">{depot.nameJa}</span>
+                    <span className={`atos-depot-spare${isEmpty ? ' is-empty' : ''}`}>
+                      予備: {depot.spareCount}本
+                    </span>
+                  </div>
+                  <div className="atos-field-row">
+                    <select
+                      className="atos-select"
+                      value={lineId}
+                      onChange={(e) => updateDepotForm(depot, { lineId: e.target.value as LineId })}
+                      aria-label={`${depot.nameJa} 出区路線`}
+                    >
+                      {depot.supportedLines.map((lid) => (
+                        <option key={lid} value={lid}>
+                          {lid} {LINES[lid].shortName}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="atos-select"
+                      value={direction}
+                      onChange={(e) =>
+                        updateDepotForm(depot, { direction: e.target.value as DirectionId })
+                      }
+                      aria-label={`${depot.nameJa} 出区方向`}
+                    >
+                      {validDirs.map((dir) => (
+                        <option key={dir} value={dir}>
+                          {getDirectionText(lineId, dir)}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--sm atos-btn--active"
+                      disabled={isEmpty}
+                      onClick={() =>
+                        onDispatch({
+                          type: 'DISPATCH_EXTRA',
+                          depotId: depot.id,
+                          lineId,
+                          direction,
+                        })
+                      }
+                    >
+                      臨時出区
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {lastResult && (
+        <div
+          className={`atos-feedback-strip ${lastResult.ok ? 'is-ok' : 'is-err'}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span style={{ fontWeight: 800 }}>{lastResult.ok ? '✓' : '✕'}</span>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={lastResult.message}>
+            {lastResult.message}
+          </span>
+        </div>
+      )}
+    </section>
+  );
+};
+
+export default DispatchConsole;
