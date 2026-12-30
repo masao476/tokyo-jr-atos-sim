@@ -134,6 +134,10 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
     activeIncidents.length > 0
       ? [...activeIncidents].sort((a, b) => severityRank[b.severity] - severityRank[a.severity])[0]
       : null;
+  const hasProtectionRadio = activeIncidents.some((inc) => inc.protectionRadioActive);
+  const hasSafetyHold = activeIncidents.some(
+    (inc) => Boolean(inc.requiresSafetyClearance) && !inc.safetyCleared,
+  );
 
   const phaseMeta = PHASE_META[weather.timeOfDayPhase];
   const weatherTone =
@@ -252,6 +256,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             <button
               type="button"
               className="atos-seg-btn atos-skip-btn"
+              data-tour="skip-event"
               onClick={() => onSkipToNextEvent?.()}
               disabled={!onSkipToNextEvent}
               title="次のイベントまで早送り (F)"
@@ -489,7 +494,10 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         <button
           type="button"
           className={`atos-alert-ticker ${
-            topIncident && (topIncident.severity === 'MEDIUM' || topIncident.severity === 'LOW')
+            !hasProtectionRadio &&
+            !hasSafetyHold &&
+            topIncident &&
+            (topIncident.severity === 'MEDIUM' || topIncident.severity === 'LOW')
               ? 'is-warn'
               : ''
           }`}
@@ -499,13 +507,21 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
           title="クリックして障害発生地点へフォーカス"
         >
           <span className="atos-alert-ticker-left">
-            <span className="atos-alert-ticker-tag">
-              {topIncident?.protectionRadioActive
-                ? '防護無線'
-                : topIncident?.severity === 'CRITICAL'
-                  ? '緊急障害'
-                  : '異常情報'}
-            </span>
+            {hasProtectionRadio && (
+              <span className="atos-alert-ticker-tag atos-alert-ticker-tag--crimson">
+                防護無線発報中
+              </span>
+            )}
+            {hasSafetyHold && (
+              <span className="atos-alert-ticker-tag atos-alert-ticker-tag--crimson">
+                現場確認中・再開厳禁
+              </span>
+            )}
+            {!hasProtectionRadio && !hasSafetyHold && (
+              <span className="atos-alert-ticker-tag">
+                {topIncident?.severity === 'CRITICAL' ? '緊急障害' : '異常情報'}
+              </span>
+            )}
             <span className="atos-alert-ticker-text">
               {activeAlertText ?? topIncident?.title ?? ''}
             </span>

@@ -8,6 +8,7 @@ import React from 'react';
 export interface TutorialOverlayProps {
   open: boolean;
   onClose: () => void;
+  onStartOnboarding?: () => void;
 }
 
 const SHORTCUTS: Array<{ keys: string; desc: string }> = [
@@ -31,7 +32,11 @@ const ASPECTS: Array<{ code: string; label: string; color: string; meaning: stri
   { code: 'R', label: '停止', color: '#EF4444', meaning: '停止現示（前方在線・見合わせ・抑止）' },
 ];
 
-export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({ open, onClose }) => {
+export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({
+  open,
+  onClose,
+  onStartOnboarding,
+}) => {
   if (!open) return null;
 
   return (
@@ -72,7 +77,30 @@ export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({ open, onClose 
           </div>
 
           <div className="atos-console-section">
-            <div className="atos-section-label">信号現示（閉塞カラー凡例）</div>
+            <div className="atos-section-label">一発アウト保安ルール（パターン1）</div>
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: 'var(--atos-text-primary)', lineHeight: 1.6 }}>
+              <li>本システムでは現実の指令端末同様、安全上の禁止操作でも<strong>ボタン自体は操作可能</strong>ですが、赤い警告バナーが出ている状態で強行すると<strong>重大保安事故・業務停止（即終了）</strong>になります。</li>
+              <li><strong>現場確認中の強行再開</strong>：人身事故・線路支障・架線トラブル・車両故障・急病人救護の安全確認完了前に、対象区間・駅・列車の抑止解除／運転再開を行うと即事故判定。</li>
+              <li><strong>防護無線発報中の進行指示</strong>：防護無線発報中は周辺区間・該当列車の再開が厳禁です。</li>
+              <li><strong>強風25m/s超の規制解除違反</strong>：暴風時に橋梁・高架区間の速度制限を解除、または 45km/h 超（60km/h等）へ緩和すると脱線・架線事故判定となります。</li>
+            </ul>
+          </div>
+
+          <div className="atos-console-section">
+            <div className="atos-section-label">車掌ロール（ドア再開閉・駅間缶詰）</div>
+            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 11, color: 'var(--atos-text-primary)', lineHeight: 1.6 }}>
+              <li>列車無線ログの<strong>「車掌」</strong>フィルタで、混雑時の<strong>ドア再開閉</strong>や車内状況報告を確認できます。</li>
+              <li>駅間での停止が長引くと在線一覧に琥珀色の<strong>「駅間停」</strong>バッジ（90秒超）、整理コンソールに<strong>「駅間缶詰警告」</strong>（60秒超）が表示され、<strong>3分（180秒）超</strong>で車掌無線と信頼度低下が発生します。</li>
+            </ul>
+          </div>
+
+          <div className="atos-console-section">
+            <div className="atos-section-label">信号現示（D-ATC 数字速度 vs ATS-P 5現示色灯）</div>
+            <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.5, marginBottom: 4 }}>
+              <strong>D-ATC / CS-ATC（山手 JY・京浜東北 JK・常磐各駅 JL）</strong>：運転台モニター同様、許容速度を<strong>数字ノッチ（00 / 15 / 25 / 45 / 60 / 75 / 90）</strong>で表示します。
+              <br />
+              <strong>ATS-P（中央快速・総武・横須賀・東海道・常磐快速・埼京・湘南新宿・京葉）</strong>：地上色灯式5現示（G / YG / Y / YY / R）の丸型ランプで表示します。
+            </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
               {ASPECTS.map((a) => (
                 <div key={a.code} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11 }}>
@@ -120,7 +148,16 @@ export const TutorialOverlay: React.FC<TutorialOverlayProps> = ({ open, onClose 
           </div>
         </div>
 
-        <div className="atos-modal-footer">
+        <div className="atos-modal-footer" style={{ justifyContent: onStartOnboarding ? 'space-between' : 'flex-end' }}>
+          {onStartOnboarding && (
+            <button
+              type="button"
+              className="atos-btn atos-btn--ghost"
+              onClick={onStartOnboarding}
+            >
+              初回3手体験を再実行
+            </button>
+          )}
           <button type="button" className="atos-btn atos-btn--active" onClick={onClose}>
             指令画面へ戻る
           </button>

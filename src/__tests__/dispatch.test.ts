@@ -861,3 +861,342 @@ describe('Upgrade v3: Scoped Holds, Directional Restrictions & Depot 60s Cooldow
   });
 });
 
+describe('Upgrade v4: Pattern-1 Instant Fatal Safety Violations', () => {
+  function assertFatalResult(
+    engine: AtosSimulationEngine,
+    res: ReturnType<AtosSimulationEngine['dispatch']>,
+    expectedCode:
+      | 'PREMATURE_RESUME_OBSTRUCTION'
+      | 'PREMATURE_DEPARTURE_MEDICAL'
+      | 'PROTECTION_RADIO_VIOLATION'
+      | 'HIGH_WIND_TSR_VIOLATION',
+  ): void {
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe(expectedCode);
+    expect(res.soundCue).toBe('FATAL_ACCIDENT');
+
+    const snap = engine.getSnapshot();
+    expect(snap.gameOver).toBe(true);
+    expect(snap.scenarioCompleted).toBe(true);
+    expect(snap.scenarioResult).not.toBeNull();
+    expect(snap.scenarioResult!.failed).toBe(true);
+    expect(snap.scenarioResult!.grade).toBe('D');
+    expect(snap.scenarioResult!.fatalViolation?.code).toBe(expectedCode);
+    expect(snap.fatalViolation?.code).toBe(expectedCode);
+    expect(snap.kpi.trustScore).toBe(0);
+    expect(snap.kpi.safetyViolations).toBeGreaterThanOrEqual(1);
+    expect(
+      snap.radioLogs.some((l) => l.category === 'EMERGENCY' && l.text.includes('重大保安事故')),
+    ).toBe(true);
+  }
+
+  function advanceEngineSimSec(engine: AtosSimulationEngine, sec: number): void {
+    engine.setAutoSlowdownEnabled(false);
+    engine.setSpeedMultiplier(20);
+    const calls = Math.ceil(sec / 5);
+    for (let i = 0; i < calls; i += 1) {
+      engine.tick(0.25);
+    }
+  }
+
+  it('triggers PREMATURE_RESUME_OBSTRUCTION on premature RESUME_SECTION / RESUME_STATION / RESUME_TRAIN for TRESPASS, HUMAN_ACCIDENT, OVERHEAD_WIRE, and VEHICLE_FAULT', () => {
+    const types = ['TRESPASS', 'HUMAN_ACCIDENT', 'OVERHEAD_WIRE', 'VEHICLE_FAULT'] as const;
+
+    for (const type of types) {
+      // RESUME_SECTION violation
+      const engSec = createFreshMorningEngine();
+      engSec.triggerManualIncident({
+        type,
+        lineId: 'JY',
+        stationId: 'shinjuku',
+        toStationId: 'shin-okubo',
+        durationSec: 300,
+      });
+      const secInc = engSec.getSnapshot().incidents[0];
+      expect(secInc.requiresSafetyClearance).toBe(true);
+      expect(secInc.safetyCleared).toBe(false);
+
+      const secRes = engSec.dispatch({
+        type: 'RESUME_SECTION',
+        lineId: 'JY',
+        fromStationId: 'shinjuku',
+        toStationId: 'shin-okubo',
+      });
+      assertFatalResult(engSec, secRes, 'PREMATURE_RESUME_OBSTRUCTION');
+
+      // RESUME_STATION violation
+      const engSt = createFreshMorningEngine();
+      engSt.triggerManualIncident({
+        type,
+        lineId: 'JY',
+        stationId: 'shinjuku',
+        toStationId: 'shin-okubo',
+        durationSec: 300,
+      });
+      const stRes = engSt.dispatch({
+        type: 'RESUME_STATION',
+        stationId: 'shinjuku',
+        lineId: 'JY',
+      });
+      assertFatalResult(engSt, stRes, 'PREMATURE_RESUME_OBSTRUCTION');
+    }
+
+    // RESUME_TRAIN violation on train directly affected by VEHICLE_FAULT / incident block
+    const engTrain = createFreshMorningEngine();
+    engTrain.triggerManualIncident({
+      type: 'VEHICLE_FAULT',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      toStationId: 'shin-okubo',
+      durationSec: 300,
+    });
+    const inc = engTrain.getSnapshot().incidents[0];
+    const targetTrain =
+      (inc.trainId
+        ? engTrain.getSnapshot().trains.find((t) => t.id === inc.trainId)
+        : undefined) ??
+      engTrain.getSnapshot().trains.find((t) => inc.blockIds.includes(t.currentBlockId));
+    expect(targetTrain).toBeDefined();
+    const trRes = engTrain.dispatch({ type: 'RESUME_TRAIN', trainId: targetTrain!.id });
+    assertFatalResult(engTrain, trRes, 'PREMATURE_RESUME_OBSTRUCTION');
+  });
+
+  it('triggers PREMATURE_DEPARTURE_MEDICAL at SC-01 shinjuku while allowing RESUME_STATION at yoyogi or other lines', () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+    advanceEngineSimSec(engine, 35);
+
+    const medInc = engine
+      .getSnapshot()
+      .incidents.find((i) => i.active && i.type === 'MEDICAL_EMERGENCY' && i.stationId === 'shinjuku');
+    expect(medInc).toBeDefined();
+    expect(medInc!.requiresSafetyClearance).toBe(true);
+    expect(medInc!.safetyCleared).toBe(false);
+
+    // Resuming yoyogi (adjacent station) must NOT trigger fatal violation
+    const yoyogiRes = engine.dispatch({
+      type: 'RESUME_STATION',
+      stationId: 'yoyogi',
+      lineId: 'JY',
+      direction: 'CW',
+    });
+    expect(yoyogiRes.ok).toBe(true);
+    expect(engine.getSnapshot().gameOver).toBe(false);
+    expect(engine.getSnapshot().fatalViolation).toBeNull();
+
+    // Resuming a different line (JC) at shinjuku must NOT trigger fatal violation
+    const jcRes = engine.dispatch({
+      type: 'RESUME_STATION',
+      stationId: 'shinjuku',
+      lineId: 'JC',
+    });
+    expect(jcRes.ok).toBe(true);
+    expect(engine.getSnapshot().gameOver).toBe(false);
+
+    // Resuming shinjuku JY (or whole station) during active medical emergency triggers fatal violation
+    const fatalRes = engine.dispatch({
+      type: 'RESUME_STATION',
+      stationId: 'shinjuku',
+      lineId: 'JY',
+    });
+    assertFatalResult(engine, fatalRes, 'PREMATURE_DEPARTURE_MEDICAL');
+
+    // Also confirm whole-station RESUME_STATION at shinjuku triggers PREMATURE_DEPARTURE_MEDICAL
+    const engineWhole = new AtosSimulationEngine();
+    engineWhole.loadScenario('sc-1-yamanote-medical');
+    advanceEngineSimSec(engineWhole, 35);
+    const wholeRes = engineWhole.dispatch({
+      type: 'RESUME_STATION',
+      stationId: 'shinjuku',
+    });
+    assertFatalResult(engineWhole, wholeRes, 'PREMATURE_DEPARTURE_MEDICAL');
+  });
+
+  it('triggers PROTECTION_RADIO_VIOLATION on adjacent RESUME_SECTION and approaching RESUME_TRAIN while protectionRadioActive is true', () => {
+    // 1) Adjacent section sharing incident endpoint station triggers rule 3 (not shadowed by rule 1)
+    const engAdj = createFreshMorningEngine();
+    engAdj.triggerManualIncident({
+      type: 'TRESPASS',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      toStationId: 'shin-okubo',
+      durationSec: 300,
+    });
+    const incAdj = engAdj.getSnapshot().incidents[0];
+    expect(incAdj.protectionRadioActive).toBe(true);
+
+    const adjRes = engAdj.dispatch({
+      type: 'RESUME_SECTION',
+      lineId: 'JY',
+      fromStationId: 'yoyogi',
+      toStationId: 'shinjuku',
+    });
+    assertFatalResult(engAdj, adjRes, 'PROTECTION_RADIO_VIOLATION');
+
+    // 2) Approaching train on same line heading toward incident station (not directly on incident blockIds)
+    const engTrain = createFreshMorningEngine();
+    engTrain.triggerManualIncident({
+      type: 'TRESPASS',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      toStationId: 'shin-okubo',
+      durationSec: 300,
+    });
+    const incTr = engTrain.getSnapshot().incidents[0];
+    expect(incTr.protectionRadioActive).toBe(true);
+
+    const trains = engTrain.getSnapshot().trains;
+    const approaching =
+      trains.find(
+        (t) =>
+          t.lineId === 'JY' &&
+          t.id !== incTr.trainId &&
+          t.state !== 'FAULTED' &&
+          !incTr.blockIds.includes(t.currentBlockId) &&
+          (t.currentStationId === 'shinjuku' || t.nextStationId === 'shinjuku'),
+      ) ?? trains.find((t) => t.lineId === 'JY' && t.id !== incTr.trainId && t.state !== 'FAULTED');
+    expect(approaching).toBeDefined();
+    // Deterministically place heading toward shinjuku outside incTr.blockIds if needed
+    if (
+      incTr.blockIds.includes(approaching!.currentBlockId) ||
+      (approaching!.currentStationId !== 'shinjuku' && approaching!.nextStationId !== 'shinjuku')
+    ) {
+      approaching!.currentStationId = 'yoyogi';
+      approaching!.nextStationId = 'shinjuku';
+    }
+    const trainRes = engTrain.dispatch({ type: 'RESUME_TRAIN', trainId: approaching!.id });
+    assertFatalResult(engTrain, trainRes, 'PROTECTION_RADIO_VIOLATION');
+  });
+
+  it('triggers HIGH_WIND_TSR_VIOLATION when clearing or raising TSR > 45 on wind-prone bridge during windSpeedMs >= 25 while permitting 25 and 45', () => {
+    const setupStorm = (): AtosSimulationEngine => {
+      const eng = createFreshMorningEngine();
+      eng.setWeatherCondition('STORM', 28);
+      const jeWindBlocks = [
+        ...getSegmentBlocks(eng.getNetwork(), 'JE', 'shin-kiba', 'kasai-rinkai-koen', 'DOWN'),
+        ...getSegmentBlocks(eng.getNetwork(), 'JE', 'kasai-rinkai-koen', 'shin-kiba', 'UP'),
+      ];
+      expect(jeWindBlocks.length).toBeGreaterThan(0);
+      expect(jeWindBlocks.some((b) => b.isWindProne === true)).toBe(true);
+      return eng;
+    };
+
+    // 25 km/h and 45 km/h TSR are permitted safely
+    const engSafe = setupStorm();
+    const res25 = engSafe.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JE',
+      fromStationId: 'shin-kiba',
+      toStationId: 'kasai-rinkai-koen',
+      speedKmh: 25,
+    });
+    expect(res25.ok).toBe(true);
+    expect(engSafe.getSnapshot().gameOver).toBe(false);
+
+    const res45 = engSafe.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JE',
+      fromStationId: 'shin-kiba',
+      toStationId: 'kasai-rinkai-koen',
+      speedKmh: 45,
+    });
+    expect(res45.ok).toBe(true);
+    expect(engSafe.getSnapshot().gameOver).toBe(false);
+
+    // Clearing TSR on non-wind-prone section is also safe
+    const jyBlocks = getSegmentBlocks(engSafe.getNetwork(), 'JY', 'yoyogi', 'shinjuku', 'CW');
+    expect(jyBlocks.every((b) => !b.isWindProne)).toBe(true);
+    const jyRes = engSafe.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JY',
+      fromStationId: 'yoyogi',
+      toStationId: 'shinjuku',
+      speedKmh: null,
+    });
+    expect(jyRes.ok).toBe(true);
+    expect(engSafe.getSnapshot().gameOver).toBe(false);
+
+    // Raising TSR to 60 km/h on wind-prone bridge triggers fatal violation
+    const res60 = engSafe.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JE',
+      fromStationId: 'shin-kiba',
+      toStationId: 'kasai-rinkai-koen',
+      speedKmh: 60,
+    });
+    assertFatalResult(engSafe, res60, 'HIGH_WIND_TSR_VIOLATION');
+
+    // Clearing TSR (null) on wind-prone bridge triggers fatal violation
+    const engNull = setupStorm();
+    const resNull = engNull.dispatch({
+      type: 'SET_TSR',
+      lineId: 'JE',
+      fromStationId: 'shin-kiba',
+      toStationId: 'kasai-rinkai-koen',
+      speedKmh: null,
+    });
+    assertFatalResult(engNull, resNull, 'HIGH_WIND_TSR_VIOLATION');
+  });
+
+  it('allows resuming cleanly without Game Over after inc.safetyCleared === true', () => {
+    // 1) Natural expiration of TRESPASS sets safetyCleared === true and protectionRadioActive === false
+    const engine = createFreshMorningEngine();
+    engine.triggerManualIncident({
+      type: 'TRESPASS',
+      lineId: 'JY',
+      stationId: 'shin-okubo',
+      toStationId: 'takadanobaba',
+      durationSec: 60,
+    });
+    const activeBefore = engine.getSnapshot().incidents[0];
+    expect(activeBefore.safetyCleared).toBe(false);
+    expect(activeBefore.protectionRadioActive).toBe(true);
+
+    // Advance 65s so incident completes and clears safety flag
+    advanceEngineSimSec(engine, 65);
+    const clearedInc = engine.getSnapshot().incidents[0];
+    expect(clearedInc.resolved).toBe(true);
+    expect(clearedInc.safetyCleared).toBe(true);
+    expect(clearedInc.protectionRadioActive).toBe(false);
+
+    const resumeSecAfter = engine.dispatch({
+      type: 'RESUME_SECTION',
+      lineId: 'JY',
+      fromStationId: 'shin-okubo',
+      toStationId: 'takadanobaba',
+      caution25: true,
+    });
+    expect(resumeSecAfter.ok).toBe(true);
+    expect(engine.getSnapshot().gameOver).toBe(false);
+    expect(engine.getSnapshot().fatalViolation).toBeNull();
+
+    // 2) Active incident whose safetyCleared is already true & protectionRadioActive is false also permits resume
+    engine.triggerManualIncident({
+      type: 'HUMAN_ACCIDENT',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      toStationId: 'yoyogi',
+      durationSec: 180,
+    });
+    const internalInc = (
+      engine as unknown as {
+        incidentManager: {
+          getActiveIncidents: () => Array<{ safetyCleared?: boolean; protectionRadioActive: boolean }>;
+        };
+      }
+    ).incidentManager.getActiveIncidents()[0];
+    internalInc.safetyCleared = true;
+    internalInc.protectionRadioActive = false;
+
+    const resumeStationAfter = engine.dispatch({
+      type: 'RESUME_STATION',
+      stationId: 'shinjuku',
+      lineId: 'JY',
+      caution25: true,
+    });
+    expect(resumeStationAfter.ok).toBe(true);
+    expect(engine.getSnapshot().gameOver).toBe(false);
+    expect(engine.getSnapshot().fatalViolation).toBeNull();
+  });
+});
+

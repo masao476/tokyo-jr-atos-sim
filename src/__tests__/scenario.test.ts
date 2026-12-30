@@ -1008,6 +1008,190 @@ describe('Upgrade v3 (P0+P1): Immutability, Advice, Multi-Step Checklists, Const
   });
 });
 
+describe('Upgrade v4: Conductor Alerts, Clearance Log & Urgent Mission Pulse', () => {
+  it('triggers CONDUCTOR door-reopen delay, radio log, popup, and kpi.doorReopenCount >= 1 when crowd >= 80%', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+
+    // Spike Shinjuku crowd to 95% via CrowdManager so arriving trains immediately experience >= 80% crowding
+    const crowdMgr = (
+      engine as unknown as {
+        crowdManager: { applyCrowdSpike: (stationId: string, pct: number) => void };
+      }
+    ).crowdManager;
+    crowdMgr.applyCrowdSpike('shinjuku', 100);
+    expect(engine.getSnapshot().stationCrowds['shinjuku'].crowdPct).toBeGreaterThanOrEqual(80);
+
+    // Advance until at least one train arrives at Shinjuku and triggers door reopen
+    let reopened = false;
+    for (let step = 0; step < 30; step += 1) {
+      await advanceSimSeconds(engine, 5);
+      // Keep Shinjuku >= 90% in case earlier arrival drained slightly before check (idempotent spike)
+      const snap = engine.getSnapshot();
+      if ((snap.kpi.doorReopenCount ?? 0) >= 1) {
+        reopened = true;
+        break;
+      }
+      if ((snap.stationCrowds['shinjuku']?.crowdPct ?? 0) < 85) {
+        crowdMgr.applyCrowdSpike('shinjuku', 30);
+      }
+    }
+
+    const finalSnap = engine.getSnapshot();
+    expect(reopened).toBe(true);
+    expect(finalSnap.kpi.doorReopenCount ?? 0).toBeGreaterThanOrEqual(1);
+
+    const conductorLog = finalSnap.radioLogs.find(
+      (l) =>
+        l.category === 'CONDUCTOR' &&
+        l.stationId === 'shinjuku' &&
+        l.text.includes('駆け込み・ドア挟まり発生') &&
+        l.text.includes('再開閉'),
+    );
+    expect(conductorLog).toBeDefined();
+    const delayMatch = conductorLog!.text.match(/約(\d+)秒遅れます/);
+    expect(delayMatch).not.toBeNull();
+    const extraSec = Number(delayMatch![1]);
+    expect(extraSec).toBeGreaterThanOrEqual(15);
+    expect(extraSec).toBeLessThanOrEqual(35);
+  }, 60_000);
+
+  it('triggers CONDUCTOR between-station stranded radio log and -2 trust penalty at betweenStationStoppedSec >= 180', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+
+    // Pick a train currently between stations (non-platform block)
+    let interTrain = engine
+      .getSnapshot()
+      .trains.find((t) => !t.currentBlockId.startsWith('PLAT:'));
+    if (!interTrain) {
+      await advanceSimSeconds(engine, 25);
+      interTrain = engine
+        .getSnapshot()
+        .trains.find((t) => !t.currentBlockId.startsWith('PLAT:'));
+    }
+    expect(interTrain).toBeDefined();
+
+    // Hold the train between stations and record baseline trust
+    const holdRes = engine.dispatch({ type: 'HOLD_TRAIN', trainId: interTrain!.id });
+    expect(holdRes.ok).toBe(true);
+
+    engine.setAutoSlowdownEnabled(false);
+    engine.setSpeedMultiplier(1); // 0.25s sim per tick(0.25) so we capture exact crossing tick
+
+    let trustBeforeAlert = engine.getSnapshot().kpi.trustScore;
+    let alertLogFound = false;
+    let trustAfterAlert = trustBeforeAlert;
+
+    // Max ~220s sim (880 ticks of 0.25s) — allow deceleration to <1 km/h plus 180s stopped
+    for (let i = 0; i < 920; i += 1) {
+      const before = engine.getSnapshot();
+      const prevTrust = before.kpi.trustScore;
+      engine.tick(0.25);
+      const after = engine.getSnapshot();
+      const strandedLog = after.radioLogs.find(
+        (l) =>
+          l.category === 'CONDUCTOR' &&
+          l.trainNumber === interTrain!.trainNumber &&
+          l.text.includes('駅間停車が3分を超えました'),
+      );
+      if (strandedLog) {
+        trustBeforeAlert = prevTrust;
+        trustAfterAlert = after.kpi.trustScore;
+        alertLogFound = true;
+        break;
+      }
+      if (i % 64 === 0) {
+        await yieldEventLoop();
+      }
+    }
+
+    expect(alertLogFound).toBe(true);
+    expect(trustBeforeAlert - trustAfterAlert).toBe(2);
+    expect(
+      engine
+        .getSnapshot()
+        .radioLogs.some(
+          (l) =>
+            l.category === 'CONDUCTOR' &&
+            l.trainNumber === interTrain!.trainNumber &&
+            l.text.includes('駅間停車が3分を超えました'),
+        ),
+    ).toBe(true);
+  }, 120_000);
+
+  it('emits SC-01 safety clearance radio log after Shinjuku medical emergency finishes (safetyCleared === true)', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+
+    // Trigger medical emergency at +25s
+    await advanceSimSeconds(engine, 35, { autoResolveMissions: true });
+    const activeMed = engine
+      .getSnapshot()
+      .incidents.find((i) => i.type === 'MEDICAL_EMERGENCY' && i.stationId === 'shinjuku');
+    expect(activeMed).toBeDefined();
+    expect(activeMed!.active).toBe(true);
+    expect(activeMed!.requiresSafetyClearance).toBe(true);
+    expect(activeMed!.safetyCleared).toBe(false);
+
+    // Advance past 25s + 300s = 325s so medical emergency completes naturally
+    await advanceSimSeconds(engine, 310, { autoResolveMissions: true });
+    const snap = engine.getSnapshot();
+    const finishedMed = snap.incidents.find((i) => i.id === activeMed!.id)!;
+    expect(finishedMed.resolved).toBe(true);
+    expect(finishedMed.safetyCleared).toBe(true);
+
+    const clearanceLog = snap.radioLogs.find(
+      (l) =>
+        l.category === 'STATION' &&
+        l.stationId === 'shinjuku' &&
+        l.text.includes('【安全確認完了】') &&
+        l.text.includes('25km/h安全確認運転で再開可能です'),
+    );
+    expect(clearanceLog).toBeDefined();
+    expect(
+      snap.radioLogs.some(
+        (l) => l.category === 'ATOS' && l.stationId === 'shinjuku' && l.text.includes('【復旧通知】'),
+      ),
+    ).toBe(true);
+  }, 120_000);
+
+  it('emits MISSION_URGENT_PULSE audio cue approximately every 3s real time when an active mission has <= 30s remaining', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-1-yamanote-medical');
+    await advanceSimSeconds(engine, 35);
+
+    const missionMgr = (
+      engine as unknown as {
+        missionManager: { getActiveMissionRefs: () => Array<{ remainingSec: number }> };
+      }
+    ).missionManager;
+    const active = missionMgr.getActiveMissionRefs();
+    expect(active.length).toBeGreaterThanOrEqual(1);
+    active[0].remainingSec = 20;
+
+    engine.drainAudioEvents();
+    engine.setSpeedMultiplier(0.5); // 12 * 0.25 * 0.5 = 1.5s sim, 3.0s real
+
+    const emitted: string[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      engine.tick(0.25);
+      emitted.push(...engine.drainAudioEvents());
+    }
+    expect(emitted).toContain('MISSION_URGENT_PULSE');
+  });
+});
+
 describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
   it(
     'runs 3600s simulated time at dt=0.25s with >100 peak concurrent trains, zero collisions, zero NaNs, zero safety violations, and zero entry restrictions',

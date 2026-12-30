@@ -717,7 +717,7 @@
 .atos-train-row {
   width: 100%;
   display: grid;
-  grid-template-columns: 36px 32px minmax(0, 1fr) 46px;
+  grid-template-columns: 36px 38px minmax(0, 1fr) 46px;
   grid-template-rows: auto auto;
   column-gap: 5px;
   row-gap: 2px;
@@ -794,8 +794,16 @@
 .atos-train-loc {
   grid-row: 1;
   grid-column: 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
   font-size: 10.5px;
   color: var(--atos-text-primary);
+}
+
+.atos-train-loc-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1233,6 +1241,11 @@
   border-left-color: #38bdf8;
 }
 
+.atos-log-entry.cat-CONDUCTOR {
+  border-left-color: #2a6f76;
+  background-color: #0b191b;
+}
+
 .atos-log-entry.cat-STATION {
   border-left-color: #a3e635;
 }
@@ -1292,6 +1305,12 @@
 .atos-log-cat.cat-DRIVER {
   background-color: var(--atos-info-bg);
   color: var(--atos-info-soft);
+}
+
+.atos-log-cat.cat-CONDUCTOR {
+  background-color: #0d2b2e;
+  border: 1px solid #2a6f76;
+  color: #67e8f9;
 }
 
 .atos-log-link {
@@ -2158,4 +2177,215 @@
     max-width: calc(100% - 20px);
   }
 }
+
+/* ==========================================================================
+   11. Upgrade v4 Styles: ATC Cab-Signal Strip, Stranded Badges, Pattern-1
+       Crimson Safety Banners, Fatal Result Box, Urgent Mission & Tour Polish
+   ========================================================================== */
+
+.atos-alert-ticker-tag--crimson {
+  background-color: #7f1d1d;
+  border: 1px solid #ef4444;
+  color: #fee2e2;
+  letter-spacing: 0.03em;
+}
+
+/* Digital D-ATC / CS-ATC Cab-Signal Pill (TrainListPanel) */
+.atos-atc-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 15px;
+  padding: 0 3px;
+  border-radius: 2px;
+  background-color: #0a1118;
+  border: 1px solid #475569;
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: 0.02em;
+}
+
+/* D-ATC / CS-ATC Notch Strip & ATS-P 5-Aspect Strip (DispatchConsole) */
+.atos-atc-strip-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 6px;
+  background-color: #0a1118;
+  border: 1px solid var(--atos-border);
+  border-radius: var(--atos-radius-sm);
+}
+
+.atos-atc-strip-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.5px;
+  color: var(--atos-text-secondary);
+}
+
+.atos-atc-strip {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.atos-atc-notch {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  border-radius: 2px;
+  background-color: #111822;
+  border: 1px solid #223042;
+  color: #54657a;
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.atos-atc-notch.is-active {
+  font-weight: 900;
+  border-width: 1px;
+}
+
+/* Between-Station Stranding Pill & Banner */
+.atos-stranded-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  height: 14px;
+  border-radius: 2px;
+  background-color: #2b1e08;
+  border: 1px solid #b45309;
+  color: #fcd34d;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.atos-stranded-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding: 5px 8px;
+  border-radius: var(--atos-radius-sm);
+  background-color: #2a1d08;
+  border: 1px solid #b45309;
+  border-left: 3px solid #f59e0b;
+  color: #fde68a;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.3;
+}
+
+.atos-stranded-sub {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #fcd34d;
+}
+
+/* Pattern-1 Unmistakable Crimson Fatal Warning Banners (DispatchConsole) */
+.atos-fatal-warn-banner {
+  padding: 6px 8px;
+  border-radius: var(--atos-radius-sm);
+  background-color: #3a1116;
+  border: 1px solid #dc2626;
+  border-left: 3px solid #ef4444;
+  color: #fee2e2;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1.35;
+}
+
+/* Fatal Safety Accident Result Box (IncidentControlModal) */
+.atos-fatal-result-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 11px 14px;
+  border-radius: var(--atos-radius-md);
+  background-color: #320e13;
+  border: 1px solid #ef4444;
+  border-left: 4px solid #ef4444;
+  color: #fee2e2;
+}
+
+.atos-fatal-result-head {
+  font-size: 13.5px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  color: #fecaca;
+}
+
+.atos-fatal-result-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.atos-fatal-result-detail {
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.5;
+  color: #fecaca;
+}
+
+/* Urgent Mission Card Pulsing Crimson Border (Zero Neon Glow) */
+.atos-mission-card--urgent {
+  border-color: #ef4444 !important;
+  animation: atos-urgent-border 1.35s ease-in-out infinite;
+}
+
+@keyframes atos-urgent-border {
+  0%, 100% {
+    border-color: #ef4444;
+  }
+  50% {
+    border-color: #7f1d1d;
+  }
+}
+
+/* OnboardingTour Matte Polish & Hover States */
+.atos-tour-card {
+  font-family: var(--atos-font-sans);
+}
+
+.atos-tour-skip:hover,
+.atos-tour-btn--secondary:hover:not(:disabled) {
+  background-color: #182230 !important;
+  border-color: #3d526b !important;
+  color: #e5ecf3 !important;
+}
+
+.atos-tour-inline-btn:hover,
+.atos-tour-btn--primary:hover {
+  background-color: #163750 !important;
+  border-color: #7dd3fc !important;
+}
+
+.atos-tour-btn--complete:hover {
+  background-color: #15803d !important;
+  border-color: #4ade80 !important;
+}
+
+@media (max-width: 1160px) {
+  .atos-tour-card {
+    left: 12px !important;
+    max-width: calc(100vw - 24px) !important;
+  }
+}
+
 

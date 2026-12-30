@@ -158,12 +158,17 @@ export type AudioEvent =
   | 'MISSION_ALERT'
   | 'MISSION_CLEAR'
   | 'MISSION_FAIL'
-  | 'CROWD_WARNING';
+  | 'CROWD_WARNING'
+  | 'RADIO_SQUELCH_IN'
+  | 'RADIO_SQUELCH_OUT'
+  | 'MISSION_URGENT_PULSE'
+  | 'FATAL_ACCIDENT';
 
 /** 無線・運行ログカテゴリ */
 export type RadioCategory =
   | 'EMERGENCY'
   | 'DRIVER'
+  | 'CONDUCTOR'
   | 'STATION'
   | 'DISPATCH'
   | 'ATOS'
@@ -531,6 +536,8 @@ export interface TrainState {
   mapY: number;
   headingRad: number;
   distanceTraveledM: number;
+  /** 駅間停止継続秒数（Upgrade v4：駅間缶詰検知用） */
+  betweenStationStoppedSec?: number;
 }
 
 // ============================================================================
@@ -557,6 +564,24 @@ export interface IncidentState {
   resolved: boolean;
   active: boolean;
   protectionRadioActive: boolean;
+  /** 運転再開前の安全確認完了が必須か（Upgrade v4） */
+  requiresSafetyClearance?: boolean;
+  /** 現場安全確認完了フラグ（Upgrade v4） */
+  safetyCleared?: boolean;
+}
+
+/** 重大保安違反（一発アウト事故）情報（Upgrade v4） */
+export interface FatalSafetyViolation {
+  code:
+    | 'PREMATURE_RESUME_OBSTRUCTION'
+    | 'PREMATURE_DEPARTURE_MEDICAL'
+    | 'PROTECTION_RADIO_VIOLATION'
+    | 'HIGH_WIND_TSR_VIOLATION';
+  title: string;
+  detail: string;
+  incidentId?: string;
+  stationId?: string | null;
+  lineId?: LineId | null;
 }
 
 /** 降水エコーセル */
@@ -809,7 +834,7 @@ export interface SpeechQueueItem {
   id: string;
   category: RadioCategory | 'MISSION';
   priority: 'NORMAL' | 'HIGH' | 'EMERGENCY';
-  speakerRole: 'EMERGENCY' | 'STATION' | 'DRIVER' | 'ATOS' | 'DISPATCH';
+  speakerRole: 'EMERGENCY' | 'STATION' | 'DRIVER' | 'CONDUCTOR' | 'ATOS' | 'DISPATCH';
   text: string;
   simTimeSec: number;
 }
@@ -906,6 +931,8 @@ export interface ScenarioResult {
   missionsTotal: number;
   entryRestrictionCount: number;
   peakCrowdPct: number;
+  /** 一発アウト重大保安事故の原因情報（Upgrade v4） */
+  fatalViolation?: FatalSafetyViolation | null;
 }
 
 /** 運行KPI集計スナップショット */
@@ -929,6 +956,8 @@ export interface KpiSnapshot {
   missionsExpired: number;
   crowdedStations: number;
   entryRestrictedStations: number;
+  /** 混雑によるドア再開閉の累計回数（Upgrade v4） */
+  doorReopenCount?: number;
 }
 
 /** 路線別サマリー */
@@ -1001,6 +1030,8 @@ export interface SimulationSnapshot {
   scorePopups: ScorePopupEvent[];
   assistantAdvice: string | null;
   gameOver: boolean;
+  /** 一発アウト重大保安事故の原因情報（Upgrade v4） */
+  fatalViolation?: FatalSafetyViolation | null;
 }
 
 /** フリーモード初期設定 */

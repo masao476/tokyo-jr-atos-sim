@@ -22,6 +22,7 @@ import type {
   DirectionId,
   DispatchCommand,
   DispatchResult,
+  FatalSafetyViolation,
   FreeModeConfig,
   IncidentState,
   KpiSnapshot,
@@ -60,6 +61,7 @@ import { CrowdManager, CROWD_THRESHOLDS } from './crowding';
 import {
   DEFAULT_THROUGH_SERVICES,
   executeDispatchCommand,
+  getSectionBlocksDirectional,
 } from './dispatch';
 import { IncidentManager } from './incidents';
 import { releaseAllRoutesForTrain, selectBestPlatformForTrain } from './interlocking';
@@ -335,6 +337,12 @@ export class AtosSimulationEngine {
   private maxCombo = 0;
   private trustScore = 85;
   private gameOver = false;
+  private fatalViolation: FatalSafetyViolation | null = null;
+  private doorReopenCount = 0;
+  private lastDoorReopenByStation = new Map<string, number>();
+  private lastStrandedAlertByTrain = new Map<string, number>();
+  private lastStrandedTrustPenaltyByLine = new Map<LineId, number>();
+  private urgentPulseAccumRealSec = 0;
 
   private logSeq = 1;
   private extraSeq = 1;
@@ -389,7 +397,12 @@ export class AtosSimulationEngine {
 
     if (speak && category !== 'DISPATCH') {
       const priority: SpeechQueueItem['priority'] =
-        category === 'EMERGENCY' ? 'EMERGENCY' : category === 'WEATHER' ? 'HIGH' : 'NORMAL';
+        category === 'EMERGENCY'
+          ? 'EMERGENCY'
+          : category === 'WEATHER' ||
+              (category === 'CONDUCTOR' && (text.includes('駅間停車') || text.includes('緊急')))
+            ? 'HIGH'
+            : 'NORMAL';
       const speakerRole: SpeechQueueItem['speakerRole'] =
         category === 'EMERGENCY'
           ? 'EMERGENCY'
@@ -397,7 +410,9 @@ export class AtosSimulationEngine {
             ? 'STATION'
             : category === 'DRIVER'
               ? 'DRIVER'
-              : 'ATOS';
+              : category === 'CONDUCTOR'
+                ? 'CONDUCTOR'
+                : 'ATOS';
       this.pushSpeech({
         category,
         priority,
@@ -523,6 +538,12 @@ export class AtosSimulationEngine {
     this.maxCombo = 0;
     this.trustScore = isScenario ? 85 : 100;
     this.gameOver = false;
+    this.fatalViolation = null;
+    this.doorReopenCount = 0;
+    this.lastDoorReopenByStation.clear();
+    this.lastStrandedAlertByTrain.clear();
+    this.lastStrandedTrustPenaltyByLine.clear();
+    this.urgentPulseAccumRealSec = 0;
     this.logSeq = 1;
     this.extraSeq = 1;
     this.turnbackSeq = 1;
@@ -728,7 +749,270 @@ export class AtosSimulationEngine {
     return result;
   }
 
+  private checkFatalSafetyViolation(cmd: DispatchCommand): FatalSafetyViolation | null {
+    const activeIncidents = this.incidentManager.getActiveIncidents();
+    const targetTrain =
+      cmd.type === 'RESUME_TRAIN' ? (this.trainsById[cmd.trainId] ?? null) : null;
+
+    const sectionOverlapsIncident = (
+      inc: IncidentState,
+      lineId: LineId,
+      fromStationId: string,
+      toStationId: string,
+      direction: DirectionId | undefined,
+      matchEndpointOnly: boolean,
+    ): boolean => {
+      const targetBlocks = getSectionBlocksDirectional(
+        this.network,
+        lineId,
+        fromStationId,
+        toStationId,
+        direction,
+      );
+      if (targetBlocks.length > 0 && inc.blockIds.length > 0) {
+        const incSet = new Set(inc.blockIds);
+        if (targetBlocks.some((b) => incSet.has(b.id))) {
+          return true;
+        }
+      }
+      if (inc.lineId === lineId) {
+        if (matchEndpointOnly) {
+          if (
+            inc.stationId === fromStationId ||
+            inc.stationId === toStationId ||
+            (inc.toStationId !== null &&
+              (inc.toStationId === fromStationId || inc.toStationId === toStationId))
+          ) {
+            return true;
+          }
+        } else {
+          const samePair =
+            (inc.stationId === fromStationId && inc.toStationId === toStationId) ||
+            (inc.stationId === toStationId && inc.toStationId === fromStationId);
+          if (samePair) return true;
+        }
+      }
+      return false;
+    };
+
+    // 1. PREMATURE_RESUME_OBSTRUCTION
+    for (const inc of activeIncidents) {
+      if (!inc.requiresSafetyClearance || inc.safetyCleared) continue;
+      if (
+        inc.type !== 'HUMAN_ACCIDENT' &&
+        inc.type !== 'TRESPASS' &&
+        inc.type !== 'OVERHEAD_WIRE' &&
+        inc.type !== 'VEHICLE_FAULT'
+      ) {
+        continue;
+      }
+
+      if (
+        cmd.type === 'RESUME_SECTION' &&
+        sectionOverlapsIncident(inc, cmd.lineId, cmd.fromStationId, cmd.toStationId, cmd.direction, false)
+      ) {
+        return {
+          code: 'PREMATURE_RESUME_OBSTRUCTION',
+          title: '安全確認未完了での運転再開（支障物・人身接触）',
+          detail: `${inc.title} の現場安全確認が完了する前に区間再開を指示したため、重大保安事故が発生しました。`,
+          incidentId: inc.id,
+          stationId: inc.stationId ?? cmd.fromStationId,
+          lineId: inc.lineId ?? cmd.lineId,
+        };
+      }
+
+      if (
+        cmd.type === 'RESUME_STATION' &&
+        inc.stationId === cmd.stationId &&
+        (!cmd.lineId || !inc.lineId || cmd.lineId === inc.lineId)
+      ) {
+        return {
+          code: 'PREMATURE_RESUME_OBSTRUCTION',
+          title: '安全確認未完了での駅抑止解除（支障物・人身接触）',
+          detail: `${inc.title} の現場安全確認が完了する前に駅抑止を解除したため、重大保安事故が発生しました。`,
+          incidentId: inc.id,
+          stationId: inc.stationId,
+          lineId: inc.lineId ?? cmd.lineId ?? null,
+        };
+      }
+
+      if (cmd.type === 'RESUME_TRAIN' && targetTrain) {
+        const matchesTrain =
+          inc.trainId === targetTrain.id ||
+          (targetTrain.state === 'FAULTED' &&
+            (!inc.stationId ||
+              targetTrain.currentStationId === inc.stationId ||
+              inc.blockIds.includes(targetTrain.currentBlockId))) ||
+          inc.blockIds.includes(targetTrain.currentBlockId);
+        if (matchesTrain) {
+          return {
+            code: 'PREMATURE_RESUME_OBSTRUCTION',
+            title: '安全確認未完了での列車運転再開（支障物・車両故障）',
+            detail: `${inc.title} の現場安全確認が完了する前に ${targetTrain.trainNumber} へ運転再開を指示したため、重大保安事故が発生しました。`,
+            incidentId: inc.id,
+            stationId: inc.stationId ?? targetTrain.currentStationId,
+            lineId: inc.lineId ?? targetTrain.lineId,
+          };
+        }
+      }
+    }
+
+    // 2. PREMATURE_DEPARTURE_MEDICAL
+    for (const inc of activeIncidents) {
+      if (inc.type !== 'MEDICAL_EMERGENCY' || !inc.requiresSafetyClearance || inc.safetyCleared) {
+        continue;
+      }
+
+      if (
+        cmd.type === 'RESUME_STATION' &&
+        inc.stationId === cmd.stationId &&
+        (!cmd.lineId || !inc.lineId || cmd.lineId === inc.lineId)
+      ) {
+        return {
+          code: 'PREMATURE_DEPARTURE_MEDICAL',
+          title: '救護活動中の発車指示（急病人対応未完了）',
+          detail: `${inc.title} の救護・安全確認が完了する前に駅抑止を解除したため、旅客事故が発生しました。`,
+          incidentId: inc.id,
+          stationId: inc.stationId,
+          lineId: inc.lineId ?? cmd.lineId ?? null,
+        };
+      }
+
+      if (
+        cmd.type === 'RESUME_TRAIN' &&
+        targetTrain &&
+        inc.stationId !== null &&
+        targetTrain.currentStationId === inc.stationId &&
+        (targetTrain.state === 'STOPPED_STATION' ||
+          targetTrain.state === 'HELD' ||
+          targetTrain.state === 'WAITING_SIGNAL' ||
+          targetTrain.state === 'TURNBACK' ||
+          targetTrain.state === 'FAULTED') &&
+        (!inc.lineId || targetTrain.lineId === inc.lineId)
+      ) {
+        return {
+          code: 'PREMATURE_DEPARTURE_MEDICAL',
+          title: '救護活動中の列車発車指示（急病人対応未完了）',
+          detail: `${inc.title} の救護・安全確認が完了する前に ${targetTrain.trainNumber} へ発車指示を出したため、旅客事故が発生しました。`,
+          incidentId: inc.id,
+          stationId: inc.stationId,
+          lineId: inc.lineId ?? targetTrain.lineId,
+        };
+      }
+    }
+
+    // 3. PROTECTION_RADIO_VIOLATION
+    for (const inc of activeIncidents) {
+      if (inc.protectionRadioActive !== true) continue;
+
+      if (
+        cmd.type === 'RESUME_SECTION' &&
+        sectionOverlapsIncident(inc, cmd.lineId, cmd.fromStationId, cmd.toStationId, cmd.direction, true)
+      ) {
+        return {
+          code: 'PROTECTION_RADIO_VIOLATION',
+          title: '防護無線発報中の区間再開違反',
+          detail: `${inc.title} による防護無線発報中に周辺区間の運転再開を指示したため、重大保安事故が発生しました。`,
+          incidentId: inc.id,
+          stationId: inc.stationId ?? cmd.fromStationId,
+          lineId: inc.lineId ?? cmd.lineId,
+        };
+      }
+
+      if (cmd.type === 'RESUME_TRAIN' && targetTrain) {
+        const trainBlock = this.network.blocks[targetTrain.currentBlockId];
+        const sameLineOrCorridor =
+          !inc.lineId ||
+          targetTrain.lineId === inc.lineId ||
+          (trainBlock !== undefined &&
+            (trainBlock.lineIds.includes(inc.lineId) ||
+              inc.blockIds.some(
+                (bid) =>
+                  !bid.startsWith('PLAT:') &&
+                  this.network.blocks[bid]?.corridorId === trainBlock.corridorId,
+              )));
+        const atOrHeadingToIncident =
+          (inc.stationId !== null &&
+            (targetTrain.currentStationId === inc.stationId ||
+              targetTrain.nextStationId === inc.stationId)) ||
+          (inc.toStationId !== null &&
+            (targetTrain.currentStationId === inc.toStationId ||
+              targetTrain.nextStationId === inc.toStationId)) ||
+          inc.blockIds.includes(targetTrain.currentBlockId);
+
+        if (sameLineOrCorridor && atOrHeadingToIncident) {
+          return {
+            code: 'PROTECTION_RADIO_VIOLATION',
+            title: '防護無線発報中の列車進行指示違反',
+            detail: `${inc.title} による防護無線発報中に ${targetTrain.trainNumber} へ運転再開を指示したため、重大保安事故が発生しました。`,
+            incidentId: inc.id,
+            stationId: inc.stationId ?? targetTrain.currentStationId,
+            lineId: inc.lineId ?? targetTrain.lineId,
+          };
+        }
+      }
+    }
+
+    // 4. HIGH_WIND_TSR_VIOLATION
+    if (cmd.type === 'SET_TSR') {
+      const weather = this.incidentManager.getWeather();
+      if (weather.windSpeedMs >= 25 && (cmd.speedKmh === null || cmd.speedKmh > 45)) {
+        const blocks = getSectionBlocksDirectional(
+          this.network,
+          cmd.lineId,
+          cmd.fromStationId,
+          cmd.toStationId,
+          cmd.direction,
+        );
+        if (blocks.some((blk) => blk.isWindProne === true)) {
+          const fromName = STATIONS[cmd.fromStationId]?.nameJa ?? cmd.fromStationId;
+          const toName = STATIONS[cmd.toStationId]?.nameJa ?? cmd.toStationId;
+          return {
+            code: 'HIGH_WIND_TSR_VIOLATION',
+            title: '強風規制違反（脱線・架線事故）',
+            detail: `風速 ${weather.windSpeedMs.toFixed(1)}m/s の強風下に橋梁・高架区間（${fromName}〜${toName}）の速度規制を${cmd.speedKmh === null ? '解除' : `${cmd.speedKmh}km/hへ緩和`}したため、重大保安事故が発生しました。`,
+            stationId: cmd.fromStationId,
+            lineId: cmd.lineId,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
   dispatch(cmd: DispatchCommand): DispatchResult {
+    const violation = this.checkFatalSafetyViolation(cmd);
+    if (violation) {
+      this.fatalViolation = violation;
+      this.gameOver = true;
+      this.scenarioCompleted = true;
+      this.safetyViolations += 1;
+      this.trustScore = 0;
+      this.scenarioResult = this.buildScenarioResult(true);
+      this.emitAudio('FATAL_ACCIDENT');
+      this.appendLog(
+        'EMERGENCY',
+        violation.lineId ?? null,
+        violation.stationId ?? null,
+        null,
+        `【重大保安事故・業務停止】${violation.title} — ${violation.detail}`,
+        false,
+      );
+      this.pushSpeech({
+        category: 'EMERGENCY',
+        priority: 'EMERGENCY',
+        speakerRole: 'EMERGENCY',
+        text: `重大保安事故発生。${violation.title}。直ちに総合指令業務を停止します。`,
+      });
+      return {
+        ok: false,
+        code: violation.code,
+        message: `${violation.title} — ${violation.detail}`,
+        soundCue: 'FATAL_ACCIDENT',
+      };
+    }
+
     const result = this.dispatchInternal(cmd);
     if (!result.ok) {
       return result;
@@ -948,6 +1232,7 @@ export class AtosSimulationEngine {
       mapY: STATIONS[startStationId]?.y ?? 900,
       headingRad: 0,
       distanceTraveledM: 0,
+      betweenStationStoppedSec: 0,
     };
 
     // 1) 空き適合ホームへの排他配置を試行
@@ -1197,6 +1482,7 @@ export class AtosSimulationEngine {
       mapY: STATIONS[stationId]?.y ?? depot.def.y,
       headingRad: 0,
       distanceTraveledM: 0,
+      betweenStationStoppedSec: 0,
     };
 
     // 基地連絡線または折返し対応番線を優先選定
@@ -1418,6 +1704,7 @@ export class AtosSimulationEngine {
       if (evt.type === 'ARRIVED_STATION') {
         const train = this.trainsById[evt.trainId];
         if (train) {
+          const preArrivalCrowdPct = this.crowdManager.getState(evt.stationId)?.crowdPct ?? 0;
           const crowdEvt = this.crowdManager.onTrainArrive(
             evt.stationId,
             train.carCount,
@@ -1434,6 +1721,37 @@ export class AtosSimulationEngine {
               text: `+${crowdEvt.bonusScore} ${train.isExtra ? '臨時増発緩和' : '混雑解消'}`,
               tone: 'GOOD',
               durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+            });
+          }
+
+          if (
+            (crowdEvt.crowdPctAfter >= 80 || preArrivalCrowdPct >= 80) &&
+            this.simTimeSec - (this.lastDoorReopenByStation.get(evt.stationId) ?? -9999) >= 110
+          ) {
+            const extra =
+              15 +
+              Math.min(
+                20,
+                Math.floor(Math.abs(Math.sin(this.simTimeSec + evt.stationId.length)) * 21),
+              );
+            train.dwellRemainingSec += extra;
+            this.doorReopenCount += 1;
+            this.lastDoorReopenByStation.set(evt.stationId, this.simTimeSec);
+            const st = STATIONS[evt.stationId];
+            const stName = st?.nameJa ?? evt.stationId;
+            this.addLog(
+              'CONDUCTOR',
+              train.lineId,
+              evt.stationId,
+              train.trainNumber,
+              `${train.trainNumber}車掌より指令、${stName}駅ホーム混雑で駆け込み・ドア挟まり発生。再開閉のため約${extra}秒遅れます。`,
+            );
+            this.pushPopup({
+              x: st ? st.x : train.mapX,
+              y: (st ? st.y : train.mapY) - 40,
+              text: `ドア再開閉 +${extra}s`,
+              tone: 'WARN',
+              durationRealSec: 2.8,
             });
           }
         }
@@ -1491,6 +1809,43 @@ export class AtosSimulationEngine {
 
     if (listDirty) {
       this.rebuildTrainsCache();
+    }
+
+    // 車掌ドラマ：駅間缶詰（3分超停車）警告
+    for (const t of this.trainsListCache) {
+      if (t.state === 'FINISHED' || t.state === 'CANCELLED') continue;
+      if (
+        (t.betweenStationStoppedSec ?? 0) >= 180 &&
+        this.simTimeSec - (this.lastStrandedAlertByTrain.get(t.id) ?? -9999) >= 180
+      ) {
+        this.lastStrandedAlertByTrain.set(t.id, this.simTimeSec);
+        const lastLinePenalty = this.lastStrandedTrustPenaltyByLine.get(t.lineId) ?? -9999;
+        if (this.simTimeSec - lastLinePenalty >= 180) {
+          const hasLineSuspension = activeIncidents.some(
+            (inc) =>
+              inc.suspendsTrack &&
+              (inc.lineId === t.lineId ||
+                inc.blockIds.some((bid) => this.network.blocks[bid]?.lineIds.includes(t.lineId))),
+          );
+          const penalty = hasLineSuspension ? 1 : 2;
+          this.trustScore = Math.max(0, this.trustScore - penalty);
+          this.lastStrandedTrustPenaltyByLine.set(t.lineId, this.simTimeSec);
+        }
+        this.addLog(
+          'CONDUCTOR',
+          t.lineId,
+          t.nextStationId,
+          t.trainNumber,
+          `${t.trainNumber}車掌より指令、駅間停車が3分を超えました。車内のお客様に不安が広がっています。早期の運転再開または最寄り駅移動をお願いします。`,
+        );
+        this.pushPopup({
+          x: t.mapX,
+          y: t.mapY - 18,
+          text: '駅間缶詰 3分超',
+          tone: 'WARN',
+          durationRealSec: 3.0,
+        });
+      }
     }
 
     // 駅ホーム混雑シミュレーション
@@ -1689,6 +2044,22 @@ export class AtosSimulationEngine {
         break;
       }
     }
+
+    // 期限間近（<= 30秒）の指令要請ミッションがあれば約3秒ごとに緊急パルス音を鳴らす
+    if (!this.scenarioCompleted && !this.gameOver) {
+      const hasUrgentMission = this.missionManager
+        .getActiveMissions()
+        .some((m) => m.remainingSec > 0 && m.remainingSec <= 30);
+      if (hasUrgentMission) {
+        this.urgentPulseAccumRealSec += clampedReal;
+        if (this.urgentPulseAccumRealSec >= 3.0) {
+          this.urgentPulseAccumRealSec = 0;
+          this.emitAudio('MISSION_URGENT_PULSE');
+        }
+      } else {
+        this.urgentPulseAccumRealSec = 0;
+      }
+    }
   }
 
   /**
@@ -1804,6 +2175,7 @@ export class AtosSimulationEngine {
       missionsExpired: missionStats.expired,
       crowdedStations,
       entryRestrictedStations,
+      doorReopenCount: this.doorReopenCount,
     };
   }
 
@@ -1913,7 +2285,9 @@ export class AtosSimulationEngine {
       safetyViolations: kpi.safetyViolations,
       incidentsResolved,
       summaryText: failed
-        ? '指令信頼度が 0% に到達し、総合指令業務が打ち切られました。指令要請への迅速な対応と混雑緩和を行って再挑戦してください。'
+        ? this.fatalViolation
+          ? `【重大保安事故・一発アウト】${this.fatalViolation.title}：${this.fatalViolation.detail}`
+          : '指令信頼度が 0% に到達し、総合指令業務が打ち切られました。指令要請への迅速な対応と混雑緩和を行って再挑戦してください。'
         : gradeComment[grade],
       failed,
       scorePoints: this.scorePoints,
@@ -1922,6 +2296,7 @@ export class AtosSimulationEngine {
       missionsTotal: missionStats.totalTriggered,
       entryRestrictionCount,
       peakCrowdPct,
+      fatalViolation: this.fatalViolation,
     };
   }
 
@@ -2012,7 +2387,10 @@ export class AtosSimulationEngine {
         const max = Math.max(min + 1, Math.ceil(remMin * 1.25));
         etaText = `残り約${min}〜${max}分見込み`;
       }
-      activeAlertText = `${top.protectionRadioActive ? '【防護無線】' : ''}${top.title}（${etaText}）`;
+      const safetyPrefix =
+        top.requiresSafetyClearance && !top.safetyCleared ? '【現場確認中・再開厳禁】' : '';
+      const radioPrefix = top.protectionRadioActive ? '【防護無線】' : '';
+      activeAlertText = `${safetyPrefix}${radioPrefix}${top.title}（${etaText}）`;
     }
 
     const depots: DepotSnapshotEntry[] = Object.values(this.network.depots).map((d) => ({
@@ -2038,7 +2416,7 @@ export class AtosSimulationEngine {
       kpi,
       lineSummaries: this.computeLineSummaries(),
       trains: this.trainsListCache,
-      incidents: this.incidentManager.getIncidents(),
+      incidents: this.incidentManager.getIncidents().map((i) => ({ ...i, blockIds: [...i.blockIds] })),
       throughServices: { ...this.throughServices },
       stationHeld: { ...this.stationHeld },
       scopedStationHolds: { ...this.scopedStationHolds },
@@ -2057,6 +2435,7 @@ export class AtosSimulationEngine {
         kpi,
       ),
       gameOver: this.gameOver,
+      fatalViolation: this.fatalViolation,
     };
   }
 

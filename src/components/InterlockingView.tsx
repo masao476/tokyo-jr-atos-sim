@@ -18,6 +18,7 @@ import type {
   LineId,
   PlatformTrack,
   SignalAspect,
+  SignalSystem,
   StationCrowdState,
   StationDepotLink,
   StationLayout,
@@ -27,6 +28,7 @@ import type {
 } from '../sim/types';
 import { LINES } from '../sim/data/lines';
 import { MAJOR_HUB_IDS, STATIONS } from '../sim/data/stations';
+import { formatSignalIndication } from '../sim/signaling';
 
 export interface InterlockingViewProps {
   stationId: string;
@@ -71,6 +73,40 @@ const SIGNAL_ASPECT_LABELS: Record<SignalAspect, string> = {
   Y: '注意',
   YG: '減速',
   G: '進行',
+};
+
+const ASPECT_FALLBACK_LIMIT_KMH: Record<SignalAspect, number> = {
+  G: 90,
+  YG: 75,
+  Y: 45,
+  YY: 25,
+  R: 0,
+};
+
+const SIGNAL_SYSTEM_ORDER: readonly SignalSystem[] = ['D-ATC', 'CS-ATC', 'ATS-P'];
+
+const SIGNAL_SYSTEM_BADGE_STYLES: Record<
+  SignalSystem,
+  { bg: string; border: string; text: string; title: string }
+> = {
+  'D-ATC': {
+    bg: '#0C2636',
+    border: '#0284C7',
+    text: '#38BDF8',
+    title: '保安装置: D-ATC (デジタルATC・車内速度指示)',
+  },
+  'CS-ATC': {
+    bg: '#0A291F',
+    border: '#059669',
+    text: '#34D399',
+    title: '保安装置: CS-ATC (車内信号式ATC・速度指示)',
+  },
+  'ATS-P': {
+    bg: '#1E242E',
+    border: '#475569',
+    text: '#CBD5E1',
+    title: '保安装置: ATS-P (自動列車停止装置・5現示色灯)',
+  },
 };
 
 const SIGNAL_KIND_LABELS: Record<StationSignalDef['kind'], string> = {
@@ -146,6 +182,26 @@ function getLineColor(lineId: LineId | undefined): string {
 function getDirectionLabel(lineId: LineId, direction: DirectionId): string {
   const line = LINES[lineId];
   return line?.directionLabels[direction] ?? direction;
+}
+
+function getStationSignalSystems(stationId: string, layout: StationLayout): SignalSystem[] {
+  const systems = new Set<SignalSystem>();
+  for (const line of Object.values(LINES)) {
+    if (line.stations.includes(stationId)) {
+      systems.add(line.signalSystem);
+    }
+  }
+  for (const plat of layout.platforms) {
+    for (const lineId of plat.lineIds) {
+      const sys = LINES[lineId]?.signalSystem;
+      if (sys) systems.add(sys);
+    }
+  }
+  for (const sig of layout.signals) {
+    const sys = LINES[sig.lineId]?.signalSystem;
+    if (sys) systems.add(sys);
+  }
+  return SIGNAL_SYSTEM_ORDER.filter((sys) => systems.has(sys));
 }
 
 function getContextBadges(stationId: string, layout: StationLayout): ContextBadge[] {
@@ -407,6 +463,7 @@ export function InterlockingView({
 
   // Compute layout-derived lookups and interlocking state directly on every render
   // so in-place simulation mutations (route locks, aspects, turnouts, holds) reflect immediately.
+  const platformById = new Map<string, PlatformTrack>();
   const platformByBlockId = new Map<string, PlatformTrack>();
   const signalById = new Map<string, StationSignalDef>();
   const routeById = new Map<string, InterlockingRouteDef>();
@@ -418,6 +475,7 @@ export function InterlockingView({
 
   if (layout) {
     for (const p of layout.platforms) {
+      platformById.set(p.id, p);
       platformByBlockId.set(p.blockId, p);
       if (p.lockedRouteId) {
         lockedBlockIds.add(p.blockId);
@@ -749,6 +807,7 @@ export function InterlockingView({
   const currentJunctionMode: JunctionPriorityMode = junctionPriority['hebikubo-jn'] ?? 'FIFO';
   const barH = computePlatformBarHeight(layout.platforms);
   const compactPlatforms = barH <= 15;
+  const signalSystems = getStationSignalSystems(stationId, layout);
   const contextBadges = getContextBadges(stationId, layout);
   const undergroundPlatforms = layout.platforms.filter((p) => p.isUnderground);
   const groundPlatforms = layout.platforms.filter((p) => p.isGroundTerminal);
@@ -1004,11 +1063,34 @@ export function InterlockingView({
               )}
             </div>
           )}
-          {contextBadges.length > 0 && (
+          {(signalSystems.length > 0 || contextBadges.length > 0) && (
             <div
               className="atos-il-context-badges"
               style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 4 }}
             >
+              {signalSystems.map((sys) => {
+                const style = SIGNAL_SYSTEM_BADGE_STYLES[sys];
+                return (
+                  <span
+                    key={`sigsys-${sys}`}
+                    className={`atos-il-ctx-badge atos-il-sig-sys-badge atos-il-sig-sys-badge--${sys.toLowerCase()}`}
+                    title={style.title}
+                    style={{
+                      fontSize: 10,
+                      fontWeight: 700,
+                      padding: '2px 6px',
+                      borderRadius: 3,
+                      backgroundColor: style.bg,
+                      border: `1px solid ${style.border}`,
+                      color: style.text,
+                      letterSpacing: '0.02em',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {sys}
+                  </span>
+                );
+              })}
               {contextBadges.map((badge) => {
                 const c = getBadgeColors(badge.tone);
                 return (
@@ -1854,7 +1936,21 @@ export function InterlockingView({
           <g className="atos-il-signals">
             {layout.signals.map((sig) => {
               const displayAspect: SignalAspect = sig.heldByDispatcher ? 'R' : sig.aspect;
-              const lampColor = SIGNAL_ASPECT_COLORS[displayAspect];
+              const linkedPlatform = sig.linkedPlatformId
+                ? platformById.get(sig.linkedPlatformId)
+                : undefined;
+              const linkedBlock = linkedPlatform ? blocks[linkedPlatform.blockId] : undefined;
+              const aspectFallback = ASPECT_FALLBACK_LIMIT_KMH[displayAspect];
+              const rawAtcLimitKmh =
+                displayAspect === 'R'
+                  ? 0
+                  : linkedBlock && linkedBlock.atcLimitKmh > 0
+                    ? displayAspect === 'G'
+                      ? linkedBlock.atcLimitKmh
+                      : Math.min(linkedBlock.atcLimitKmh, aspectFallback)
+                    : aspectFallback;
+              const indication = formatSignalIndication(sig.lineId, displayAspect, rawAtcLimitKmh);
+              const lampColor = indication.color;
               const isShunt = sig.kind === 'SHUNT';
               const isLockedSig = lockedState.lockedSignalIds.has(sig.id);
               const isHovered = hoveredSignalId === sig.id;
@@ -1870,7 +1966,7 @@ export function InterlockingView({
                   transform={`translate(${sig.x}, ${sig.y})`}
                   role="button"
                   tabIndex={0}
-                  aria-label={`${sig.label} 信号 ${SIGNAL_ASPECT_LABELS[displayAspect]}${
+                  aria-label={`${sig.label} 信号 ${indication.fullLabel}${
                     sig.heldByDispatcher ? ' 手動抑止中' : ''
                   }`}
                   onMouseEnter={() => setHoveredSignalId(sig.id)}
@@ -1904,7 +2000,9 @@ export function InterlockingView({
                   style={{ cursor: 'pointer' }}
                 >
                   <title>
-                    {`${sig.label} (${SIGNAL_KIND_LABELS[sig.kind]}) | 現示: ${displayAspect} ${SIGNAL_ASPECT_LABELS[displayAspect]}${
+                    {`${sig.label} (${SIGNAL_KIND_LABELS[sig.kind]}) | ${
+                      indication.isAtc ? '速度指示' : '現示'
+                    }: ${indication.fullLabel}${
                       sig.heldByDispatcher ? ' [手動抑止中]' : ''
                     } — クリックで抑止切替`}
                   </title>

@@ -132,6 +132,17 @@ export const INCIDENT_TYPE_LABEL: Record<IncidentType, string> = {
   OVERHEAD_WIRE: '架線支障',
 };
 
+/** 運転再開前に現場安全確認完了が必須となる障害種別か判定する */
+export function requiresClearance(type: IncidentType): boolean {
+  return (
+    type === 'HUMAN_ACCIDENT' ||
+    type === 'TRESPASS' ||
+    type === 'OVERHEAD_WIRE' ||
+    type === 'VEHICLE_FAULT' ||
+    type === 'MEDICAL_EMERGENCY'
+  );
+}
+
 interface PendingScriptedIncident {
   def: ScriptedIncidentDef;
   triggerAtSec: number;
@@ -660,6 +671,8 @@ export class IncidentManager {
 
     const matchedTrain = this.findAffectedTrain(spec.type, spec.lineId, spec.stationId, blockIds, trainsById);
 
+    const needsClearance = requiresClearance(spec.type);
+
     const incident: IncidentState = {
       id,
       type: spec.type,
@@ -679,6 +692,8 @@ export class IncidentManager {
       resolved: false,
       active: true,
       protectionRadioActive: activatesProtectionRadio,
+      requiresSafetyClearance: needsClearance,
+      safetyCleared: !needsClearance,
     };
 
     // --- 閉塞・信号・TSR の物理反映 ---
@@ -835,6 +850,7 @@ export class IncidentManager {
     inc.resolved = true;
     inc.active = false;
     inc.remainingSec = 0;
+    inc.safetyCleared = true;
     inc.protectionRadioActive = false;
     this.resolvedCount += 1;
 
@@ -913,6 +929,16 @@ export class IncidentManager {
         }
         this.baselineBlockTsr.delete(bid);
       }
+    }
+
+    if (!manualReason && inc.requiresSafetyClearance) {
+      callbacks.addLog(
+        inc.type === 'VEHICLE_FAULT' ? 'CONDUCTOR' : 'STATION',
+        inc.lineId,
+        inc.stationId,
+        null,
+        `【安全確認完了】${inc.title} の現場支障なしを確認しました。25km/h安全確認運転で再開可能です。`,
+      );
     }
 
     const reasonText = manualReason ? `（${manualReason}）` : '';
@@ -1035,7 +1061,10 @@ export class IncidentManager {
       inc.remainingSec = Math.max(0, inc.remainingSec - dtSec);
 
       const elapsed = simTimeSec - inc.startedAtSec;
-      if (inc.protectionRadioActive && elapsed >= PROTECTION_RADIO_DURATION_SEC) {
+      if (
+        inc.protectionRadioActive &&
+        (inc.safetyCleared || elapsed >= PROTECTION_RADIO_DURATION_SEC)
+      ) {
         inc.protectionRadioActive = false;
       }
 

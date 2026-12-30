@@ -11,6 +11,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
+import { formatSignalIndication } from '../sim/signaling';
 import type {
   BlockSection,
   LineId,
@@ -125,13 +126,39 @@ function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
 }
 
+function formatDurationMmSs(sec: number): string {
+  const total = Math.max(0, Math.floor(sec));
+  const mm = Math.floor(total / 60);
+  const ss = total % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
+function isUnconfirmedSafetyIncident(inc: {
+  active: boolean;
+  resolved: boolean;
+  requiresSafetyClearance?: boolean;
+  safetyCleared?: boolean;
+  protectionRadioActive?: boolean;
+}): boolean {
+  if (!inc.active || inc.resolved) return false;
+  return Boolean(
+    (inc.requiresSafetyClearance && !inc.safetyCleared) || inc.protectionRadioActive,
+  );
+}
+
 interface TooltipDescriptor {
   kind: 'TRAIN' | 'STATION' | 'SECTION';
   lineColor: string;
   badge: string;
   title: string;
   subtitle?: string;
-  rows: Array<{ label: string; value: string; tone?: 'normal' | 'warn' | 'danger' | 'ok' }>;
+  rows: Array<{
+    label: string;
+    value: string;
+    tone?: 'normal' | 'warn' | 'danger' | 'ok';
+    amberRow?: boolean;
+  }>;
+  safetyDangerWarning?: string;
   warning?: string;
   missionWarning?: string;
   missionStatus?: 'ACTIVE' | 'MANUAL_TRACKING';
@@ -161,6 +188,49 @@ function buildTooltipDescriptor(
     const inc = frame.incidents.find(
       (i) => i.active && !i.resolved && i.trainId === tr.id,
     );
+    const sigInd = formatSignalIndication(tr.lineId, tr.aspect, tr.atcLimitKmh);
+    const stoppedSec = tr.betweenStationStoppedSec ?? 0;
+
+    const rows: TooltipDescriptor['rows'] = [
+      {
+        label: '状態',
+        value: formatTrainStateJa(tr),
+        tone:
+          tr.state === 'FAULTED'
+            ? 'danger'
+            : tr.state === 'HELD' || tr.heldByDispatcher || tr.state === 'WAITING_SIGNAL'
+              ? 'warn'
+              : 'ok',
+      },
+      {
+        label: '速度 / 現示',
+        value: `${Math.round(tr.speedKmh)} km/h · ${sigInd.fullLabel}`,
+        tone:
+          tr.aspect === 'R' || sigInd.speedKmh === 0
+            ? 'danger'
+            : tr.aspect === 'YY' || tr.aspect === 'Y' || (sigInd.isAtc && sigInd.speedKmh < 75)
+              ? 'warn'
+              : 'normal',
+      },
+      {
+        label: '遅延',
+        value: delayStr,
+        tone: delayMin >= 5 ? 'danger' : delayMin >= 1 ? 'warn' : 'ok',
+      },
+      {
+        label: '現在/次駅',
+        value: curStName ? `${curStName}停車${nextStName ? ` → ${nextStName}` : ''}` : `次駅 ${nextStName ?? '—'}`,
+      },
+    ];
+
+    if (stoppedSec >= 60) {
+      rows.push({
+        label: '駅間停車',
+        value: formatDurationMmSs(stoppedSec),
+        tone: 'warn',
+        amberRow: true,
+      });
+    }
 
     return {
       kind: 'TRAIN',
@@ -168,32 +238,7 @@ function buildTooltipDescriptor(
       badge: `${tr.lineId} ${tr.trainNumber}`,
       title: `${formatTrainTypeJa(tr.trainType)} ${tr.destinationName}行`,
       subtitle: `${tr.originName}発 / ${tr.carCount}両編成`,
-      rows: [
-        {
-          label: '状態',
-          value: formatTrainStateJa(tr),
-          tone:
-            tr.state === 'FAULTED'
-              ? 'danger'
-              : tr.state === 'HELD' || tr.heldByDispatcher || tr.state === 'WAITING_SIGNAL'
-                ? 'warn'
-                : 'ok',
-        },
-        {
-          label: '速度 / 現示',
-          value: `${Math.round(tr.speedKmh)} km/h · ${ASPECT_LABELS[tr.aspect]}`,
-          tone: tr.aspect === 'R' ? 'danger' : tr.aspect === 'YY' || tr.aspect === 'Y' ? 'warn' : 'normal',
-        },
-        {
-          label: '遅延',
-          value: delayStr,
-          tone: delayMin >= 5 ? 'danger' : delayMin >= 1 ? 'warn' : 'ok',
-        },
-        {
-          label: '現在/次駅',
-          value: curStName ? `${curStName}停車${nextStName ? ` → ${nextStName}` : ''}` : `次駅 ${nextStName ?? '—'}`,
-        },
-      ],
+      rows,
       warning: inc ? inc.title : tr.cautionMode25 ? '25km/h注意運転中' : undefined,
     };
   }
@@ -204,9 +249,11 @@ function buildTooltipDescriptor(
     const lineIds = Object.keys(st.numbers) as LineId[];
     const primaryColor = lineIds.length > 0 ? LINES[lineIds[0]]?.color ?? '#64748B' : '#F2C94C';
     const isHeld = Boolean(frame.stationHeld[st.id]);
-    const inc = frame.incidents.find(
+    const stationIncs = frame.incidents.filter(
       (i) => i.active && !i.resolved && (i.stationId === st.id || i.toStationId === st.id),
     );
+    const inc = stationIncs.find(isUnconfirmedSafetyIncident) ?? stationIncs[0];
+    const hasSafetyLock = stationIncs.some(isUnconfirmedSafetyIncident);
     const activeMission = frame.activeMissions?.find(
       (m) =>
         m.stationId === st.id &&
@@ -271,6 +318,9 @@ function buildTooltipDescriptor(
       title: st.nameJa,
       subtitle: st.nameEn + (st.isMajorHub ? ' · 主要連動拠点' : ''),
       rows,
+      safetyDangerWarning: hasSafetyLock
+        ? '⛔ 現場確認中・再開厳禁（強行再開で即業務停止）'
+        : undefined,
       warning: inc ? inc.title : undefined,
       missionWarning: activeMission ? activeMission.title : undefined,
       missionStatus:
@@ -298,13 +348,18 @@ function buildTooltipDescriptor(
   }, null);
   const occCount = segBlocks.reduce((acc, b) => acc + b.occupiedByTrainIds.length, 0);
   const aspect = worstAspect(segBlocks);
-  const inc = frame.incidents.find(
+  const segBlockIds = new Set(segBlocks.map((b) => b.id));
+  const sectionIncs = frame.incidents.filter(
     (i) =>
       i.active &&
       !i.resolved &&
-      ((i.stationId === hit.fromStationId && i.toStationId === hit.toStationId) ||
-        (i.stationId === hit.toStationId && i.toStationId === hit.fromStationId)),
+      ((((i.stationId === hit.fromStationId && i.toStationId === hit.toStationId) ||
+        (i.stationId === hit.toStationId && i.toStationId === hit.fromStationId)) &&
+        (i.lineId === null || i.lineId === hit.lineId)) ||
+        i.blockIds.some((bid) => segBlockIds.has(bid))),
   );
+  const inc = sectionIncs.find(isUnconfirmedSafetyIncident) ?? sectionIncs[0];
+  const hasSafetyLock = sectionIncs.some(isUnconfirmedSafetyIncident);
 
   return {
     kind: 'SECTION',
@@ -328,6 +383,9 @@ function buildTooltipDescriptor(
         tone: minTsr !== null ? 'warn' : 'normal',
       },
     ],
+    safetyDangerWarning: hasSafetyLock
+      ? '⛔ 現場確認中・再開厳禁（強行再開で即業務停止）'
+      : undefined,
     warning: inc
       ? inc.title
       : signalFailed
@@ -420,8 +478,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!el) return;
     const vw = viewportRef.current.w;
     const vh = viewportRef.current.h;
-    const estW = 266;
-    const estH = 196;
+    const estW = 296;
+    const estH = 228;
     const left = sx + 16 + estW > vw - 8 ? Math.max(8, sx - estW - 14) : sx + 16;
     const top = sy + 14 + estH > vh - 8 ? Math.max(8, vh - estH - 8) : sy + 14;
     el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
@@ -1236,7 +1294,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             position: 'absolute',
             top: 0,
             left: 0,
-            width: 262,
+            width: 292,
             padding: '8px 10px',
             borderRadius: 6,
             backgroundColor: 'rgba(13, 19, 27, 0.96)',
@@ -1308,7 +1366,9 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                       fontSize: 10.5,
                     }}
                   >
-                    <span style={{ color: '#8FA3B8' }}>{row.label}</span>
+                    <span style={{ color: row.amberRow ? '#FCD34D' : '#8FA3B8', fontWeight: row.amberRow ? 700 : 400 }}>
+                      {row.label}
+                    </span>
                     <span
                       style={{
                         fontWeight: 600,
@@ -1346,6 +1406,24 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   }}
                 >
                   {tooltip.missionStatus === 'MANUAL_TRACKING' ? '追跡' : '要請'}: {tooltip.missionWarning}
+                </div>
+              )}
+              {tooltip.safetyDangerWarning && (
+                <div
+                  className="atos-map-tooltip-warning atos-map-tooltip-safety-lock"
+                  style={{
+                    marginTop: 6,
+                    padding: '4px 7px',
+                    borderRadius: 3,
+                    backgroundColor: '#580B0E',
+                    border: '1.5px solid #EF4444',
+                    color: '#FEE2E2',
+                    fontSize: 10,
+                    fontWeight: 800,
+                    lineHeight: 1.35,
+                  }}
+                >
+                  {tooltip.safetyDangerWarning}
                 </div>
               )}
               {tooltip.warning && (

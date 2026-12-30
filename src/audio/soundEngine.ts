@@ -1,7 +1,7 @@
 /**
  * TOKYO ATOS-23 — Procedural Web Audio Synthesizer (src/audio/soundEngine.ts)
  *
- * Synthesizes all 8 ATOS control-room AudioEvents via Web Audio API with
+ * Synthesizes all ATOS control-room AudioEvents via Web Audio API with
  * zero external audio files. Lazy AudioContext creation/unlock on first gesture.
  */
 
@@ -28,6 +28,10 @@ const EVENT_CATEGORY: Record<AudioEvent, SoundCategory> = {
   MISSION_ALERT: 'atos',
   MISSION_CLEAR: 'atos',
   MISSION_FAIL: 'alarms',
+  RADIO_SQUELCH_IN: 'atos',
+  RADIO_SQUELCH_OUT: 'atos',
+  MISSION_URGENT_PULSE: 'alarms',
+  FATAL_ACCIDENT: 'alarms',
 };
 
 const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
@@ -43,7 +47,13 @@ const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
   MISSION_ALERT: 500,
   MISSION_CLEAR: 350,
   MISSION_FAIL: 450,
+  RADIO_SQUELCH_IN: 120,
+  RADIO_SQUELCH_OUT: 120,
+  MISSION_URGENT_PULSE: 850,
+  FATAL_ACCIDENT: 1200,
 };
+
+const MISSION_CLEAR_COMBO_PITCH = [1, 1.06, 1.12, 1.19, 1.26] as const;
 
 function clamp01(value: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -96,7 +106,7 @@ export class AtosSoundEngine {
     if (this.noiseBuffer && this.noiseBuffer.sampleRate === ctx.sampleRate) {
       return this.noiseBuffer;
     }
-    const len = Math.floor(ctx.sampleRate * 0.12);
+    const len = Math.floor(ctx.sampleRate * 0.16);
     const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
     const data = buffer.getChannelData(0);
     for (let i = 0; i < len; i += 1) {
@@ -137,7 +147,7 @@ export class AtosSoundEngine {
     };
   }
 
-  play(event: AudioEvent): void {
+  play(event: AudioEvent, options?: { combo?: number }): void {
     if (this.muted || this.volume <= 0.001) return;
     const category = EVENT_CATEGORY[event];
     if (!this.categories[category]) return;
@@ -181,13 +191,25 @@ export class AtosSoundEngine {
         this.playMissionAlert(ctx, this.masterGain, t0);
         break;
       case 'MISSION_CLEAR':
-        this.playMissionClear(ctx, this.masterGain, t0);
+        this.playMissionClear(ctx, this.masterGain, t0, options?.combo ?? 0);
         break;
       case 'MISSION_FAIL':
         this.playMissionFail(ctx, this.masterGain, t0);
         break;
       case 'CROWD_WARNING':
         this.playCrowdWarning(ctx, this.masterGain, t0);
+        break;
+      case 'RADIO_SQUELCH_IN':
+        this.playRadioSquelchIn(ctx, this.masterGain, t0);
+        break;
+      case 'RADIO_SQUELCH_OUT':
+        this.playRadioSquelchOut(ctx, this.masterGain, t0);
+        break;
+      case 'MISSION_URGENT_PULSE':
+        this.playMissionUrgentPulse(ctx, this.masterGain, t0);
+        break;
+      case 'FATAL_ACCIDENT':
+        this.playFatalAccident(ctx, this.masterGain, t0);
         break;
     }
   }
@@ -229,19 +251,50 @@ export class AtosSoundEngine {
     }
   }
 
-  /** Authentic urgent JR protection radio beacon tone (pulsed ~2.2kHz/1.7kHz sweep) */
+  /** Punchy VHF squelch burst + urgent alternating JR protection radio beacon tones */
   private playProtectionRadio(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleFilteredNoise(ctx, dest, t0, 0.065, 1950, 1.4, 0.14);
+
     const filter = ctx.createBiquadFilter();
     filter.type = 'bandpass';
     filter.frequency.setValueAtTime(1950, t0);
     filter.Q.setValueAtTime(2.5, t0);
     filter.connect(dest);
 
+    const beaconStart = t0 + 0.055;
     for (let i = 0; i < 5; i += 1) {
-      const base = t0 + i * 0.19;
-      this.scheduleTone(ctx, filter, 2150, 'sawtooth', base, 0.085, 0.24, 0.004, 0.015);
-      this.scheduleTone(ctx, filter, 1520, 'square', base + 0.09, 0.075, 0.18, 0.004, 0.015);
+      const base = beaconStart + i * 0.19;
+      this.scheduleTone(ctx, filter, 2150, 'sawtooth', base, 0.085, 0.25, 0.004, 0.015);
+      this.scheduleTone(ctx, filter, 1520, 'square', base + 0.09, 0.075, 0.19, 0.004, 0.015);
     }
+  }
+
+  private scheduleFilteredNoise(
+    ctx: AudioContext,
+    dest: AudioNode,
+    startTime: number,
+    durationSec: number,
+    centerFreqHz: number,
+    q: number,
+    peakGain: number,
+  ): void {
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.getNoiseBuffer(ctx);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(centerFreqHz, startTime);
+    bp.Q.setValueAtTime(q, startTime);
+
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.0001, startTime);
+    ng.gain.linearRampToValueAtTime(peakGain, startTime + Math.min(0.008, durationSec * 0.25));
+    ng.gain.exponentialRampToValueAtTime(0.0001, startTime + durationSec);
+
+    noise.connect(bp);
+    bp.connect(ng);
+    ng.connect(dest);
+    noise.start(startTime);
+    noise.stop(startTime + durationSec + 0.01);
   }
 
   /** Repeating amber wind warning tone */
@@ -309,11 +362,22 @@ export class AtosSoundEngine {
     this.scheduleTone(ctx, dest, 1174.66, 'sine', t0 + 0.24, 0.24, 0.14, 0.008, 0.12);
   }
 
-  /** Bright JR-style mission cleared chord arpeggio (F5 - A5 - C6 - F6) */
-  private playMissionClear(ctx: AudioContext, dest: AudioNode, t0: number): void {
-    const notes = [698.46, 880, 1046.5, 1396.91];
-    notes.forEach((freq, idx) => {
-      this.scheduleTone(ctx, dest, freq, 'sine', t0 + idx * 0.075, 0.28, 0.14, 0.008, 0.14);
+  /** Bright JR-style mission cleared chord arpeggio scaled by active combo */
+  private playMissionClear(ctx: AudioContext, dest: AudioNode, t0: number, combo: number): void {
+    const safeCombo = Number.isFinite(combo) ? Math.max(0, Math.floor(combo)) : 0;
+    const pitchIdx = Math.max(
+      0,
+      Math.min(MISSION_CLEAR_COMBO_PITCH.length - 1, safeCombo - 1),
+    );
+    const pitchMult = MISSION_CLEAR_COMBO_PITCH[pitchIdx];
+    const baseNotes = [698.46, 880, 1046.5, 1396.91];
+    baseNotes.forEach((freq, idx) => {
+      const scaled = freq * pitchMult;
+      const start = t0 + idx * 0.072;
+      this.scheduleTone(ctx, dest, scaled, 'sine', start, 0.29, 0.14, 0.008, 0.14);
+      if (safeCombo >= 3) {
+        this.scheduleTone(ctx, dest, scaled * 1.5, 'triangle', start + 0.01, 0.22, 0.065, 0.008, 0.11);
+      }
     });
   }
 
@@ -330,5 +394,49 @@ export class AtosSoundEngine {
       this.scheduleTone(ctx, dest, 740, 'triangle', base, 0.11, 0.18, 0.006, 0.035);
       this.scheduleTone(ctx, dest, 587.33, 'sine', base + 0.06, 0.12, 0.12, 0.006, 0.04);
     }
+  }
+
+  /** Radio squelch open: 75ms bandpass white noise + subtle 1650Hz carrier pop */
+  private playRadioSquelchIn(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleFilteredNoise(ctx, dest, t0, 0.075, 1850, 2.0, 0.095);
+    this.scheduleTone(ctx, dest, 1650, 'sine', t0 + 0.042, 0.032, 0.075, 0.003, 0.014);
+  }
+
+  /** Radio squelch close: short 55ms filtered white noise tail */
+  private playRadioSquelchOut(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleFilteredNoise(ctx, dest, t0, 0.055, 1600, 1.7, 0.08);
+  }
+
+  /** Subtle low-mid double pulse for urgent mission countdowns (320Hz / 240Hz) */
+  private playMissionUrgentPulse(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 320, 'triangle', t0, 0.095, 0.14, 0.008, 0.035);
+    this.scheduleTone(ctx, dest, 240, 'triangle', t0 + 0.14, 0.13, 0.13, 0.008, 0.045);
+  }
+
+  /** Deep emergency horn + descending dissonant alarm for fatal safety violations */
+  private playFatalAccident(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(920, t0);
+    lp.Q.setValueAtTime(1.2, t0);
+    lp.connect(dest);
+
+    // Heavy dual-tone emergency horn (minor second / tritone tension)
+    this.scheduleTone(ctx, lp, 130.81, 'sawtooth', t0, 0.92, 0.24, 0.018, 0.18);
+    this.scheduleTone(ctx, lp, 185.0, 'sawtooth', t0, 0.92, 0.16, 0.02, 0.18);
+    this.scheduleTone(ctx, lp, 123.47, 'square', t0, 0.88, 0.14, 0.02, 0.16);
+
+    // Descending dissonant control-room klaxon
+    const alarmPairs: Array<[number, number]> = [
+      [880, 932.33],
+      [659.25, 622.25],
+      [466.16, 440],
+      [311.13, 293.66],
+    ];
+    alarmPairs.forEach(([hi, lo], idx) => {
+      const start = t0 + idx * 0.2;
+      this.scheduleTone(ctx, dest, hi, 'sawtooth', start, 0.18, 0.13, 0.008, 0.03);
+      this.scheduleTone(ctx, dest, lo, 'square', start + 0.02, 0.18, 0.09, 0.008, 0.03);
+    });
   }
 }

@@ -21,16 +21,17 @@ import {
   setJunctionPriority,
   toggleSignalHold,
 } from '../sim/interlocking';
-import { occupyBlockExclusive } from '../sim/physics';
+import { occupyBlockExclusive, stepTrainPhysics } from '../sim/physics';
 import {
   aspectToSpeedLimitKmh,
   ATC_NOTCHES,
   canEnterBlock,
   computeAtcLimitKmh,
   evaluateAllBlockSignals,
+  formatSignalIndication,
   getTrainEffectiveSignal,
 } from '../sim/signaling';
-import type { BlockSection, TrackNetwork, TrainState } from '../sim/types';
+import type { BlockSection, LineId, TrackNetwork, TrainState } from '../sim/types';
 
 function makeDummyTrain(overrides: Partial<TrainState> & { id: string }): TrainState {
   return {
@@ -514,5 +515,198 @@ describe('Electronic Interlocking & PRC', () => {
     blk.suspended = true;
     expect(occupyBlockExclusive(blk, 'T3')).toBe(false);
     expect(blk.occupiedByTrainIds).toEqual([]);
+  });
+});
+
+describe('Upgrade v4: Signal Indication Formatting & Between-Station Stop Timer', () => {
+  it('formats D-ATC (JY, JK) and CS-ATC (JL) indications with notch snapping, R -> 00 停, NaN guard, and colors', () => {
+    const atcLines: Array<{ lineId: LineId; system: 'D-ATC' | 'CS-ATC' }> = [
+      { lineId: 'JY', system: 'D-ATC' },
+      { lineId: 'JK', system: 'D-ATC' },
+      { lineId: 'JL', system: 'CS-ATC' },
+    ];
+
+    for (const { lineId, system } of atcLines) {
+      // R always forces 00 / 00 停 / red regardless of limit
+      const red = formatSignalIndication(lineId, 'R', 90);
+      expect(red).toEqual({
+        system,
+        isAtc: true,
+        code: '00',
+        shortLabel: '00 停',
+        fullLabel: `${system} 00 (停止)`,
+        color: '#EF4444',
+        speedKmh: 0,
+      });
+
+      // Notch snapping (e.g. 74 -> 60) and boundary mapping + colors
+      const cases: Array<{ limit: number; expectedNotch: number; expectedColor: string; expectedCode: string; expectedShort: string }> = [
+        { limit: 74, expectedNotch: 60, expectedColor: '#A3E635', expectedCode: '60', expectedShort: '60' },
+        { limit: 90, expectedNotch: 90, expectedColor: '#22C55E', expectedCode: '90', expectedShort: '90' },
+        { limit: 120, expectedNotch: 90, expectedColor: '#22C55E', expectedCode: '90', expectedShort: '90' },
+        { limit: 75, expectedNotch: 75, expectedColor: '#A3E635', expectedCode: '75', expectedShort: '75' },
+        { limit: 59, expectedNotch: 45, expectedColor: '#FACC15', expectedCode: '45', expectedShort: '45' },
+        { limit: 45, expectedNotch: 45, expectedColor: '#FACC15', expectedCode: '45', expectedShort: '45' },
+        { limit: 44, expectedNotch: 25, expectedColor: '#F97316', expectedCode: '25', expectedShort: '25' },
+        { limit: 24, expectedNotch: 15, expectedColor: '#F97316', expectedCode: '15', expectedShort: '15' },
+        { limit: 14, expectedNotch: 0, expectedColor: '#EF4444', expectedCode: '00', expectedShort: '00 停' },
+      ];
+      for (const tc of cases) {
+        const ind = formatSignalIndication(lineId, 'G', tc.limit);
+        expect(ind.system).toBe(system);
+        expect(ind.isAtc).toBe(true);
+        expect(ind.speedKmh).toBe(tc.expectedNotch);
+        expect(ind.code).toBe(tc.expectedCode);
+        expect(ind.shortLabel).toBe(tc.expectedShort);
+        expect(ind.color).toBe(tc.expectedColor);
+        expect(ind.fullLabel).toBe(
+          `${system} ${tc.expectedCode} (${tc.expectedNotch === 0 ? '停止' : `${tc.expectedNotch}km/h`})`,
+        );
+      }
+
+      // NaN / non-finite / negative safety guards
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -30, 0]) {
+        const guarded = formatSignalIndication(lineId, 'G', bad);
+        expect(guarded.code).toBe('00');
+        expect(guarded.shortLabel).toBe('00 停');
+        expect(guarded.speedKmh).toBe(0);
+        expect(guarded.color).toBe('#EF4444');
+        expect(Number.isFinite(guarded.speedKmh)).toBe(true);
+      }
+    }
+  });
+
+  it('formats ATS-P lines (JC, JO, JT, JB, JJ, JA, JS, JE) with 5 color-light aspects, Japanese labels, and NaN guard', () => {
+    const atsLines: LineId[] = ['JC', 'JO', 'JT', 'JB', 'JJ', 'JA', 'JS', 'JE'];
+    const aspectExpectations = [
+      { aspect: 'G' as const, label: '進行', color: '#22C55E', limit: 110, speed: 110 },
+      { aspect: 'YG' as const, label: '減速', color: '#A3E635', limit: 75, speed: 75 },
+      { aspect: 'Y' as const, label: '注意', color: '#FACC15', limit: 45, speed: 45 },
+      { aspect: 'YY' as const, label: '警戒', color: '#F97316', limit: 25, speed: 25 },
+      { aspect: 'R' as const, label: '停止', color: '#EF4444', limit: 90, speed: 0 },
+    ];
+
+    for (const lineId of atsLines) {
+      for (const exp of aspectExpectations) {
+        const ind = formatSignalIndication(lineId, exp.aspect, exp.limit);
+        expect(ind).toEqual({
+          system: 'ATS-P',
+          isAtc: false,
+          code: exp.aspect,
+          shortLabel: exp.aspect,
+          fullLabel: `ATS-P ${exp.aspect} (${exp.label})`,
+          color: exp.color,
+          speedKmh: exp.speed,
+        });
+      }
+
+      // NaN / negative guards
+      const nanInd = formatSignalIndication(lineId, 'Y', Number.NaN);
+      expect(nanInd.system).toBe('ATS-P');
+      expect(nanInd.isAtc).toBe(false);
+      expect(nanInd.code).toBe('Y');
+      expect(nanInd.color).toBe('#FACC15');
+      expect(nanInd.speedKmh).toBe(0);
+
+      const negInd = formatSignalIndication(lineId, 'YG', -15);
+      expect(negInd.speedKmh).toBe(0);
+    }
+  });
+
+  it('accumulates betweenStationStoppedSec while WAITING_SIGNAL/HELD between stations and resets at >= 5 km/h or platform arrival', () => {
+    const net = buildTrackNetwork();
+    const segBlocks = getSegmentBlocks(net, 'JY', 'osaki', 'gotanda', 'CW');
+    expect(segBlocks.length).toBeGreaterThanOrEqual(1);
+    const blk = segBlocks[0];
+    const nextSegOrPlatId =
+      segBlocks.length > 1
+        ? segBlocks[1].id
+        : net.stationLayouts['gotanda'].platforms.find(
+            (p) => p.lineIds.includes('JY') && p.directions.includes('CW'),
+          )!.blockId;
+    const blockerBlk = net.blocks[nextSegOrPlatId];
+
+    // 1) Accumulate under WAITING_SIGNAL at block end while next block is occupied
+    blockerBlk.occupiedByTrainIds = ['BLOCKER'];
+    const blocker = makeDummyTrain({
+      id: 'BLOCKER',
+      lineId: 'JY',
+      direction: 'CW',
+      currentBlockId: blockerBlk.id,
+      occupiedBlockIds: [blockerBlk.id],
+      state: 'HELD',
+    });
+
+    const train = makeDummyTrain({
+      id: 'JY_WAIT',
+      lineId: 'JY',
+      direction: 'CW',
+      maxSpeedKmh: 90,
+      lengthM: 220,
+      routeStations: ['osaki', 'gotanda', 'meguro'],
+      routeStationIndex: 0,
+      stops: [
+        { stationId: 'osaki', arrivalOffsetSec: 0, departureOffsetSec: 0, dwellSec: 0 },
+        { stationId: 'gotanda', arrivalOffsetSec: 90, departureOffsetSec: 115, dwellSec: 25 },
+        { stationId: 'meguro', arrivalOffsetSec: 210, departureOffsetSec: 235, dwellSec: 25 },
+      ],
+      currentBlockId: blk.id,
+      blockProgressM: blk.lengthM,
+      occupiedBlockIds: [blk.id],
+      speedKmh: 0,
+      state: 'WAITING_SIGNAL',
+      betweenStationStoppedSec: 0,
+    });
+    blk.occupiedByTrainIds = [train.id];
+    const trains = { [train.id]: train, [blocker.id]: blocker };
+    evaluateAllBlockSignals(net, trains, {});
+
+    for (let i = 0; i < 40; i += 1) {
+      stepTrainPhysics(train, 0.5, 28800 + i * 0.5, net, trains, {});
+    }
+    expect(train.state).toBe('WAITING_SIGNAL');
+    expect(train.betweenStationStoppedSec).toBeCloseTo(20, 4);
+
+    // 2) Accumulate further under HELD mid-block
+    train.state = 'HELD';
+    train.heldByDispatcher = true;
+    train.blockProgressM = Math.max(0, blk.lengthM * 0.4);
+    for (let i = 0; i < 10; i += 1) {
+      stepTrainPhysics(train, 1.0, 28820 + i, net, trains, {});
+    }
+    expect(train.betweenStationStoppedSec).toBeCloseTo(30, 4);
+
+    // 3) Clear obstruction and release hold -> accelerating to >= 5 km/h resets timer to 0
+    blockerBlk.occupiedByTrainIds = [];
+    delete trains[blocker.id];
+    train.heldByDispatcher = false;
+    train.state = 'RUNNING';
+    evaluateAllBlockSignals(net, trains, {});
+
+    for (let i = 0; i < 20 && train.speedKmh < 5; i += 1) {
+      stepTrainPhysics(train, 0.5, 28830 + i * 0.5, net, trains, {});
+    }
+    expect(train.speedKmh).toBeGreaterThanOrEqual(5);
+    expect(train.betweenStationStoppedSec).toBe(0);
+
+    // 4) Reaching a platform resets betweenStationStoppedSec to 0
+    const gotandaPlat = net.stationLayouts['gotanda'].platforms.find(
+      (p) => p.lineIds.includes('JY') && p.directions.includes('CW'),
+    )!;
+    const platBlk = net.blocks[gotandaPlat.blockId];
+    blk.occupiedByTrainIds = [];
+    platBlk.occupiedByTrainIds = [train.id];
+    gotandaPlat.occupiedByTrainId = train.id;
+    train.currentBlockId = platBlk.id;
+    train.occupiedBlockIds = [platBlk.id];
+    train.blockProgressM = Math.min(platBlk.lengthM, Math.max(platBlk.lengthM * 0.65, train.lengthM));
+    train.speedKmh = 2;
+    train.state = 'RUNNING';
+    train.betweenStationStoppedSec = 155;
+
+    stepTrainPhysics(train, 0.5, 28850, net, trains, {});
+    expect(train.state).toBe('STOPPED_STATION');
+    expect(train.currentStationId).toBe('gotanda');
+    expect(train.betweenStationStoppedSec).toBe(0);
   });
 });

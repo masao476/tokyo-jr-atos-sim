@@ -960,8 +960,11 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function getIncidentTypeShortLabel(inc: IncidentState): string {
-  if (inc.protectionRadioActive) return '保護無線';
+function getIncidentTypeShortLabel(
+  inc: IncidentState,
+  includeProtectionRadio = true,
+): string {
+  if (includeProtectionRadio && inc.protectionRadioActive) return '防護無線';
   switch (inc.type) {
     case 'MEDICAL_EMERGENCY':
       return '急病人';
@@ -1678,6 +1681,31 @@ function drawTinyBadge(
   ctx.lineWidth = 1.1;
   ctx.stroke();
   ctx.fillStyle = fg;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, cx, cy + 0.5);
+  ctx.restore();
+}
+
+function drawSafetyWarningBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  text: string,
+  pulse: number,
+): void {
+  ctx.save();
+  ctx.font = '800 9.5px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+  const tw = ctx.measureText(text).width;
+  const w = tw + 10;
+  const h = 15.5;
+  drawRoundedRect(ctx, cx - w * 0.5, cy - h * 0.5, w, h, 3);
+  ctx.fillStyle = 'rgba(88, 11, 14, 0.96)';
+  ctx.fill();
+  ctx.strokeStyle = `rgba(239, 68, 68, ${(0.72 + pulse * 0.28).toFixed(3)})`;
+  ctx.lineWidth = 1.45;
+  ctx.stroke();
+  ctx.fillStyle = '#FEE2E2';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText(text, cx, cy + 0.5);
@@ -2436,12 +2464,13 @@ function renderIncidents(
     }
     if (x === null || y === null) continue;
 
-    const isCrit = inc.severity === 'CRITICAL' || inc.severity === 'HIGH';
+    const needsSafetyClearance = Boolean(inc.requiresSafetyClearance && !inc.safetyCleared);
+    const isCrit = needsSafetyClearance || inc.severity === 'CRITICAL' || inc.severity === 'HIGH';
     const baseColor = isCrit ? '#EF4444' : '#F59E0B';
     const r = 10 + pulse * 5;
 
     ctx.save();
-    ctx.globalAlpha = isDimmed ? 0.3 : 1.0;
+    ctx.globalAlpha = isDimmed ? (needsSafetyClearance ? 0.68 : 0.3) : 1.0;
 
     // Expanding diamond pulse ring
     ctx.save();
@@ -2470,7 +2499,7 @@ function renderIncidents(
     ctx.fillText('!', x, y + 0.5);
 
     // Short Japanese incident badge above
-    const label = getIncidentTypeShortLabel(inc);
+    const label = getIncidentTypeShortLabel(inc, !needsSafetyClearance);
     drawTinyBadge(
       ctx,
       x,
@@ -2480,6 +2509,12 @@ function renderIncidents(
       baseColor,
       isCrit ? '#FECACA' : '#FDE68A',
     );
+
+    // Fatal-hazard crimson sub-tag beneath diamond while site safety confirmation is pending
+    if (needsSafetyClearance) {
+      const subLabel = inc.protectionRadioActive ? '防護無線' : '確認中・再開厳禁';
+      drawSafetyWarningBadge(ctx, x, y + 23, subLabel, pulse);
+    }
     ctx.restore();
   }
 }

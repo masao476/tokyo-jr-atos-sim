@@ -171,6 +171,29 @@ function getChoiceDepotStatuses(
 const FONT_MONO =
   '"SFMono-Regular", Consolas, "Liberation Mono", "DejaVu Sans Mono", ui-monospace, monospace';
 
+const MISSION_URGENT_STYLES = `
+@keyframes atos-mission-urgent-pulse {
+  0%, 100% {
+    border-color: #EF4444;
+    box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.36), 0 6px 18px rgba(0, 0, 0, 0.54);
+  }
+  50% {
+    border-color: #8F262E;
+    box-shadow: 0 0 0 0 rgba(239, 68, 68, 0), 0 6px 18px rgba(0, 0, 0, 0.52);
+  }
+}
+
+.atos-mission-card.atos-mission-card--urgent {
+  animation: atos-mission-urgent-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .atos-mission-card.atos-mission-card--urgent {
+    animation: none;
+  }
+}
+`;
+
 export const MissionOverlay: React.FC<MissionOverlayProps> = ({
   missions,
   assistantAdvice,
@@ -231,10 +254,12 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
         overflow: 'hidden',
       }}
     >
+      <style>{MISSION_URGENT_STYLES}</style>
       {/* 1. Mission Dock (Top-Right, below map toolbar) */}
       {activeMissions.length > 0 && (
         <aside
           className={`atos-mission-dock ${isCollapsed ? 'is-collapsed' : 'is-expanded'}`}
+          data-tour="mission-dock"
           aria-label="指令要請ドック"
           style={{
             position: 'absolute',
@@ -253,6 +278,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
             <button
               type="button"
               className={`atos-mission-collapsed-pill urgency-${topUrgency}`}
+              data-tour="mission-dock"
               onClick={handleToggleCollapsed}
               title="要請パネルを展開"
               aria-expanded={false}
@@ -418,6 +444,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                       ? Math.max(0, Math.min(100, (mission.remainingSec / mission.timeLimitSec) * 100))
                       : 0;
                   const isLowTime = mission.remainingSec <= 30 || pct <= 25;
+                  const isUrgent = mission.remainingSec <= 30;
+                  const isUrgentPulse = isUrgent && mission.remainingSec > 0;
                   const isMidTime = !isLowTime && pct <= 50;
                   const timerColor = isLowTime
                     ? '#FCA5A5'
@@ -434,9 +462,14 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                   return (
                     <section
                       key={mission.id}
-                      className={`atos-mission-card urgency-${mission.urgency} ${
-                        isTracking ? 'is-manual-tracking' : ''
-                      }`}
+                      className={[
+                        'atos-mission-card',
+                        `urgency-${mission.urgency}`,
+                        isTracking ? 'is-manual-tracking' : '',
+                        isUrgent ? 'atos-mission-card--urgent' : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ')}
                       aria-label={`指令要請: ${mission.title}`}
                       style={{
                         display: 'flex',
@@ -445,9 +478,13 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                         padding: '8px 9px',
                         borderRadius: 4,
                         backgroundColor: '#141D29',
-                        border: '1px solid #253244',
-                        borderLeft: `3px solid ${meta.stripe}`,
-                        boxShadow: '0 6px 18px rgba(0, 0, 0, 0.52)',
+                        border: isUrgentPulse
+                          ? '1px solid #DC2626'
+                          : '1px solid #253244',
+                        borderLeft: `3px solid ${isUrgentPulse ? '#EF4444' : meta.stripe}`,
+                        boxShadow: isUrgentPulse
+                          ? '0 0 0 1px rgba(239, 68, 68, 0.36), 0 6px 18px rgba(0, 0, 0, 0.54)'
+                          : '0 6px 18px rgba(0, 0, 0, 0.52)',
                         color: '#E5ECF3',
                       }}
                     >

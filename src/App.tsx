@@ -25,6 +25,7 @@ import {
 import { InterlockingView } from './components/InterlockingView';
 import { MissionOverlay } from './components/MissionOverlay';
 import { NetworkMapView } from './components/NetworkMapView';
+import { OnboardingTour } from './components/OnboardingTour';
 import { RadioLogPanel } from './components/RadioLogPanel';
 import { StationBoardPanel } from './components/StationBoardPanel';
 import { SPEED_STEPS, TopCommandBar } from './components/TopCommandBar';
@@ -58,6 +59,7 @@ type ToastTone = 'ok' | 'err' | 'warn' | 'info';
 
 const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
 const BEST_RECORDS_STORAGE_KEY = 'tokyo-atos-23-records-v1';
+const ONBOARDED_STORAGE_KEY = 'tokyo-atos-23-onboarded-v1';
 
 const GRADE_RANK: Record<ScenarioGrade, number> = {
   'S+': 6,
@@ -108,6 +110,22 @@ function saveBestRecords(records: Record<string, ScenarioBestRecord>): void {
   }
 }
 
+function loadOnboarded(): boolean {
+  try {
+    return window.localStorage.getItem(ONBOARDED_STORAGE_KEY) === '1';
+  } catch {
+    return true;
+  }
+}
+
+function markOnboarded(): void {
+  try {
+    window.localStorage.setItem(ONBOARDED_STORAGE_KEY, '1');
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
 function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speakerRole'] {
   switch (category) {
     case 'EMERGENCY':
@@ -116,6 +134,8 @@ function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speake
       return 'STATION';
     case 'DRIVER':
       return 'DRIVER';
+    case 'CONDUCTOR':
+      return 'CONDUCTOR';
     case 'DISPATCH':
       return 'DISPATCH';
     case 'ATOS':
@@ -170,6 +190,10 @@ export function App(): React.ReactElement {
 
   const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !loadOnboarded());
+  const [onboardingStep, setOnboardingStep] = useState(0);
+  const [hasIssuedDispatch, setHasIssuedDispatch] = useState(false);
+  const [hasOpenedInterlockingOrExtra, setHasOpenedInterlockingOrExtra] = useState(false);
   const [lastResult, setLastResult] = useState<DispatchResult | null>(null);
   const [toast, setToast] = useState<{ result: DispatchResult; id: number; tone: ToastTone } | null>(
     null,
@@ -201,6 +225,13 @@ export function App(): React.ReactElement {
   useEffect(() => {
     engineRef.current?.setAutoSlowdownEnabled(autoSlowdownEnabled);
   }, [autoSlowdownEnabled]);
+
+  // Track onboarding Step 3 completion when interlocking or split view is opened
+  useEffect(() => {
+    if (centerMode === 'INTERLOCKING' || centerMode === 'SPLIT') {
+      setHasOpenedInterlockingOrExtra(true);
+    }
+  }, [centerMode]);
 
   const recordBestIfImproved = useCallback((next: SimulationSnapshot) => {
     if (
@@ -277,18 +308,28 @@ export function App(): React.ReactElement {
     if (!engine || !sound) return;
 
     const cues = engine.drainAudioEvents();
+    const speechItems = voice ? engine.drainSpeechQueue() : [];
+    if (cues.length === 0 && speechItems.length === 0) return;
+
+    const snap = engine.getSnapshot();
+    const combo = snap.kpi.combo ?? 0;
+
     for (const cue of cues) {
-      sound.play(cue);
+      sound.play(cue, { combo });
     }
 
-    if (voice) {
-      const speechItems = engine.drainSpeechQueue();
-      if (!sound.getSettings().muted) {
-        for (const item of speechItems) {
-          voice.enqueue(item, () => {
-            sound.play('RADIO_BEEP');
-          });
-        }
+    if (voice && speechItems.length > 0 && !sound.getSettings().muted) {
+      for (const item of speechItems) {
+        voice.enqueue(
+          item,
+          () => {
+            soundRef.current?.play('RADIO_SQUELCH_IN');
+          },
+          snap.speedMultiplier,
+          () => {
+            soundRef.current?.play('RADIO_SQUELCH_OUT');
+          },
+        );
       }
     }
   }, []);
@@ -375,6 +416,10 @@ export function App(): React.ReactElement {
       const engine = engineRef.current;
       if (!engine) return;
       soundRef.current?.unlock();
+      setHasIssuedDispatch(true);
+      if (cmd.type === 'DISPATCH_EXTRA') {
+        setHasOpenedInterlockingOrExtra(true);
+      }
       const res = engine.dispatch(cmd);
       if (res.ok && cmd.type === 'SHORT_TURN' && options?.autoTurnback !== undefined) {
         const targetTrain = engine.getLiveRenderFrame().trains.find((t) => t.id === cmd.trainId);
@@ -384,6 +429,10 @@ export function App(): React.ReactElement {
       }
       drainAndPlayAudio();
       syncSnapshot();
+      if (res.soundCue === 'FATAL_ACCIDENT') {
+        resultShownRef.current = true;
+        setModalMode('SCENARIO_RESULT');
+      }
       showToast(res);
     },
     [drainAndPlayAudio, showToast, syncSnapshot],
@@ -395,9 +444,14 @@ export function App(): React.ReactElement {
       const engine = engineRef.current;
       if (!engine) return;
       soundRef.current?.unlock();
+      setHasIssuedDispatch(true);
       const res = engine.resolveMissionChoice(missionId, choiceId);
       drainAndPlayAudio();
       syncSnapshot();
+      if (res.soundCue === 'FATAL_ACCIDENT') {
+        resultShownRef.current = true;
+        setModalMode('SCENARIO_RESULT');
+      }
       showToast(res);
     },
     [drainAndPlayAudio, showToast, syncSnapshot],
@@ -522,9 +576,16 @@ export function App(): React.ReactElement {
       const voice = voiceRef.current;
       if (!voice || !sound) return;
       sound.unlock();
-      voice.speakNow(text, role, () => {
-        sound.play('RADIO_BEEP');
-      });
+      voice.speakNow(
+        text,
+        role,
+        () => {
+          soundRef.current?.play('RADIO_SQUELCH_IN');
+        },
+        () => {
+          soundRef.current?.play('RADIO_SQUELCH_OUT');
+        },
+      );
     },
     [],
   );
@@ -833,6 +894,21 @@ export function App(): React.ReactElement {
     centerMode === 'LINE_STRIP' ? 'LINE_STRIP' : 'NETWORK';
 
   const selectedStationCrowd = snapshot.stationCrowds[selectedStationId] ?? null;
+  const hasActiveMission = useMemo(
+    () =>
+      snapshot.missions.some(
+        (m) =>
+          m.status === 'ACTIVE' ||
+          m.status === 'MANUAL_TRACKING' ||
+          m.status === 'RESOLVED',
+      ),
+    [snapshot.missions],
+  );
+
+  const handleCloseOnboarding = useCallback(() => {
+    markOnboarded();
+    setOnboardingOpen(false);
+  }, []);
 
   return (
     <div className="atos-app-shell">
@@ -1056,6 +1132,8 @@ export function App(): React.ReactElement {
                 depots={snapshot.depots}
                 junctionPriority={snapshot.junctionPriority}
                 lastResult={lastResult}
+                incidents={snapshot.incidents}
+                weather={snapshot.weather}
                 onDispatch={handleDispatch}
                 onOpenInterlocking={handleOpenInterlocking}
               />
@@ -1130,6 +1208,7 @@ export function App(): React.ReactElement {
         scenarioResult={snapshot.scenarioResult}
         currentWeather={snapshot.weather}
         bestRecords={bestRecords}
+        doorReopenCount={snapshot.kpi.doorReopenCount}
         onClose={() => setModalMode(null)}
         onSelectScenario={handleSelectScenario}
         onStartFreeMode={handleStartFreeMode}
@@ -1137,7 +1216,30 @@ export function App(): React.ReactElement {
         onApplyWeather={handleApplyWeather}
       />
 
-      <TutorialOverlay open={tutorialOpen} onClose={() => setTutorialOpen(false)} />
+      <TutorialOverlay
+        open={tutorialOpen}
+        onClose={() => setTutorialOpen(false)}
+        onStartOnboarding={() => {
+          setTutorialOpen(false);
+          setOnboardingStep(0);
+          setOnboardingOpen(true);
+        }}
+      />
+
+      <OnboardingTour
+        open={onboardingOpen && !modalMode && !tutorialOpen}
+        step={onboardingStep}
+        onNext={() => setOnboardingStep((prev) => Math.min(2, prev + 1))}
+        onPrev={() => setOnboardingStep((prev) => Math.max(0, prev - 1))}
+        onSkip={handleCloseOnboarding}
+        onComplete={handleCloseOnboarding}
+        onJumpToEvent={handleSkipToNextEvent}
+        stepProgress={{
+          hasActiveMission,
+          hasIssuedDispatch,
+          hasOpenedInterlockingOrExtra,
+        }}
+      />
 
       {/* Dispatch Feedback Toast (Top-Center to keep bottom nav & interlocking buttons unobstructed) */}
       {toast && (

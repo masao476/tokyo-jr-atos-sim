@@ -34,6 +34,7 @@ export interface IncidentControlModalProps {
   scenarioResult: ScenarioResult | null;
   currentWeather: WeatherState;
   bestRecords?: Record<string, ScenarioBestRecord>;
+  doorReopenCount?: number;
   onClose: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onStartFreeMode: (config: FreeModeConfig) => void;
@@ -81,6 +82,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   scenarioResult,
   currentWeather,
   bestRecords,
+  doorReopenCount,
   onClose,
   onSelectScenario,
   onStartFreeMode,
@@ -586,10 +588,24 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
         {/* SCENARIO RESULT */}
         {mode === 'SCENARIO_RESULT' && scenarioResult && (
           <div className="atos-modal-body">
-            {scenarioResult.failed && (
-              <div className="atos-result-failed-banner">
-                シフト業務失敗（信頼度 0）
+            {scenarioResult.fatalViolation ? (
+              <div className="atos-fatal-result-box" role="alert">
+                <div className="atos-fatal-result-head">
+                  ⛔ 重大保安事故・業務停止（一発アウト）
+                </div>
+                <div className="atos-fatal-result-title">
+                  {scenarioResult.fatalViolation.title}
+                </div>
+                <div className="atos-fatal-result-detail">
+                  {scenarioResult.fatalViolation.detail}
+                </div>
               </div>
+            ) : (
+              scenarioResult.failed && (
+                <div className="atos-result-failed-banner">
+                  シフト業務失敗（信頼度 0）
+                </div>
+              )
             )}
             <div
               className={`atos-result-hero${scenarioResult.failed ? ' is-failed' : ''}${
@@ -606,9 +622,11 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 800, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                   <span>
-                    {scenarioResult.failed
-                      ? 'シフト業務失敗 — 信頼度低下により運行終了'
-                      : resultScenario?.title ?? 'シナリオ完了'}
+                    {scenarioResult.fatalViolation
+                      ? '重大保安違反により即時業務停止'
+                      : scenarioResult.failed
+                        ? 'シフト業務失敗 — 信頼度低下により運行終了'
+                        : resultScenario?.title ?? 'シナリオ完了'}
                   </span>
                   {!scenarioResult.failed && scenarioResult.grade === 'S+' && (
                     <span className="atos-s-plus-tag">最高評価達成</span>
@@ -697,6 +715,14 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                 <span>解決障害</span>
                 <span>{scenarioResult.incidentsResolved}件</span>
               </div>
+              {(doorReopenCount ?? 0) > 0 && (
+                <div className="atos-result-kpi" style={{ gridColumn: '1 / -1', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: '5px 10px' }}>
+                  <span>混雑によるドア再開閉（車掌対応）</span>
+                  <span style={{ fontSize: 12, color: 'var(--atos-warn-soft)' }}>
+                    {doorReopenCount}回
+                  </span>
+                </div>
+              )}
             </div>
 
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 }}>

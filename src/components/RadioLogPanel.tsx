@@ -21,6 +21,7 @@ const FILTER_ITEMS: Array<{ value: LogFilter; label: string }> = [
   { value: 'ALL', label: '全件' },
   { value: 'EMERGENCY', label: '緊急' },
   { value: 'DRIVER', label: '無線' },
+  { value: 'CONDUCTOR', label: '車掌' },
   { value: 'STATION', label: '駅' },
   { value: 'DISPATCH', label: '指令' },
   { value: 'ATOS', label: 'ATOS' },
@@ -30,6 +31,7 @@ const FILTER_ITEMS: Array<{ value: LogFilter; label: string }> = [
 const CATEGORY_LABELS: Record<RadioCategory, string> = {
   EMERGENCY: '緊急',
   DRIVER: '無線',
+  CONDUCTOR: '車掌',
   STATION: '駅',
   DISPATCH: '指令',
   ATOS: 'ATOS',

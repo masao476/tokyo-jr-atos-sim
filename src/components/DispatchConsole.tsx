@@ -8,6 +8,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
+import { ATC_NOTCHES, formatSignalIndication } from '../sim/signaling';
 import type {
   BlockSection,
   DepotId,
@@ -15,6 +16,7 @@ import type {
   DirectionId,
   DispatchCommand,
   DispatchResult,
+  IncidentState,
   JunctionPriorityMode,
   LineId,
   SelectionState,
@@ -23,6 +25,7 @@ import type {
   ThroughServiceKey,
   TrainState,
   TrainType,
+  WeatherState,
 } from '../sim/types';
 
 export interface DispatchConsoleProps {
@@ -36,6 +39,8 @@ export interface DispatchConsoleProps {
   depots: DepotSnapshotEntry[];
   junctionPriority: Record<string, JunctionPriorityMode>;
   lastResult: DispatchResult | null;
+  incidents?: IncidentState[];
+  weather?: WeatherState;
   onDispatch: (cmd: DispatchCommand, options?: { autoTurnback?: boolean }) => void;
   onOpenInterlocking: (stationId: string) => void;
 }
@@ -69,6 +74,57 @@ const ASPECT_COLORS: Record<SignalAspect, string> = {
   YG: '#A3E635',
   G: '#22C55E',
 };
+
+const ATS_ASPECT_ORDER: readonly SignalAspect[] = ['G', 'YG', 'Y', 'YY', 'R'];
+
+const OBSTRUCTION_CLEARANCE_TYPES = new Set<IncidentState['type']>([
+  'HUMAN_ACCIDENT',
+  'TRESPASS',
+  'OVERHEAD_WIRE',
+  'VEHICLE_FAULT',
+]);
+
+function formatDurationMMSS(sec: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+function sectionOverlapsIncidentClient(
+  inc: IncidentState,
+  blocks: Record<string, BlockSection>,
+  segBlocks: BlockSection[],
+  lineId: LineId,
+  fromStationId: string,
+  toStationId: string,
+  direction: DirectionId | undefined,
+  matchCorridor: boolean,
+): boolean {
+  const segBlockIds = new Set(segBlocks.map((b) => b.id));
+  const segCorridors = new Set(segBlocks.map((b) => b.corridorId));
+
+  for (const bid of inc.blockIds) {
+    if (segBlockIds.has(bid)) return true;
+    if (matchCorridor && !bid.startsWith('PLAT:')) {
+      const b = blocks[bid];
+      if (b && segCorridors.has(b.corridorId)) return true;
+    }
+  }
+
+  if (inc.lineId && inc.lineId !== lineId && !matchCorridor) return false;
+  if (inc.stationId === fromStationId || inc.stationId === toStationId) {
+    if (!inc.toStationId) {
+      if (!inc.lineId || inc.lineId === lineId) return true;
+    } else {
+      const samePair =
+        (inc.stationId === fromStationId && inc.toStationId === toStationId) ||
+        (inc.stationId === toStationId && inc.toStationId === fromStationId);
+      if (samePair && (!direction || segBlocks.length > 0)) return true;
+    }
+  }
+  return false;
+}
 
 interface ThroughServiceMeta {
   key: ThroughServiceKey;
@@ -187,6 +243,8 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   depots,
   junctionPriority,
   lastResult,
+  incidents,
+  weather,
   onDispatch,
   onOpenInterlocking,
 }) => {
@@ -351,6 +409,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     return { segBlocks, suspended, signalFailed, minTsr, occCount };
   }, [selection, blocks, sectionDirection]);
 
+  const activeIncidents = useMemo(
+    () => (incidents ?? []).filter((inc) => inc.active && !inc.resolved),
+    [incidents],
+  );
+
   const abnormalThroughCount = THROUGH_SERVICES_META.filter(
     (m) => throughServices[m.key] !== m.normalIsTrue,
   ).length;
@@ -373,6 +436,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           aria-selected={tab === 'THROUGH'}
           className={`atos-dock-tab ${tab === 'THROUGH' ? 'is-active' : ''}`}
           onClick={() => setTab('THROUGH')}
+          title="直通切替（系統分離）"
         >
           直通切替
           {abnormalThroughCount > 0 && (
@@ -387,6 +451,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           aria-selected={tab === 'DEPOT'}
           className={`atos-dock-tab ${tab === 'DEPOT' ? 'is-active' : ''}`}
           onClick={() => setTab('DEPOT')}
+          title="臨時出区（基地から増発）"
         >
           臨時出区
         </button>
@@ -408,6 +473,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   type="button"
                   className="atos-btn atos-btn--sm"
                   onClick={() => setTab('THROUGH')}
+                  title="直通切替（系統分離）"
                 >
                   広域直通運転切替
                 </button>
@@ -415,6 +481,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   type="button"
                   className="atos-btn atos-btn--sm"
                   onClick={() => setTab('DEPOT')}
+                  title="臨時出区（基地から増発）"
                 >
                   車両基地 臨時出区
                 </button>
@@ -445,6 +512,61 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           const nextSt = selectedTrain.nextStationId ? STATIONS[selectedTrain.nextStationId] : null;
           const ilTargetStation = selectedTrain.currentStationId ?? selectedTrain.nextStationId ?? 'tokyo';
           const isHeld = selectedTrain.state === 'HELD' || selectedTrain.heldByDispatcher;
+          const ind = formatSignalIndication(
+            selectedTrain.lineId,
+            selectedTrain.aspect,
+            selectedTrain.atcLimitKmh,
+          );
+          const strandedSec = selectedTrain.betweenStationStoppedSec ?? 0;
+
+          const trainClearanceInc = activeIncidents.find((inc) => {
+            if (!inc.requiresSafetyClearance || inc.safetyCleared) return false;
+            if (OBSTRUCTION_CLEARANCE_TYPES.has(inc.type)) {
+              return (
+                inc.trainId === selectedTrain.id ||
+                (selectedTrain.state === 'FAULTED' &&
+                  (!inc.stationId ||
+                    selectedTrain.currentStationId === inc.stationId ||
+                    inc.blockIds.includes(selectedTrain.currentBlockId))) ||
+                inc.blockIds.includes(selectedTrain.currentBlockId)
+              );
+            }
+            if (inc.type === 'MEDICAL_EMERGENCY') {
+              return (
+                inc.stationId !== null &&
+                selectedTrain.currentStationId === inc.stationId &&
+                (selectedTrain.state === 'STOPPED_STATION' ||
+                  selectedTrain.state === 'HELD' ||
+                  selectedTrain.state === 'WAITING_SIGNAL' ||
+                  selectedTrain.state === 'TURNBACK' ||
+                  selectedTrain.state === 'FAULTED') &&
+                (!inc.lineId || selectedTrain.lineId === inc.lineId)
+              );
+            }
+            return false;
+          });
+
+          const trainBlock = blocks[selectedTrain.currentBlockId];
+          const trainProtectionInc = activeIncidents.find((inc) => {
+            if (inc.protectionRadioActive !== true) return false;
+            const sameLineOrCorridor =
+              !inc.lineId ||
+              selectedTrain.lineId === inc.lineId ||
+              (trainBlock !== undefined &&
+                (trainBlock.lineIds.includes(inc.lineId) ||
+                  inc.blockIds.some(
+                    (bid) => !bid.startsWith('PLAT:') && blocks[bid]?.corridorId === trainBlock.corridorId,
+                  )));
+            const atOrHeadingToIncident =
+              (inc.stationId !== null &&
+                (selectedTrain.currentStationId === inc.stationId ||
+                  selectedTrain.nextStationId === inc.stationId)) ||
+              (inc.toStationId !== null &&
+                (selectedTrain.currentStationId === inc.toStationId ||
+                  selectedTrain.nextStationId === inc.toStationId)) ||
+              inc.blockIds.includes(selectedTrain.currentBlockId);
+            return sameLineOrCorridor && atOrHeadingToIncident;
+          });
 
           return (
             <>
@@ -499,15 +621,21 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                       {STATE_LABELS[selectedTrain.state]}
                     </span>
                   </div>
-                  <div className="atos-stat-box">
-                    <span>現示/ATC</span>
-                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                      <span
-                        className="atos-aspect-dot"
-                        style={{ backgroundColor: ASPECT_COLORS[selectedTrain.aspect] }}
-                      />
-                      {selectedTrain.aspect}/{Math.round(selectedTrain.atcLimitKmh)}
-                    </span>
+                  <div className="atos-stat-box" title={ind.fullLabel}>
+                    <span>{ind.isAtc ? ind.system : 'ATS-P'}</span>
+                    {ind.isAtc ? (
+                      <span style={{ color: ind.color }}>
+                        [{ind.code}] {ind.speedKmh === 0 ? '停' : 'km'}
+                      </span>
+                    ) : (
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                        <span
+                          className="atos-aspect-dot"
+                          style={{ backgroundColor: ind.color }}
+                        />
+                        {ind.code}
+                      </span>
+                    )}
                   </div>
                   <div className="atos-stat-box">
                     <span>速度</span>
@@ -530,6 +658,79 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                 </div>
 
+                {/* D-ATC/CS-ATC Notch Strip OR ATS-P 5-Aspect Lamp Strip */}
+                <div className="atos-atc-strip-wrap" aria-label={ind.isAtc ? `${ind.system} 車内信号` : 'ATS-P 地上信号'}>
+                  <div className="atos-atc-strip-label">
+                    <span>{ind.isAtc ? `${ind.system} 車内信号` : 'ATS-P 地上信号'}</span>
+                    <span className="tabular" style={{ color: ind.color, fontWeight: 800 }}>
+                      {ind.fullLabel}
+                    </span>
+                  </div>
+                  <div className="atos-atc-strip">
+                    {ind.isAtc
+                      ? ATC_NOTCHES.map((notch) => {
+                          const active = notch === ind.speedKmh;
+                          const label = String(notch).padStart(2, '0');
+                          return (
+                            <span
+                              key={notch}
+                              className={`atos-atc-notch tabular${active ? ' is-active' : ''}`}
+                              style={
+                                active
+                                  ? {
+                                      borderColor: ind.color,
+                                      color: ind.color,
+                                      backgroundColor: '#0A1118',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              {label}
+                            </span>
+                          );
+                        })
+                      : ATS_ASPECT_ORDER.map((asp) => {
+                          const active = asp === selectedTrain.aspect;
+                          const aspColor = ASPECT_COLORS[asp];
+                          return (
+                            <span
+                              key={asp}
+                              className={`atos-atc-notch${active ? ' is-active' : ''}`}
+                              style={
+                                active
+                                  ? {
+                                      borderColor: aspColor,
+                                      color: aspColor,
+                                      backgroundColor: '#0A1118',
+                                    }
+                                  : undefined
+                              }
+                            >
+                              <span
+                                className="atos-aspect-dot"
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  backgroundColor: active ? aspColor : '#2B3A4E',
+                                }}
+                                aria-hidden="true"
+                              />
+                              {asp}
+                            </span>
+                          );
+                        })}
+                  </div>
+                </div>
+
+                {strandedSec >= 60 && (
+                  <div className="atos-stranded-banner" role="status">
+                    <span className="tabular">
+                      ⚠ 駅間缶詰警告 {formatDurationMMSS(strandedSec)}
+                    </span>
+                    <span className="atos-stranded-sub">3分超で車掌無線・信頼低下</span>
+                  </div>
+                )}
+
                 {(selectedTrain.cautionMode25 || selectedTrain.shortTurnStationId || selectedTrain.yieldForOvertake) && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 10 }}>
                     {selectedTrain.cautionMode25 && (
@@ -548,10 +749,22 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                 )}
 
+                {trainProtectionInc && (
+                  <div className="atos-fatal-warn-banner" role="alert">
+                    ⛔ 防護無線発報中（発進・再開厳禁）
+                  </div>
+                )}
+                {trainClearanceInc && (
+                  <div className="atos-fatal-warn-banner" role="alert">
+                    ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
+                  </div>
+                )}
+
                 <div className="atos-btn-grid">
                   <button
                     type="button"
                     className="atos-btn atos-btn--sm atos-btn--warn"
+                    title="抑止（一時停止）"
                     onClick={() => onDispatch({ type: 'HOLD_TRAIN', trainId: selectedTrain.id })}
                   >
                     抑止
@@ -768,6 +981,22 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
               return { key, lineId: lid as LineId, direction: dir as DirectionId };
             });
 
+          const stationClearanceInc = activeIncidents.find(
+            (inc) =>
+              Boolean(inc.requiresSafetyClearance) &&
+              !inc.safetyCleared &&
+              (OBSTRUCTION_CLEARANCE_TYPES.has(inc.type) || inc.type === 'MEDICAL_EMERGENCY') &&
+              inc.stationId === st.id &&
+              (!scopedLineId || !inc.lineId || scopedLineId === inc.lineId),
+          );
+
+          const stationProtectionInc = activeIncidents.find(
+            (inc) =>
+              inc.protectionRadioActive === true &&
+              (inc.stationId === st.id || inc.toStationId === st.id) &&
+              (!scopedLineId || !inc.lineId || scopedLineId === inc.lineId),
+          );
+
           return (
             <div className="atos-console-section">
               <div className="atos-entity-head">
@@ -882,10 +1111,22 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </select>
               </div>
 
+              {stationProtectionInc && (
+                <div className="atos-fatal-warn-banner" role="alert">
+                  ⛔ 防護無線発報中（発進・再開厳禁）
+                </div>
+              )}
+              {stationClearanceInc && (
+                <div className="atos-fatal-warn-banner" role="alert">
+                  ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
+                </div>
+              )}
+
               <div className="atos-btn-grid">
                 <button
                   type="button"
                   className="atos-btn atos-btn--sm atos-btn--warn"
+                  title="抑止（一時停止）"
                   onClick={() =>
                     onDispatch({
                       type: 'HOLD_STATION',
@@ -967,6 +1208,43 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           const toName = STATIONS[selection.toStationId]?.nameJa ?? selection.toStationId;
           const dirPayload: { direction?: DirectionId } =
             sectionDirection !== 'ALL' ? { direction: sectionDirection } : {};
+          const dirFilter = sectionDirection !== 'ALL' ? sectionDirection : undefined;
+
+          const sectionClearanceInc = activeIncidents.find(
+            (inc) =>
+              Boolean(inc.requiresSafetyClearance) &&
+              !inc.safetyCleared &&
+              OBSTRUCTION_CLEARANCE_TYPES.has(inc.type) &&
+              sectionOverlapsIncidentClient(
+                inc,
+                blocks,
+                sectionInfo.segBlocks,
+                selection.lineId,
+                selection.fromStationId,
+                selection.toStationId,
+                dirFilter,
+                false,
+              ),
+          );
+
+          const sectionProtectionInc = activeIncidents.find(
+            (inc) =>
+              inc.protectionRadioActive === true &&
+              sectionOverlapsIncidentClient(
+                inc,
+                blocks,
+                sectionInfo.segBlocks,
+                selection.lineId,
+                selection.fromStationId,
+                selection.toStationId,
+                dirFilter,
+                true,
+              ),
+          );
+
+          const hasHighWindHazard =
+            (weather?.windSpeedMs ?? 0) >= 25 &&
+            sectionInfo.segBlocks.some((b) => b.isWindProne === true);
 
           return (
             <div className="atos-console-section">
@@ -1023,10 +1301,22 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </select>
               </div>
 
+              {sectionProtectionInc && (
+                <div className="atos-fatal-warn-banner" role="alert">
+                  ⛔ 防護無線発報中（発進・再開厳禁）
+                </div>
+              )}
+              {sectionClearanceInc && (
+                <div className="atos-fatal-warn-banner" role="alert">
+                  ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
+                </div>
+              )}
+
               <div className="atos-btn-grid">
                 <button
                   type="button"
                   className="atos-btn atos-btn--sm atos-btn--danger"
+                  title="抑止（一時停止・運転見合わせ）"
                   onClick={() =>
                     onDispatch({
                       type: 'SUSPEND_SECTION',
@@ -1065,6 +1355,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     {sectionInfo.minTsr !== null ? `現在 ${sectionInfo.minTsr}km/h` : '規制なし'}
                   </span>
                 </div>
+                {hasHighWindHazard && (
+                  <div className="atos-fatal-warn-banner" role="alert" style={{ marginBottom: 4 }}>
+                    ⛔ 強風25m/s超（徐行解除すると重大保安事故・即業務停止）
+                  </div>
+                )}
                 <div className="atos-btn-grid-4">
                   <button
                     type="button"
@@ -1221,7 +1516,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                           ? '予備編成が枯渇しています'
                           : isCooling
                             ? `出区準備中（残り ${coolingSec}秒）`
-                            : `${depot.nameJa}から臨時特発を出区`
+                            : `臨時出区（基地から増発）: ${depot.nameJa}`
                       }
                       onClick={() =>
                         onDispatch({

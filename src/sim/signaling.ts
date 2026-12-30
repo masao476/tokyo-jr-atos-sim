@@ -18,10 +18,12 @@ import type {
   LineId,
   PlatformTrack,
   SignalAspect,
+  SignalSystem,
   StationSignalDef,
   TrackNetwork,
   TrainState,
 } from './types';
+import { LINES } from './data/lines';
 
 // ============================================================================
 // 1. Constants & Signal System Classification
@@ -1031,3 +1033,98 @@ export function getTrainEffectiveSignal(
 
   return { aspect, limitKmh: safeLimit, canProceed };
 }
+
+// ============================================================================
+// 7. Signal Indication Display Formatting (D-ATC / CS-ATC / ATS-P)
+// ============================================================================
+
+/** 保安装置別の信号現示表示モデル */
+export interface SignalIndicationDisplay {
+  system: SignalSystem;
+  isAtc: boolean;
+  code: string;
+  shortLabel: string;
+  fullLabel: string;
+  color: string;
+  speedKmh: number;
+}
+
+const ATS_ASPECT_JA: Record<SignalAspect, string> = {
+  G: '進行',
+  YG: '減速',
+  Y: '注意',
+  YY: '警戒',
+  R: '停止',
+};
+
+const ATS_ASPECT_COLOR: Record<SignalAspect, string> = {
+  G: '#22C55E',
+  YG: '#A3E635',
+  Y: '#FACC15',
+  YY: '#F97316',
+  R: '#EF4444',
+};
+
+/**
+ * 路線ごとの保安装置方式（D-ATC / CS-ATC / ATS-P）に応じた表示用信号現示情報を返す。
+ */
+export function formatSignalIndication(
+  lineId: LineId,
+  aspect: SignalAspect,
+  atcLimitKmh: number,
+): SignalIndicationDisplay {
+  const system = LINES[lineId].signalSystem;
+  const safeLimit = Number.isFinite(atcLimitKmh) ? atcLimitKmh : 0;
+
+  if (system === 'D-ATC' || system === 'CS-ATC') {
+    let notch = 0;
+    if (aspect !== 'R' && safeLimit > 0) {
+      for (let i = 0; i < ATC_NOTCHES.length; i += 1) {
+        const candidate = ATC_NOTCHES[i];
+        if (candidate <= safeLimit) {
+          notch = candidate;
+        } else {
+          break;
+        }
+      }
+    }
+
+    const code = String(notch).padStart(2, '0');
+    const shortLabel = notch === 0 ? '00 停' : String(notch);
+    const fullLabel = `${system} ${code} (${notch === 0 ? '停止' : `${notch}km/h`})`;
+
+    let color: string;
+    if (notch === 0) {
+      color = '#EF4444';
+    } else if (notch === 15 || notch === 25) {
+      color = '#F97316';
+    } else if (notch === 45) {
+      color = '#FACC15';
+    } else if (notch === 60 || notch === 75) {
+      color = '#A3E635';
+    } else {
+      color = '#22C55E';
+    }
+
+    return {
+      system,
+      isAtc: true,
+      code,
+      shortLabel,
+      fullLabel,
+      color,
+      speedKmh: notch,
+    };
+  }
+
+  return {
+    system,
+    isAtc: false,
+    code: aspect,
+    shortLabel: aspect,
+    fullLabel: `ATS-P ${aspect} (${ATS_ASPECT_JA[aspect]})`,
+    color: ATS_ASPECT_COLOR[aspect],
+    speedKmh: aspect === 'R' ? 0 : Math.max(0, Math.round(safeLimit)),
+  };
+}
+

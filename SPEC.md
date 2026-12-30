@@ -322,3 +322,20 @@
 - **次事象早送り＆自動減速**：平常走行時のテンポを改善する次の障害／ミッション発生までの早送り機能と、重要事象・緊急要請発生時の自動減速（または一時停止）を導入する。
 - **予備編成ハード制約＆クールダウン**：車両基地（`DepotRuntimeState` / `DepotSnapshotEntry`）に `cooldownRemainingSec` を追加し、予備編成数0での臨時出区不可というハード制約と連続出区クールダウンを導入する。
 - **S+評価＆自己ベスト記録**：`ScenarioGrade` を `'S+' | 'S' | 'A' | 'B' | 'C' | 'D'` に拡張し、`ScenarioGradeThreshold` に `minScorePoints` / `maxPeakCrowdPct` / `maxExpiredMissions` / `maxEntryRestrictions` を任意追加して上位評価を定義する。あわせて `ScenarioBestRecord` によりシナリオごとの最高評価・最高スコア・最高信頼度をローカル記録する。
+
+---
+
+## 14. Upgrade v4（P2演出＋パターン1一発アウト保安ルール）
+
+臨場感・学習導線・実路線らしい保安緊張感を高める P2 演出およびパターン1重大保安事故（即座ゲームオーバー）ルールを後方互換のまま追加する。
+
+- **車掌ロール・混雑ドア再開閉・駅間缶詰**：無線ログカテゴリ（`RadioCategory`）および音声読み上げ話者ロール（`SpeechQueueItem['speakerRole']`）に `'CONDUCTOR'`（車掌）を追加する。駅ホーム混雑時のドア挟まり等によるドア再開閉（`+15〜35秒` の停車延伸・`KpiSnapshot.doorReopenCount` 計上）と、駅間停止継続秒数（`TrainState.betweenStationStoppedSec`）の 3分超（180秒超）検知による駅間缶詰報告を実装する。
+- **音響演出強化（Web Audio）**：防護無線通信の開始／終了スクエルチ（`RADIO_SQUELCH_IN` / `RADIO_SQUELCH_OUT`）、ミッション達成時のコンボ連動音、残り30秒の緊急パルス（`MISSION_URGENT_PULSE`）、重大保安事故アラーム（`FATAL_ACCIDENT`）を `AudioEvent` および合成音源に追加する。
+- **初回3手体験チュートリアル**：新規プレイヤー向けに非ブロッキング・スキップ可能・`ガイド ?` ボタンから随時再実行可能な3手ステップ構成の体験チュートリアルを提供する。
+- **保安装置表示の差別化**：`D-ATC` / `CS-ATC` 路線ではデジタル車内信号（`00〜90` 等の速度指示表現）、`ATS-P` 路線では地上5現示色灯信号（`G` / `YG` / `Y` / `YY` / `R`）としてUI上で視覚的に差別化する。
+- **パターン1 一発アウト重大保安事故4種**：`IncidentState` に `requiresSafetyClearance` / `safetyCleared` を追加し、安全確認未了や保安制限無視で重大リスクを犯した場合は `FatalSafetyViolation`（`ScenarioResult` / `SimulationSnapshot` の `fatalViolation`）を記録して即座に `gameOver: true` / `failed: true` とする。
+  - `PREMATURE_RESUME_OBSTRUCTION`：支障・障害未解消かつ安全確認未了の区間に対する運転再開指示（線路支障列車進入事故）
+  - `PREMATURE_DEPARTURE_MEDICAL`：急病人対応・救助作業未了の駅での発車抑止解除（旅客接触・救護妨害事故）
+  - `PROTECTION_RADIO_VIOLATION`：防護無線発報中における強制運転再開または禁止進行指示（防護無線違反事故）
+  - `HIGH_WIND_TSR_VIOLATION`：強風規制エリアにおける必要な徐行制限（TSR）または見合わせ違反（強風脱線・転覆リスク違反）
+

@@ -60,8 +60,18 @@
 - **Upgrade v2：日本語無線音声読み上げ（Web Speech API）**
   - 外部音声 URL を一切使わず、ブラウザ標準 Web Speech API（`ja-JP`）で非常警報・駅報告・運転士無線・指令要請をリアルタイム音声読み上げ
   - 優先度（`EMERGENCY` / `HIGH` / `NORMAL`）と役割別の抑揚・緊急割り込み・キュー管理に対応（非対応環境・Node/Vitest では安全な no-op）
+- **Upgrade v4：現場臨場感・体験設計・重大保安ルール強化**
+  - **車掌ロール（ドア再開閉・駅間缶詰警告）**：混雑率 `80%` 以上の駅到着時に駆け込み・ドア挟まりによる再開閉遅延（`+15〜+35秒`）と車掌無線ログ・`kpi.doorReopenCount` が発生。駅間停止が `180秒`（3分）を超えると車掌の駅間缶詰警告無線が入り、信頼度が `-2` 低下（無線ログの「車掌」フィルタで確認可能）
+  - **VHFスクエルチ＆コンボ音・重大事故アラーム**：Web Audio 合成音を16種へ拡充（`RADIO_SQUELCH_IN` / `RADIO_SQUELCH_OUT`、`MISSION_URGENT_PULSE`、`FATAL_ACCIDENT` 追加）。コンボに応じた達成音ピッチ上昇と期限30秒以内の緊急パルス再生に対応
+  - **初回3手体験チュートリアル（`OnboardingTour.tsx`）**：実操作を阻害しないフローティングガイドで「要請・混雑確認 → 路線×方向抑止または2択決断 → 連動盤／臨時出区」の3ステップを体験
+  - **D-ATC / CS-ATC vs ATS-P 差別化表示**：`formatSignalIndication` により、`JY / JK`（D-ATC）・`JL`（CS-ATC）は許容速度ノッチ数値（`00 停 / 15 / 25 / 45 / 60 / 75 / 90`）、その他8路線（ATS-P）は色灯式5現示（`G / YG / Y / YY / R`＋日本語表記）として差別化表示
+  - **パターン1一発アウト重大保安事故4種**：現実の指令端末同様に危険な再開・解除操作も実行自体は可能で、強行すると即時ゲームオーバー（`failed: true` / `D` 評価 / 信頼度 `0%` / `FATAL_ACCIDENT`）となる4種を実装：
+    1. `PREMATURE_RESUME_OBSTRUCTION`：人身事故・線路内人立ち入り・架線支障・車両故障の安全確認未完了での再開・抑止解除
+    2. `PREMATURE_DEPARTURE_MEDICAL`：急病人救護の安全確認未完了での当該駅・列車発車指示
+    3. `PROTECTION_RADIO_VIOLATION`：防護無線発報中の周辺区間再開・接近列車進行指示
+    4. `HIGH_WIND_TSR_VIOLATION`：風速 `25m/s` 以上で橋梁・高架区間の速度制限解除または `45km/h` 超へ緩和
 - **Web Audio 指令室音源**
-  - 外部音声ファイル不使用のリアルタイム合成音12種（非常警報・防護無線・強風警報・混雑警告・操作確認・進路鎖錠・連鎖拒否・ATOSチャイム・無線ビープ・ミッション発生／達成／失敗）
+  - 外部音声ファイル不使用のリアルタイム合成音16種（非常警報・防護無線・強風警報・混雑警告・操作確認・進路鎖錠・連鎖拒否・ATOSチャイム・無線ビープ・VHFスクエルチIN/OUT・ミッション発生／達成／失敗／期限緊急パルス・重大事故アラーム）
   - ミュート・音量調整・カテゴリ別（警報／操作／ATOS）ON/OFF対応
 - **将来のキャリアモード拡張設計**
   - `ScenarioDef` に任意フック（`recommendedSpeed` / `activeLineIds` / `careerStage` / `scriptedMissions`）を備え、単一路線から段階的に23区全11路線へ拡大する将来キャリアモードへ後方互換のまま拡張可能
@@ -111,7 +121,7 @@ tokyo-jr-atos-sim/
     ├── main.tsx
     ├── App.tsx                   # 指令室シェル・60fps RAF ループ・ショートカット管理
     ├── audio/
-    │   ├── soundEngine.ts        # Web Audio API 合成音源（全12種）
+    │   ├── soundEngine.ts        # Web Audio API 合成音源（全16種・VHFスクエルチ／コンボ音対応）
     │   └── radioVoice.ts         # Web Speech API 日本語無線音声読み上げ
     ├── render/
     │   ├── networkCanvas.ts      # 全線運行盤 Canvas 2D レンダラ
@@ -122,6 +132,7 @@ tokyo-jr-atos-sim/
     │   ├── InterlockingView.tsx  # 電子連動盤 SVG 配線図・進路／優先制御 UI
     │   ├── DispatchConsole.tsx   # 運転整理・直通切替・車両基地出区コンソール
     │   ├── MissionOverlay.tsx    # 指令要請カード・次手アドバイスオーバーレイ
+    │   ├── OnboardingTour.tsx    # 初回3手体験フローティングチュートリアル
     │   ├── TrainListPanel.tsx    # 左ドック：路線別サマリー・在線列車一覧
     │   ├── RadioLogPanel.tsx     # 列車無線・指令・ATOS 通知ログ
     │   ├── StationBoardPanel.tsx # ATOS風 LED 発車標パネル
@@ -182,6 +193,9 @@ tokyo-jr-atos-sim/
 | `?` | 操作ガイド・ショートカットオーバーレイの表示 / 非表示 |
 
 ### 信号現示凡例
+
+- **D-ATC / CS-ATC（`JY`・`JK`・`JL`）**：許容速度ノッチ数値（`00 停` / `15` / `25` / `45` / `60` / `75` / `90`）で表示
+- **ATS-P（`JC`・`JB`・`JO`・`JT`・`JJ`・`JA`・`JS`・`JE`）**：色灯式5現示（`G` / `YG` / `Y` / `YY` / `R`）で表示
 
 | 現示 | 名称 | 制限目安 | 意味 |
 | :--- | :--- | :--- | :--- |

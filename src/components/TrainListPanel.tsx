@@ -7,10 +7,10 @@
 import React, { useMemo, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
+import { formatSignalIndication } from '../sim/signaling';
 import type {
   LineId,
   LineSummary,
-  SignalAspect,
   TrainState,
   TrainType,
 } from '../sim/types';
@@ -27,13 +27,12 @@ export interface TrainListPanelProps {
 
 type SortMode = 'PRIORITY' | 'LINE' | 'NUMBER';
 
-const ASPECT_COLORS: Record<SignalAspect, string> = {
-  R: '#EF4444',
-  YY: '#F97316',
-  Y: '#FACC15',
-  YG: '#A3E635',
-  G: '#22C55E',
-};
+function formatDurationMMSS(sec: number): string {
+  const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 const TYPE_SHORT: Record<TrainType, string> = {
   LOCAL: '各停',
@@ -244,6 +243,10 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
               .filter(Boolean)
               .join(' ');
 
+            const ind = formatSignalIndication(train.lineId, train.aspect, train.atcLimitKmh);
+            const strandedSec = train.betweenStationStoppedSec ?? 0;
+            const isStranded = strandedSec >= 90;
+
             return (
               <button
                 key={train.id}
@@ -269,11 +272,21 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
                 </span>
 
                 <span className="atos-train-loc">
-                  {isFaulted
-                    ? '⚠ 車両故障'
-                    : isHeld
-                      ? `抑止 · ${formatLocation(train)}`
-                      : formatLocation(train)}
+                  <span className="atos-train-loc-text">
+                    {isFaulted
+                      ? '⚠ 車両故障'
+                      : isHeld
+                        ? `抑止 · ${formatLocation(train)}`
+                        : formatLocation(train)}
+                  </span>
+                  {isStranded && (
+                    <span
+                      className="atos-stranded-badge tabular"
+                      title={`駅間停止継続 ${formatDurationMMSS(strandedSec)}（3分超で車掌無線・信頼低下）`}
+                    >
+                      駅間停
+                    </span>
+                  )}
                 </span>
 
                 <span
@@ -284,13 +297,27 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
 
                 <span className="atos-train-type">{TYPE_SHORT[train.trainType]}</span>
 
-                <span className="atos-train-aspect">
-                  <span
-                    className="atos-aspect-dot"
-                    style={{ backgroundColor: ASPECT_COLORS[train.aspect] }}
-                    aria-hidden="true"
-                  />
-                  <span>{train.aspect}</span>
+                <span className="atos-train-aspect" title={ind.fullLabel}>
+                  {ind.isAtc ? (
+                    <span
+                      className="atos-atc-badge tabular"
+                      style={{
+                        borderColor: ind.color,
+                        color: ind.color,
+                      }}
+                    >
+                      {ind.code}
+                    </span>
+                  ) : (
+                    <>
+                      <span
+                        className="atos-aspect-dot"
+                        style={{ backgroundColor: ind.color }}
+                        aria-hidden="true"
+                      />
+                      <span>{ind.code}</span>
+                    </>
+                  )}
                 </span>
 
                 <span className="atos-train-dest">{train.destinationName}行</span>

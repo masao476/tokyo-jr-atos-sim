@@ -782,6 +782,20 @@ function updateTrainDelay(
   }
 }
 
+function updateBetweenStationStoppedSec(train: TrainState, dt: number): void {
+  const onPlatform = isPlatformBlockId(train.currentBlockId);
+  if (
+    !onPlatform &&
+    train.speedKmh < 1 &&
+    (train.state === 'WAITING_SIGNAL' || train.state === 'HELD' || train.state === 'RUNNING')
+  ) {
+    train.betweenStationStoppedSec =
+      Math.max(0, safeNum(train.betweenStationStoppedSec ?? 0, 0)) + dt;
+  } else if (train.speedKmh >= 5 || onPlatform || train.state === 'STOPPED_STATION') {
+    train.betweenStationStoppedSec = 0;
+  }
+}
+
 function handleStationArrival(
   cache: PhysicsCache,
   train: TrainState,
@@ -798,6 +812,7 @@ function handleStationArrival(
 
   train.speedKmh = 0;
   train.targetSpeedKmh = 0;
+  train.betweenStationStoppedSec = 0;
   train.state = 'STOPPED_STATION';
   train.currentStationId = stationId;
 
@@ -957,6 +972,7 @@ export function stepTrainPhysics(
       train.distanceTraveledM += clampedRoll;
       recomputeTrainCoordinates(train, network);
     }
+    updateBetweenStationStoppedSec(train, dt);
     updateTrainDelay(cache, train, simTimeSec, network);
     return;
   }
@@ -965,6 +981,7 @@ export function stepTrainPhysics(
   if (train.state === 'STOPPED_STATION') {
     train.speedKmh = 0;
     train.targetSpeedKmh = 0;
+    train.betweenStationStoppedSec = 0;
 
     const stationId = train.currentStationId ?? currentBlock.fromStationId;
 
@@ -1171,6 +1188,7 @@ export function stepTrainPhysics(
   if (remainingMoveM <= 1e-4 && distToBlockEndM <= SIGNAL_STOP_MARGIN_M + 2 && !canProceedNext) {
     train.speedKmh = 0;
     train.state = 'WAITING_SIGNAL';
+    updateBetweenStationStoppedSec(train, dt);
     updateTrainDelay(cache, train, simTimeSec, network);
     return;
   }
@@ -1308,6 +1326,7 @@ export function stepTrainPhysics(
 
   // 尾端開放（複数閉塞長にまたがる車両の最後尾が抜けた閉塞・進路を O(1) 開放）
   releaseTailBlocks(cache, network, train, null, onEvent);
+  updateBetweenStationStoppedSec(train, dt);
   updateTrainDelay(cache, train, simTimeSec, network);
   recomputeTrainCoordinates(train, network);
 }

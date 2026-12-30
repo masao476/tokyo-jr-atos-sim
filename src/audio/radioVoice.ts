@@ -18,6 +18,7 @@ export interface RadioVoiceSettings {
 interface QueuedSpeech {
   item: SpeechQueueItem;
   onBeforeSpeak?: () => void;
+  onAfterSpeak?: () => void;
 }
 
 interface RoleProsody {
@@ -35,6 +36,7 @@ const ROLE_PROSODY: Record<SpeechQueueItem['speakerRole'], RoleProsody> = {
   EMERGENCY: { pitch: 1.08, rateFactor: 1.1 },
   STATION: { pitch: 1.0, rateFactor: 1.02 },
   DRIVER: { pitch: 0.92, rateFactor: 1.0 },
+  CONDUCTOR: { pitch: 1.07, rateFactor: 1.04 },
   ATOS: { pitch: 1.05, rateFactor: 0.95 },
   DISPATCH: { pitch: 0.96, rateFactor: 1.0 },
 };
@@ -268,16 +270,28 @@ export class AtosRadioVoice {
     this.currentPriority = entry.item.priority;
     this.currentId = entry.item.id || null;
 
-    const handleComplete = (): void => {
-      if (token !== this.activeToken) return;
+    let settled = false;
+
+    const handleComplete = (endedCleanly: boolean): void => {
+      if (settled || token !== this.activeToken) return;
+      settled = true;
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
-      this.pumpNext();
+      if (endedCleanly && entry.onAfterSpeak) {
+        try {
+          entry.onAfterSpeak();
+        } catch {
+          // Never allow squelch-out callback errors to disrupt subsequent speech
+        }
+      }
+      if (token === this.activeToken) {
+        this.pumpNext();
+      }
     };
 
-    utterance.onend = handleComplete;
-    utterance.onerror = handleComplete;
+    utterance.onend = (): void => handleComplete(true);
+    utterance.onerror = (): void => handleComplete(false);
 
     if (entry.onBeforeSpeak) {
       try {
@@ -368,6 +382,7 @@ export class AtosRadioVoice {
     item: SpeechQueueItem,
     onBeforeSpeak?: () => void,
     simSpeedMultiplier?: number,
+    onAfterSpeak?: () => void,
   ): void {
     if (simSpeedMultiplier !== undefined) {
       this.setSpeedMultiplier(simSpeedMultiplier);
@@ -395,6 +410,7 @@ export class AtosRadioVoice {
     const entry: QueuedSpeech = {
       item: { ...item, text: cleaned },
       onBeforeSpeak,
+      onAfterSpeak,
     };
 
     if (item.priority === 'EMERGENCY') {
@@ -429,6 +445,7 @@ export class AtosRadioVoice {
     text: string,
     role: SpeechQueueItem['speakerRole'] = 'DISPATCH',
     onBeforeSpeak?: () => void,
+    onAfterSpeak?: () => void,
   ): void {
     if (!this.enabled || this.volume <= 0.001) return;
     const synth = this.ensureSynth();
@@ -450,6 +467,7 @@ export class AtosRadioVoice {
         simTimeSec: 0,
       },
       onBeforeSpeak,
+      onAfterSpeak,
     };
 
     // Preserve any queued EMERGENCY items while immediately replaying the requested message
