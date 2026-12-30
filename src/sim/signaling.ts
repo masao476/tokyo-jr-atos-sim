@@ -13,6 +13,7 @@
 
 import type {
   BlockSection,
+  DirectionId,
   IncidentState,
   InterlockingRouteDef,
   LineId,
@@ -24,6 +25,45 @@ import type {
   TrainState,
 } from './types';
 import { LINES } from './data/lines';
+
+/**
+ * 駅全体抑止または路線・方向別のスコープ抑止が有効かどうかを判定する。
+ */
+export function isStationDirectionHeld(
+  stationId: string,
+  lineId: LineId,
+  direction: DirectionId,
+  stationHeld: Record<string, boolean>,
+  scopedStationHolds?: Record<string, boolean>,
+): boolean {
+  if (stationHeld[stationId]) return true;
+  if (!scopedStationHolds) return false;
+  return Boolean(
+    scopedStationHolds[`${stationId}:${lineId}:${direction}`] ||
+      scopedStationHolds[`${stationId}:${lineId}:ALL`],
+  );
+}
+
+function isPlatformAllDirectionsHeld(
+  stationId: string,
+  plat: PlatformTrack,
+  stationHeld: Record<string, boolean>,
+  scopedStationHolds?: Record<string, boolean>,
+): boolean {
+  if (stationHeld[stationId] || plat.held) return true;
+  if (!scopedStationHolds) return false;
+  let hasAnyPair = false;
+  for (let i = 0; i < plat.lineIds.length; i += 1) {
+    const lid = plat.lineIds[i];
+    for (let j = 0; j < plat.directions.length; j += 1) {
+      hasAnyPair = true;
+      if (!isStationDirectionHeld(stationId, lid, plat.directions[j], stationHeld, scopedStationHolds)) {
+        return false;
+      }
+    }
+  }
+  return hasAnyPair;
+}
 
 // ============================================================================
 // 1. Constants & Signal System Classification
@@ -580,6 +620,7 @@ export function evaluateAllBlockSignals(
   trainsById: Record<string, TrainState>,
   stationHeld: Record<string, boolean>,
   activeIncidents?: IncidentState[],
+  scopedStationHolds?: Record<string, boolean>,
 ): void {
   const cache = getSignalingCache(network);
   const {
@@ -686,8 +727,22 @@ export function evaluateAllBlockSignals(
       const tsr = effTsr[i];
       const tsrRank = aspectRankForTsr(tsr);
 
-      // 駅ホームが抑止中（駅抑止または番線抑止）の場合、出発信号は停止(R)だが空ホームへの進入はYY(25km/h)で許可
-      if (isPlatform[i] === 1 && (stationHeld[fromStationIds[i]] || platformRefs[i]?.held)) {
+      // 駅ホームが抑止中（全体・スコープ・番線抑止・出発信号手動抑止）の場合、空ホームへの進入はYY(25km/h)で許可
+      const platRef = platformRefs[i];
+      const platStarterHeld = Boolean(
+        platRef &&
+          cache.starterSignalsByPlatBlockId
+            .get(platRef.blockId)
+            ?.some((s) => s.heldByDispatcher),
+      );
+      if (
+        isPlatform[i] === 1 &&
+        (stationHeld[fromStationIds[i]] ||
+          platRef?.held ||
+          (platRef &&
+            isPlatformAllDirectionsHeld(fromStationIds[i], platRef, stationHeld, scopedStationHolds)) ||
+          platStarterHeld)
+      ) {
         const nextRank = tsrRank < 1 ? tsrRank : 1;
         const dStop = Math.max(0, blocks[i].lengthM);
         if (aspectRank[i] !== nextRank || distToStop[i] !== dStop) {
@@ -775,7 +830,12 @@ export function evaluateAllBlockSignals(
       sig.aspect = 'R';
       continue;
     }
-    if (entry.kindCode === 1 && (stationHeld[entry.stationId] || entry.linkedPlatform?.held)) {
+    if (
+      (entry.kindCode === 1 || entry.kindCode === 2) &&
+      (stationHeld[entry.stationId] ||
+        entry.linkedPlatform?.held ||
+        isStationDirectionHeld(entry.stationId, sig.lineId, sig.direction, stationHeld, scopedStationHolds))
+    ) {
       sig.aspect = 'R';
       continue;
     }
@@ -794,11 +854,13 @@ export function evaluateAllBlockSignals(
       continue;
     }
 
+    const anyRouteLocked = routes.some((cr) => cr.route.locked);
     let bestRank = 0;
 
     for (let j = 0; j < routes.length; j += 1) {
       const cr = routes[j];
       const route = cr.route;
+      if (anyRouteLocked && !route.locked) continue;
 
       // 競合進路の鎖錠確認（事前解決済みオブジェクト参照を直読）
       let conflictLocked = false;
@@ -832,22 +894,35 @@ export function evaluateAllBlockSignals(
           }
         }
       } else {
-        // STARTER / SHUNT（番線抑止時は当該出発進路のみ停止）
-        if (entry.kindCode === 1 && cr.originPlatform?.held) {
+        // STARTER / SHUNT（番線抑止・スコープ抑止時は停止、全進路閉塞を AND/MIN 評価）
+        const routeHeld = Boolean(
+          cr.originPlatform?.held ||
+            isStationDirectionHeld(
+              entry.stationId,
+              route.lineIds[0] ?? sig.lineId,
+              route.direction,
+              stationHeld,
+              scopedStationHolds,
+            ),
+        );
+        if (routeHeld) {
           routeRank = 0;
         } else {
           const outIndices = cr.outgoingBlockIndices;
           if (outIndices.length === 0) {
             routeRank = entry.kindCode === 2 ? 1 : 4; // SHUNT -> YY, STARTER -> G
           } else {
-            let bestOut = 0;
+            let minOut = entry.kindCode === 2 ? 1 : 4;
             for (let k = 0; k < outIndices.length; k += 1) {
               const obIdx = outIndices[k];
-              if (suspended[obIdx] === 1 || occupied[obIdx] === 1) continue;
+              if (suspended[obIdx] === 1 || occupied[obIdx] === 1) {
+                minOut = 0;
+                break;
+              }
               const r = aspectRank[obIdx];
-              if (r > bestOut) bestOut = r;
+              if (r < minOut) minOut = r;
             }
-            routeRank = bestOut;
+            routeRank = minOut;
           }
         }
       }
@@ -879,6 +954,7 @@ export function getTrainEffectiveSignal(
   network: TrackNetwork,
   stationHeld: Record<string, boolean>,
   nextBlock: BlockSection | null,
+  scopedStationHolds?: Record<string, boolean>,
 ): { aspect: SignalAspect; limitKmh: number; canProceed: boolean } {
   // 指令抑止・故障状態は即時停止
   if (train.heldByDispatcher || train.state === 'HELD' || train.state === 'FAULTED') {
@@ -895,6 +971,12 @@ export function getTrainEffectiveSignal(
   // 現在閉塞のインフラ制限
   if (currentBlock) {
     if (currentBlock.suspended) {
+      return { aspect: 'R', limitKmh: 0, canProceed: false };
+    }
+    const curPlatCheck = isPlatformBlockId(currentBlock.id)
+      ? cache.platformByBlockId.get(currentBlock.id)
+      : undefined;
+    if (curPlatCheck?.faulted) {
       return { aspect: 'R', limitKmh: 0, canProceed: false };
     }
     limitKmh = Math.min(limitKmh, Math.max(0, currentBlock.baseSpeedLimitKmh));
@@ -925,14 +1007,20 @@ export function getTrainEffectiveSignal(
     };
   }
 
-  // 駅出発時の抑止判定（駅抑止または該当番線の出発信号抑止）
+  // 駅出発時の抑止判定（全体・スコープ・番線抑止・出発信号手動抑止）
   const curIsPlat = Boolean(currentBlock && isPlatformBlockId(currentBlock.id));
   const nextIsPlat = isPlatformBlockId(nextBlock.id);
   let exitHeld = false;
 
   if (curIsPlat && !nextIsPlat && currentBlock) {
     const depStationId = currentBlock.fromStationId;
-    exitHeld = Boolean(stationHeld[depStationId]);
+    exitHeld = isStationDirectionHeld(
+      depStationId,
+      train.lineId,
+      train.direction,
+      stationHeld,
+      scopedStationHolds,
+    );
 
     if (!exitHeld) {
       const depPlat = cache.platformByBlockId.get(currentBlock.id);
@@ -941,8 +1029,19 @@ export function getTrainEffectiveSignal(
       } else if (depPlat) {
         const starterList = cache.starterSignalsByPlatBlockId.get(currentBlock.id);
         if (starterList) {
+          const hasExact = starterList.some(
+            (s) => s.lineId === train.lineId && s.direction === train.direction,
+          );
           for (let i = 0; i < starterList.length; i += 1) {
-            if (starterList[i].heldByDispatcher) {
+            const s = starterList[i];
+            if (!s.heldByDispatcher) continue;
+            const matchesLine = depPlat.lineIds.includes(s.lineId);
+            const matchesDir =
+              s.lineId !== train.lineId ||
+              depPlat.isTurnback ||
+              s.direction === train.direction ||
+              !hasExact;
+            if (matchesLine && matchesDir) {
               exitHeld = true;
               break;
             }
@@ -975,7 +1074,10 @@ export function getTrainEffectiveSignal(
       if (arrPlat.faulted) {
         return { aspect: 'R', limitKmh: 0, canProceed: false };
       }
-      if (arrPlat.held) {
+      if (
+        arrPlat.held ||
+        isStationDirectionHeld(arrPlat.blockId.split(':')[1] ?? nextBlock.fromStationId, train.lineId, train.direction, stationHeld, scopedStationHolds)
+      ) {
         aspect = minAspect(aspect, 'YY');
         limitKmh = Math.min(limitKmh, 25);
       }
@@ -983,7 +1085,7 @@ export function getTrainEffectiveSignal(
       if (homeList) {
         for (let i = 0; i < homeList.length; i += 1) {
           const hs = homeList[i];
-          if (hs.lineId === train.lineId && hs.heldByDispatcher) {
+          if (arrPlat.lineIds.includes(hs.lineId) && hs.heldByDispatcher) {
             return { aspect: 'R', limitKmh: 0, canProceed: false };
           }
         }
@@ -1005,6 +1107,9 @@ export function getTrainEffectiveSignal(
   }
 
   if (nextBlock.signalFailed) {
+    if (nextBlock.atcLimitKmh < 0) {
+      return { aspect: 'R', limitKmh: 0, canProceed: false };
+    }
     limitKmh = Math.min(limitKmh, 25);
     aspect = minAspect(aspect, 'YY');
   } else {
@@ -1016,6 +1121,9 @@ export function getTrainEffectiveSignal(
       limitKmh = 0;
     } else if (nextBlock.atcLimitKmh > 0) {
       limitKmh = Math.min(limitKmh, nextBlock.atcLimitKmh);
+    } else if (nextBlock.atcLimitKmh <= 0) {
+      canProceed = false;
+      limitKmh = 0;
     }
   }
 
@@ -1074,7 +1182,9 @@ export function formatSignalIndication(
   atcLimitKmh: number,
 ): SignalIndicationDisplay {
   const system = LINES[lineId].signalSystem;
-  const safeLimit = Number.isFinite(atcLimitKmh) ? atcLimitKmh : 0;
+  const rawLimit = Number.isFinite(atcLimitKmh) ? Math.max(0, atcLimitKmh) : 0;
+  // 現示上限と入力上限の両方を反映（('Y', NaN)/('YG', -15)->0 と ('G', 14)->'00 (停止)' を両立しつつ stale 90km/h を防止）
+  const safeLimit = aspect === 'R' ? 0 : Math.min(rawLimit, aspectToSpeedLimitKmh(aspect, rawLimit));
 
   if (system === 'D-ATC' || system === 'CS-ATC') {
     let notch = 0;

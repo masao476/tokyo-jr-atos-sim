@@ -61,10 +61,13 @@ import { CrowdManager, CROWD_THRESHOLDS } from './crowding';
 import {
   DEFAULT_THROUGH_SERVICES,
   executeDispatchCommand,
-  getSectionBlocksDirectional,
 } from './dispatch';
 import { IncidentManager } from './incidents';
-import { releaseAllRoutesForTrain, selectBestPlatformForTrain } from './interlocking';
+import {
+  platformSupportsLineDir,
+  releaseAllRoutesForTrain,
+  selectBestPlatformForTrain,
+} from './interlocking';
 import { MissionManager, type MissionResolveResult } from './missions';
 import {
   occupyBlockExclusive,
@@ -72,6 +75,11 @@ import {
   stepTrainPhysics,
   type PhysicsEvent,
 } from './physics';
+import {
+  evaluateFatalSafetyViolation,
+  isTrainStoppedBySafetyIncident,
+  type SafetyEvalContext,
+} from './safety';
 import { canEnterBlock, evaluateAllBlockSignals } from './signaling';
 
 export { DEFAULT_THROUGH_SERVICES } from './dispatch';
@@ -577,6 +585,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
     );
 
     this.addLog(
@@ -593,6 +602,7 @@ export class AtosSimulationEngine {
     this.mode = 'FREE';
     this.scenario = null;
     this.resetCommonState(startSec, config.period, false);
+    this.speedMultiplier = 1;
     this.incidentManager.initForFreeMode(config, startSec);
     this.crowdManager.init(config.period, startSec);
     this.missionManager.init(null, startSec);
@@ -617,6 +627,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
     );
 
     this.addLog(
@@ -672,6 +683,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
     );
   }
 
@@ -693,6 +705,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
     );
     return {
       ok: true,
@@ -710,6 +723,15 @@ export class AtosSimulationEngine {
   // Dispatch & Mission Resolution Bridge
   // --------------------------------------------------------------------------
 
+  private getSafetyContext(): SafetyEvalContext {
+    return {
+      network: this.network,
+      trainsById: this.trainsById,
+      incidents: this.incidentManager.getActiveIncidents(),
+      weather: this.incidentManager.getWeather(),
+    };
+  }
+
   private dispatchInternal(cmd: DispatchCommand): DispatchResult {
     const result = executeDispatchCommand(cmd, {
       network: this.network,
@@ -718,12 +740,14 @@ export class AtosSimulationEngine {
       scopedStationHolds: this.scopedStationHolds,
       throughServices: this.throughServices,
       simTimeSec: this.simTimeSec,
+      period: this.period,
+      activeIncidents: this.incidentManager.getActiveIncidents(),
       addLog: this.addLog,
       emitAudio: this.emitAudio,
       spawnExtraTrain: (depotId, lineId, direction, trainType) =>
         this.spawnExtraTrain(depotId, lineId, direction, trainType),
       executeTurnbackNow: (train) => this.executeTurnback(train),
-      resolveSectionIncidents: (lineId, fromStationId, toStationId) => {
+      resolveSectionIncidents: (lineId, fromStationId, toStationId, direction) => {
         this.incidentManager.resolveSectionIncidents(
           lineId,
           fromStationId,
@@ -731,6 +755,7 @@ export class AtosSimulationEngine {
           this.network,
           this.trainsById,
           { addLog: this.addLog, emitAudio: this.emitAudio },
+          direction,
         );
       },
     });
@@ -745,243 +770,25 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
     );
     return result;
   }
 
   private checkFatalSafetyViolation(cmd: DispatchCommand): FatalSafetyViolation | null {
-    const activeIncidents = this.incidentManager.getActiveIncidents();
-    const targetTrain =
-      cmd.type === 'RESUME_TRAIN' ? (this.trainsById[cmd.trainId] ?? null) : null;
-
-    const sectionOverlapsIncident = (
-      inc: IncidentState,
-      lineId: LineId,
-      fromStationId: string,
-      toStationId: string,
-      direction: DirectionId | undefined,
-      matchEndpointOnly: boolean,
-    ): boolean => {
-      const targetBlocks = getSectionBlocksDirectional(
-        this.network,
-        lineId,
-        fromStationId,
-        toStationId,
-        direction,
-      );
-      if (targetBlocks.length > 0 && inc.blockIds.length > 0) {
-        const incSet = new Set(inc.blockIds);
-        if (targetBlocks.some((b) => incSet.has(b.id))) {
-          return true;
-        }
-      }
-      if (inc.lineId === lineId) {
-        if (matchEndpointOnly) {
-          if (
-            inc.stationId === fromStationId ||
-            inc.stationId === toStationId ||
-            (inc.toStationId !== null &&
-              (inc.toStationId === fromStationId || inc.toStationId === toStationId))
-          ) {
-            return true;
-          }
-        } else {
-          const samePair =
-            (inc.stationId === fromStationId && inc.toStationId === toStationId) ||
-            (inc.stationId === toStationId && inc.toStationId === fromStationId);
-          if (samePair) return true;
-        }
-      }
-      return false;
-    };
-
-    // 1. PREMATURE_RESUME_OBSTRUCTION
-    for (const inc of activeIncidents) {
-      if (!inc.requiresSafetyClearance || inc.safetyCleared) continue;
-      if (
-        inc.type !== 'HUMAN_ACCIDENT' &&
-        inc.type !== 'TRESPASS' &&
-        inc.type !== 'OVERHEAD_WIRE' &&
-        inc.type !== 'VEHICLE_FAULT'
-      ) {
-        continue;
-      }
-
-      if (
-        cmd.type === 'RESUME_SECTION' &&
-        sectionOverlapsIncident(inc, cmd.lineId, cmd.fromStationId, cmd.toStationId, cmd.direction, false)
-      ) {
-        return {
-          code: 'PREMATURE_RESUME_OBSTRUCTION',
-          title: '安全確認未完了での運転再開（支障物・人身接触）',
-          detail: `${inc.title} の現場安全確認が完了する前に区間再開を指示したため、重大保安事故が発生しました。`,
-          incidentId: inc.id,
-          stationId: inc.stationId ?? cmd.fromStationId,
-          lineId: inc.lineId ?? cmd.lineId,
-        };
-      }
-
-      if (
-        cmd.type === 'RESUME_STATION' &&
-        inc.stationId === cmd.stationId &&
-        (!cmd.lineId || !inc.lineId || cmd.lineId === inc.lineId)
-      ) {
-        return {
-          code: 'PREMATURE_RESUME_OBSTRUCTION',
-          title: '安全確認未完了での駅抑止解除（支障物・人身接触）',
-          detail: `${inc.title} の現場安全確認が完了する前に駅抑止を解除したため、重大保安事故が発生しました。`,
-          incidentId: inc.id,
-          stationId: inc.stationId,
-          lineId: inc.lineId ?? cmd.lineId ?? null,
-        };
-      }
-
-      if (cmd.type === 'RESUME_TRAIN' && targetTrain) {
-        const matchesTrain =
-          inc.trainId === targetTrain.id ||
-          (targetTrain.state === 'FAULTED' &&
-            (!inc.stationId ||
-              targetTrain.currentStationId === inc.stationId ||
-              inc.blockIds.includes(targetTrain.currentBlockId))) ||
-          inc.blockIds.includes(targetTrain.currentBlockId);
-        if (matchesTrain) {
-          return {
-            code: 'PREMATURE_RESUME_OBSTRUCTION',
-            title: '安全確認未完了での列車運転再開（支障物・車両故障）',
-            detail: `${inc.title} の現場安全確認が完了する前に ${targetTrain.trainNumber} へ運転再開を指示したため、重大保安事故が発生しました。`,
-            incidentId: inc.id,
-            stationId: inc.stationId ?? targetTrain.currentStationId,
-            lineId: inc.lineId ?? targetTrain.lineId,
-          };
-        }
-      }
-    }
-
-    // 2. PREMATURE_DEPARTURE_MEDICAL
-    for (const inc of activeIncidents) {
-      if (inc.type !== 'MEDICAL_EMERGENCY' || !inc.requiresSafetyClearance || inc.safetyCleared) {
-        continue;
-      }
-
-      if (
-        cmd.type === 'RESUME_STATION' &&
-        inc.stationId === cmd.stationId &&
-        (!cmd.lineId || !inc.lineId || cmd.lineId === inc.lineId)
-      ) {
-        return {
-          code: 'PREMATURE_DEPARTURE_MEDICAL',
-          title: '救護活動中の発車指示（急病人対応未完了）',
-          detail: `${inc.title} の救護・安全確認が完了する前に駅抑止を解除したため、旅客事故が発生しました。`,
-          incidentId: inc.id,
-          stationId: inc.stationId,
-          lineId: inc.lineId ?? cmd.lineId ?? null,
-        };
-      }
-
-      if (
-        cmd.type === 'RESUME_TRAIN' &&
-        targetTrain &&
-        inc.stationId !== null &&
-        targetTrain.currentStationId === inc.stationId &&
-        (targetTrain.state === 'STOPPED_STATION' ||
-          targetTrain.state === 'HELD' ||
-          targetTrain.state === 'WAITING_SIGNAL' ||
-          targetTrain.state === 'TURNBACK' ||
-          targetTrain.state === 'FAULTED') &&
-        (!inc.lineId || targetTrain.lineId === inc.lineId)
-      ) {
-        return {
-          code: 'PREMATURE_DEPARTURE_MEDICAL',
-          title: '救護活動中の列車発車指示（急病人対応未完了）',
-          detail: `${inc.title} の救護・安全確認が完了する前に ${targetTrain.trainNumber} へ発車指示を出したため、旅客事故が発生しました。`,
-          incidentId: inc.id,
-          stationId: inc.stationId,
-          lineId: inc.lineId ?? targetTrain.lineId,
-        };
-      }
-    }
-
-    // 3. PROTECTION_RADIO_VIOLATION
-    for (const inc of activeIncidents) {
-      if (inc.protectionRadioActive !== true) continue;
-
-      if (
-        cmd.type === 'RESUME_SECTION' &&
-        sectionOverlapsIncident(inc, cmd.lineId, cmd.fromStationId, cmd.toStationId, cmd.direction, true)
-      ) {
-        return {
-          code: 'PROTECTION_RADIO_VIOLATION',
-          title: '防護無線発報中の区間再開違反',
-          detail: `${inc.title} による防護無線発報中に周辺区間の運転再開を指示したため、重大保安事故が発生しました。`,
-          incidentId: inc.id,
-          stationId: inc.stationId ?? cmd.fromStationId,
-          lineId: inc.lineId ?? cmd.lineId,
-        };
-      }
-
-      if (cmd.type === 'RESUME_TRAIN' && targetTrain) {
-        const trainBlock = this.network.blocks[targetTrain.currentBlockId];
-        const sameLineOrCorridor =
-          !inc.lineId ||
-          targetTrain.lineId === inc.lineId ||
-          (trainBlock !== undefined &&
-            (trainBlock.lineIds.includes(inc.lineId) ||
-              inc.blockIds.some(
-                (bid) =>
-                  !bid.startsWith('PLAT:') &&
-                  this.network.blocks[bid]?.corridorId === trainBlock.corridorId,
-              )));
-        const atOrHeadingToIncident =
-          (inc.stationId !== null &&
-            (targetTrain.currentStationId === inc.stationId ||
-              targetTrain.nextStationId === inc.stationId)) ||
-          (inc.toStationId !== null &&
-            (targetTrain.currentStationId === inc.toStationId ||
-              targetTrain.nextStationId === inc.toStationId)) ||
-          inc.blockIds.includes(targetTrain.currentBlockId);
-
-        if (sameLineOrCorridor && atOrHeadingToIncident) {
-          return {
-            code: 'PROTECTION_RADIO_VIOLATION',
-            title: '防護無線発報中の列車進行指示違反',
-            detail: `${inc.title} による防護無線発報中に ${targetTrain.trainNumber} へ運転再開を指示したため、重大保安事故が発生しました。`,
-            incidentId: inc.id,
-            stationId: inc.stationId ?? targetTrain.currentStationId,
-            lineId: inc.lineId ?? targetTrain.lineId,
-          };
-        }
-      }
-    }
-
-    // 4. HIGH_WIND_TSR_VIOLATION
-    if (cmd.type === 'SET_TSR') {
-      const weather = this.incidentManager.getWeather();
-      if (weather.windSpeedMs >= 25 && (cmd.speedKmh === null || cmd.speedKmh > 45)) {
-        const blocks = getSectionBlocksDirectional(
-          this.network,
-          cmd.lineId,
-          cmd.fromStationId,
-          cmd.toStationId,
-          cmd.direction,
-        );
-        if (blocks.some((blk) => blk.isWindProne === true)) {
-          const fromName = STATIONS[cmd.fromStationId]?.nameJa ?? cmd.fromStationId;
-          const toName = STATIONS[cmd.toStationId]?.nameJa ?? cmd.toStationId;
-          return {
-            code: 'HIGH_WIND_TSR_VIOLATION',
-            title: '強風規制違反（脱線・架線事故）',
-            detail: `風速 ${weather.windSpeedMs.toFixed(1)}m/s の強風下に橋梁・高架区間（${fromName}〜${toName}）の速度規制を${cmd.speedKmh === null ? '解除' : `${cmd.speedKmh}km/hへ緩和`}したため、重大保安事故が発生しました。`,
-            stationId: cmd.fromStationId,
-            lineId: cmd.lineId,
-          };
-        }
-      }
-    }
-
-    return null;
+    return evaluateFatalSafetyViolation(cmd, this.getSafetyContext());
   }
 
   dispatch(cmd: DispatchCommand): DispatchResult {
+    if (this.gameOver || this.scenarioCompleted) {
+      return {
+        ok: false,
+        code: 'SIMULATION_ENDED',
+        message: '業務は既に終了しています。リスタートまたは別シナリオを選択してください。',
+        soundCue: 'BLOCK_REJECT',
+      };
+    }
+
     const violation = this.checkFatalSafetyViolation(cmd);
     if (violation) {
       this.fatalViolation = violation;
@@ -1066,6 +873,15 @@ export class AtosSimulationEngine {
   }
 
   resolveMissionChoice(missionId: string, choiceId: string): DispatchResult {
+    if (this.gameOver || this.scenarioCompleted) {
+      return {
+        ok: false,
+        code: 'SIMULATION_ENDED',
+        message: '業務は既に終了しています。リスタートまたは別シナリオを選択してください。',
+        soundCue: 'BLOCK_REJECT',
+      };
+    }
+
     const mission = this.missionManager.getMissions().find((m) => m.id === missionId);
     const mRes = this.missionManager.resolveChoice(
       missionId,
@@ -1168,6 +984,24 @@ export class AtosSimulationEngine {
       if (tokyoIdx > startIdx) {
         shortTurnStationId = 'tokyo';
         destinationName = '東京地下（直通中止）';
+      }
+    }
+
+    // 御茶ノ水緊急渡り線運用時（JC支障区間手前の列車を御茶ノ水打切り）
+    if (this.throughServices.OCHANOMIZU_CROSSOVER && sched.lineId === 'JC') {
+      const startIdx = sched.startStationIndex ?? 0;
+      const ocIdx = sched.routeStations.indexOf('ochanomizu', startIdx);
+      if (ocIdx > startIdx) {
+        const westBlocked = getSegmentBlocks(this.network, 'JC', 'ochanomizu', 'yotsuya', 'DOWN').some(
+          (b) => b.suspended,
+        );
+        const eastBlocked = getSegmentBlocks(this.network, 'JC', 'kanda', 'ochanomizu', 'UP').some(
+          (b) => b.suspended,
+        );
+        if ((westBlocked && sched.direction === 'DOWN') || (eastBlocked && sched.direction === 'UP')) {
+          shortTurnStationId = 'ochanomizu';
+          destinationName = '御茶ノ水（緊急振替）';
+        }
       }
     }
 
@@ -1426,7 +1260,11 @@ export class AtosSimulationEngine {
       };
     }
 
-    const chosenType: TrainType = trainType ?? (lineId === 'JC' || lineId === 'JO' || lineId === 'JJ' ? 'RAPID' : 'LOCAL');
+    const rawType: TrainType = trainType ?? (lineId === 'JC' || lineId === 'JO' || lineId === 'JJ' ? 'RAPID' : 'LOCAL');
+    const chosenType: TrainType =
+      this.throughServices.KEIHIN_RAPID_SUSPEND && lineId === 'JK' && rawType === 'RAPID'
+        ? 'LOCAL'
+        : rawType;
     const stockId =
       chosenType === 'LIMITED_EXPRESS' && line.expressRollingStockId
         ? line.expressRollingStockId
@@ -1437,7 +1275,21 @@ export class AtosSimulationEngine {
     const trainNumber = `90${String(seq % 100).padStart(2, '0')}${suffix}`;
     const trainId = `extra-${depotId}-${lineId}-${seq}`;
 
-    const stops = buildSimpleStops(lineId, routeStations, chosenType, stockId, this.period);
+    const baseStops = buildSimpleStops(lineId, routeStations, chosenType, stockId, this.period);
+    const policy = this.applyThroughServicePolicyToScheduled({
+      id: trainId,
+      trainNumber,
+      lineId,
+      direction,
+      trainType: chosenType,
+      rollingStockId: stockId,
+      originName: STATIONS[stationId]?.nameJa ?? stationId,
+      destinationName: resolveDefaultDestination(lineId, direction, chosenType, stockId),
+      departureTimeSec: Math.round(this.simTimeSec + 12),
+      routeStations,
+      stops: baseStops,
+      isExtra: true,
+    });
     const maxSpeedKmh = Math.min(stock?.maxSpeedKmh ?? 100, line.maxSpeedKmh);
 
     const train: TrainState = {
@@ -1445,15 +1297,15 @@ export class AtosSimulationEngine {
       trainNumber,
       lineId,
       direction,
-      trainType: chosenType,
+      trainType: policy.trainType,
       rollingStockId: stockId,
       carCount: stock?.carCount ?? 10,
       lengthM: stock?.lengthM ?? 200,
       originName: STATIONS[stationId]?.nameJa ?? stationId,
-      destinationName: resolveDefaultDestination(lineId, direction, chosenType, stockId),
+      destinationName: policy.destinationName,
       routeStations,
       routeStationIndex: 0,
-      stops,
+      stops: policy.stops,
       scheduledDepartureSec: Math.round(this.simTimeSec + 12),
       currentBlockId: '',
       blockProgressM: 0,
@@ -1471,8 +1323,8 @@ export class AtosSimulationEngine {
       delaySec: 0,
       heldByDispatcher: false,
       holdStationId: null,
-      shortTurnStationId: null,
-      autoTurnback: false,
+      shortTurnStationId: policy.shortTurnStationId,
+      autoTurnback: policy.shortTurnStationId !== null,
       yieldForOvertake: false,
       isExtra: true,
       cautionMode25: false,
@@ -1485,17 +1337,20 @@ export class AtosSimulationEngine {
       betweenStationStoppedSec: 0,
     };
 
-    // 基地連絡線または折返し対応番線を優先選定
+    // 専用電留連絡線（isDepotLink）で出発方向適合の空き番線を最優先選定し、次いで折返し対応番線
     const layout = this.network.stationLayouts[stationId];
-    const preferredDepotPlat = layout?.platforms.find(
-      (p) =>
-        p.lineIds.includes(lineId) &&
-        (p.isDepotLink || p.isTurnback) &&
-        !p.faulted &&
-        !p.held &&
-        p.occupiedByTrainId === null &&
-        (!this.network.blocks[p.blockId] || canEnterBlock(this.network.blocks[p.blockId], trainId, false)),
-    );
+    const isFreeForSpawn = (p: (typeof layout)['platforms'][number]): boolean =>
+      !p.faulted &&
+      !p.held &&
+      p.occupiedByTrainId === null &&
+      platformSupportsLineDir(p, lineId, direction, 'EXIT') &&
+      (!this.network.blocks[p.blockId] || canEnterBlock(this.network.blocks[p.blockId], trainId, false));
+
+    const preferredDepotPlat =
+      layout?.platforms.find((p) => p.isDepotLink && isFreeForSpawn(p)) ??
+      layout?.platforms.find((p) => p.isTurnback && isFreeForSpawn(p)) ??
+      layout?.platforms.find((p) => isFreeForSpawn(p));
+
     const plat = selectBestPlatformForTrain(
       this.network,
       stationId,
@@ -1695,6 +1550,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       this.stationHeld,
       activeIncidents,
+      this.scopedStationHolds,
     );
 
     let listDirty = false;
@@ -1704,6 +1560,10 @@ export class AtosSimulationEngine {
       if (evt.type === 'ARRIVED_STATION') {
         const train = this.trainsById[evt.trainId];
         if (train) {
+          if (train.trainType === 'OUT_OF_SERVICE') {
+            return;
+          }
+          const isFinalTerminus = train.routeStationIndex >= train.routeStations.length - 1;
           const preArrivalCrowdPct = this.crowdManager.getState(evt.stationId)?.crowdPct ?? 0;
           const crowdEvt = this.crowdManager.onTrainArrive(
             evt.stationId,
@@ -1725,6 +1585,7 @@ export class AtosSimulationEngine {
           }
 
           if (
+            !isFinalTerminus &&
             (crowdEvt.crowdPctAfter >= 80 || preArrivalCrowdPct >= 80) &&
             this.simTimeSec - (this.lastDoorReopenByStation.get(evt.stationId) ?? -9999) >= 110
           ) {
@@ -1776,7 +1637,9 @@ export class AtosSimulationEngine {
         listDirty = true;
       } else if (evt.type === 'TURNBACK_TRIGGERED') {
         const t = this.trainsById[evt.trainId];
-        if (t) pendingTurnbacks.push(t);
+        if (t && t.autoTurnback) {
+          pendingTurnbacks.push(t);
+        }
       } else if (evt.type === 'SAFETY_VIOLATION') {
         this.safetyViolations += 1;
         this.addLog(
@@ -1800,6 +1663,7 @@ export class AtosSimulationEngine {
         this.trainsById,
         this.stationHeld,
         onPhysicsEvent,
+        this.scopedStationHolds,
       );
     }
 
@@ -1812,13 +1676,34 @@ export class AtosSimulationEngine {
     }
 
     // 車掌ドラマ：駅間缶詰（3分超停車）警告
+    // ※安全確認未完了・見合わせ・防護無線により停止待機中の場合はペナルティ0・再開要求なしの安心報告
+    const safetyCtx = this.getSafetyContext();
     for (const t of this.trainsListCache) {
-      if (t.state === 'FINISHED' || t.state === 'CANCELLED') continue;
+      if (t.state === 'FINISHED' || t.state === 'CANCELLED' || t.state === 'FAULTED') continue;
       if (
         (t.betweenStationStoppedSec ?? 0) >= 180 &&
         this.simTimeSec - (this.lastStrandedAlertByTrain.get(t.id) ?? -9999) >= 180
       ) {
         this.lastStrandedAlertByTrain.set(t.id, this.simTimeSec);
+        const safetyStop = isTrainStoppedBySafetyIncident(t, safetyCtx);
+        if (safetyStop.blocked) {
+          this.addLog(
+            'CONDUCTOR',
+            t.lineId,
+            t.nextStationId,
+            t.trainNumber,
+            `${t.trainNumber}車掌より指令、${safetyStop.reason ?? '現場の安全確認中'}のため駅間で停止待機を継続しています（安全確認完了まで進行不可）。`,
+          );
+          this.pushPopup({
+            x: t.mapX,
+            y: t.mapY - 18,
+            text: '安全確認待機中',
+            tone: 'WARN',
+            durationRealSec: 3.0,
+          });
+          continue;
+        }
+
         const lastLinePenalty = this.lastStrandedTrustPenaltyByLine.get(t.lineId) ?? -9999;
         if (this.simTimeSec - lastLinePenalty >= 180) {
           const hasLineSuspension = activeIncidents.some(
@@ -1954,12 +1839,13 @@ export class AtosSimulationEngine {
       this.scorePoints += missionRes.scoreDelta;
     }
 
-    // 健全運行時の緩やかな信頼度回復
+    // 健全運行時の緩やかな信頼度回復（失効後に放置したままの自然回復は抑止）
     if (
       crowdRes.crowdedCount === 0 &&
       crowdRes.restrictedCount === 0 &&
       activeIncidents.length === 0 &&
-      this.missionManager.getActiveMissions().length === 0
+      this.missionManager.getActiveMissions().length === 0 &&
+      (this.combo > 0 || this.missionManager.getStats().expired === 0)
     ) {
       this.trustScore = Math.min(100, this.trustScore + 0.02 * dt);
     }
@@ -2072,15 +1958,23 @@ export class AtosSimulationEngine {
     }
 
     const safeMax = Number.isFinite(maxJumpSec) ? Math.max(0, maxJumpSec) : 360;
+    const baseAudioLen = this.audioQueue.length;
+    const baseSpeechLen = this.speechQueue.length;
     let jumpedSec = 0;
 
     while (jumpedSec < safeMax && !this.scenarioCompleted && !this.gameOver) {
+      const stepAudioStart = this.audioQueue.length;
+      const stepSpeechStart = this.speechQueue.length;
       const dt = Math.min(FIXED_SUBSTEP_SEC, safeMax - jumpedSec);
       if (dt <= 0) break;
       const ev = this.stepSubstep(dt);
       jumpedSec += dt;
 
       if (this.scenarioCompleted || this.gameOver) {
+        const stopAudio = this.audioQueue.slice(stepAudioStart);
+        const stopSpeech = this.speechQueue.slice(stepSpeechStart);
+        this.audioQueue = [...this.audioQueue.slice(0, baseAudioLen), ...stopAudio].slice(-MAX_AUDIO_QUEUE);
+        this.speechQueue = [...this.speechQueue.slice(0, baseSpeechLen), ...stopSpeech].slice(-MAX_SPEECH_QUEUE);
         this.speedMultiplier = 1;
         return {
           jumpedSec: Math.round(jumpedSec),
@@ -2088,6 +1982,10 @@ export class AtosSimulationEngine {
         };
       }
       if (ev.skipStopReason) {
+        const stopAudio = this.audioQueue.slice(stepAudioStart);
+        const stopSpeech = this.speechQueue.slice(stepSpeechStart);
+        this.audioQueue = [...this.audioQueue.slice(0, baseAudioLen), ...stopAudio].slice(-MAX_AUDIO_QUEUE);
+        this.speechQueue = [...this.speechQueue.slice(0, baseSpeechLen), ...stopSpeech].slice(-MAX_SPEECH_QUEUE);
         this.speedMultiplier = 1;
         return {
           jumpedSec: Math.round(jumpedSec),
@@ -2096,6 +1994,8 @@ export class AtosSimulationEngine {
       }
     }
 
+    this.audioQueue = this.audioQueue.slice(0, baseAudioLen);
+    this.speechQueue = this.speechQueue.slice(0, baseSpeechLen);
     return {
       jumpedSec: Math.round(jumpedSec),
       reason: `${Math.round(jumpedSec)}秒進めました（新規イベントなし）。`,
@@ -2415,7 +2315,7 @@ export class AtosSimulationEngine {
       weather: this.incidentManager.getWeather(),
       kpi,
       lineSummaries: this.computeLineSummaries(),
-      trains: this.trainsListCache,
+      trains: [...this.trainsListCache],
       incidents: this.incidentManager.getIncidents().map((i) => ({ ...i, blockIds: [...i.blockIds] })),
       throughServices: { ...this.throughServices },
       stationHeld: { ...this.stationHeld },

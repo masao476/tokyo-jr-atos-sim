@@ -61,6 +61,7 @@ export const SCENARIOS: ScenarioDef[] = [
           '新宿駅山手線外回りホームにて急病人が発生。駅係員・救急隊対応のため約5分間、停車時間延長および抑止調整を実施。',
         lineId: 'JY',
         stationId: 'shinjuku',
+        direction: 'CW',
         durationSec: 300,
         tsrSpeedKmh: 25,
         suspendsTrack: false,
@@ -81,7 +82,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '新宿駅長、救急隊が到着し救護を引き継ぎました。まもなくホーム上の安全確認が完了する見込みです。',
           },
           {
-            delayOffsetSec: 285,
+            delayOffsetSec: 300,
             category: 'STATION',
             text: '新宿駅長より指令、急病人救護完了。ホーム安全よし、ドア閉め・発車準備よしです。',
           },
@@ -117,7 +118,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '新大久保駅より指令、お客様が線路側へ物を落とされたためのボタン扱いでした。現在、駅員が安全確認を実施中。',
           },
           {
-            delayOffsetSec: 230,
+            delayOffsetSec: 240,
             category: 'STATION',
             text: '新大久保駅、線路内支障物なし確認完了。25km/h注意解除後、通常運転へ戻れます。',
           },
@@ -234,7 +235,7 @@ export const SCENARIOS: ScenarioDef[] = [
         assistantHint:
           '25km/h安全確認を徹底して信頼度と予備を守るか、確認運転を省きつつ内回り増発で滞留客をさばくか、遅延状況と信頼度の余裕を見て判断してください。',
         lineId: 'JY',
-        stationId: 'osaki',
+        stationId: 'shinjuku',
         timeLimitSec: 200,
         manualMatchCommands: ['RESUME_STATION', 'RESUME_TRAIN', 'SET_TSR', 'DISPATCH_EXTRA'],
         manualSteps: [
@@ -346,7 +347,7 @@ export const SCENARIOS: ScenarioDef[] = [
         lineId: 'JY',
         stationId: 'shin-okubo',
         timeLimitSec: 180,
-        manualMatchCommands: ['SET_TSR', 'HOLD_STATION', 'RESUME_STATION', 'DISPATCH_EXTRA'],
+        manualMatchCommands: ['SET_TSR', 'HOLD_STATION', 'DISPATCH_EXTRA'],
         manualSteps: [
           {
             id: 'sc1-m3-s1',
@@ -362,7 +363,9 @@ export const SCENARIOS: ScenarioDef[] = [
             label: '新大久保〜高田馬場へ25km/h徐行を設定',
             commandTypes: ['SET_TSR'],
             targetStationId: 'shin-okubo',
+            targetToStationId: 'takadanobaba',
             targetLineId: 'JY',
+            tsrMode: 'SET',
             focusStationId: 'shin-okubo',
             completed: false,
           },
@@ -451,7 +454,9 @@ export const SCENARIOS: ScenarioDef[] = [
             label: '新大久保〜高田馬場の徐行を解除（または25km確認で再開）',
             commandTypes: ['SET_TSR', 'RESUME_SECTION', 'RESUME_STATION'],
             targetStationId: 'shin-okubo',
+            targetToStationId: 'takadanobaba',
             targetLineId: 'JY',
+            tsrMode: 'CLEAR',
             focusStationId: 'shin-okubo',
             completed: false,
           },
@@ -603,7 +608,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '1521E運転士、一部ユニット開放で起動可能か確認中。あと3分半ほどで運転再開可否を報告します。',
           },
           {
-            delayOffsetSec: 465,
+            delayOffsetSec: 480,
             category: 'DRIVER',
             text: '1521E運転士より指令、異常箇所の切り離し完了！ブレーキ緩解よし、運転再開可能です。',
           },
@@ -639,7 +644,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '品川信号係より指令、信号技術者が現場到着。リレー接点を確認中です。残り約4分半で復旧見込み。',
           },
           {
-            delayOffsetSec: 590,
+            delayOffsetSec: 600,
             category: 'ATOS',
             text: '蛇窪信号場 軌道回路の復旧を確認しました。平面交差進路の通常自動制御へ復帰できます。',
           },
@@ -654,6 +659,7 @@ export const SCENARIOS: ScenarioDef[] = [
           '大崎駅停車中の湘南新宿ライン車内で急病人が発生。乗務員と駅員で車外搬出を行うため約5分間一時停車延長。',
         lineId: 'JS',
         stationId: 'osaki',
+        direction: 'UP',
         durationSec: 300,
         suspendsTrack: false,
         radioMessages: [
@@ -663,7 +669,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '大崎駅長より指令、湘南新宿ライン北行ホームの車両内で非常通報装置が扱われました。急病人の対応を行います。',
           },
           {
-            delayOffsetSec: 285,
+            delayOffsetSec: 300,
             category: 'STATION',
             text: '大崎駅、急病人の搬出および安全確認を完了しました。続行の横須賀線・埼京線との合流順序に注意してください。',
           },
@@ -853,7 +859,6 @@ export const SCENARIOS: ScenarioDef[] = [
           'SET_THROUGH_SERVICE',
           'DISPATCH_EXTRA',
           'HOLD_TRAIN',
-          'RESUME_TRAIN',
         ],
         manualSteps: [
           {
@@ -994,7 +999,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '1701Y運転士了解、葛西臨海公園手前より45km/h徐行に入ります。横風がかなり強いです。',
           },
           {
-            delayOffsetSec: 885,
+            delayOffsetSec: 900,
             category: 'WEATHER',
             text: '荒川河口橋梁の風速低下を確認。規制条件解除見込みです。',
           },
@@ -1046,9 +1051,9 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '【降雨情報】江東・江戸川エリアに猛烈な雨雲エコー接近。総武快速線 新小岩〜錦糸町間で 55km/h 規制を発令。',
           },
           {
-            delayOffsetSec: 760,
+            delayOffsetSec: 780,
             category: 'WEATHER',
-            text: '降雨エコーが東へ抜けました。錦糸町〜新小岩間の雨量低下を確認、徐行解除可能です。',
+            text: '降雨エコーが東へ抜けました。錦糸町〜新小岩間の雨量低下を確認、総武快速線の徐行解除可能です（※湾岸部の強風には引き続き警戒してください）。',
           },
         ],
       },
@@ -1076,7 +1081,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '指令より各駅、京葉線東京〜新木場間は状況に応じて折り返し運用と案内放送を実施してください。',
           },
           {
-            delayOffsetSec: 405,
+            delayOffsetSec: 420,
             category: 'WEATHER',
             text: '湾岸強風帯が通過し風速18m/s以下を確認。安全点検完了、運転再開可能です。',
           },
@@ -1105,7 +1110,9 @@ export const SCENARIOS: ScenarioDef[] = [
             label: '京葉線 新木場〜葛西臨海公園に強風徐行（35〜45km/h）を設定',
             commandTypes: ['SET_TSR', 'SUSPEND_SECTION'],
             targetStationId: 'shin-kiba',
+            targetToStationId: 'kasai-rinkai-koen',
             targetLineId: 'JE',
+            tsrMode: 'SET',
             focusStationId: 'shin-kiba',
             completed: false,
           },
@@ -1113,6 +1120,7 @@ export const SCENARIOS: ScenarioDef[] = [
             id: 'sc3-m1-s2',
             label: '潮見〜新木場へ追加徐行 または 錦糸町から総武各停(JB)を増発',
             commandTypes: ['SET_TSR', 'DISPATCH_EXTRA'],
+            tsrMode: 'SET',
             focusStationId: 'kinshicho',
             completed: false,
           },
@@ -1206,7 +1214,9 @@ export const SCENARIOS: ScenarioDef[] = [
             label: '総武快速線 新小岩〜錦糸町に45km/h豪雨徐行を設定',
             commandTypes: ['SET_TSR'],
             targetStationId: 'kinshicho',
+            targetToStationId: 'shin-koiwa',
             targetLineId: 'JO',
+            tsrMode: 'SET',
             focusStationId: 'kinshicho',
             completed: false,
           },
@@ -1421,6 +1431,7 @@ export const SCENARIOS: ScenarioDef[] = [
             id: 'sc3-m4-s2',
             label: '東部各線（JE/JO）の徐行解除 または 総武・横須賀直通を再開',
             commandTypes: ['SET_TSR', 'SET_THROUGH_SERVICE'],
+            tsrMode: 'CLEAR',
             focusStationId: 'kinshicho',
             completed: false,
           },
@@ -1481,6 +1492,13 @@ export const SCENARIOS: ScenarioDef[] = [
                 lineId: 'JE',
                 fromStationId: 'etchujima',
                 toStationId: 'shiomi',
+                speedKmh: null,
+              },
+              {
+                type: 'SET_TSR',
+                lineId: 'JE',
+                fromStationId: 'shiomi',
+                toStationId: 'shin-kiba',
                 speedKmh: null,
               },
               {
@@ -1586,7 +1604,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '上野信号区より中間報告、浸水箇所の特定完了。予備芯線への切替作業に入ります。復旧まで約5分。',
           },
           {
-            delayOffsetSec: 770,
+            delayOffsetSec: 780,
             category: 'ATOS',
             text: '尾久〜上野間 信号設備復旧完了。試験開通確認よし、上野東京ライン直通運転を再開できます。',
           },
@@ -1617,7 +1635,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '801A運転士了解、田端出発信号より25km/hで進行します。上野・東京方面の詰まりにご注意ください。',
           },
           {
-            delayOffsetSec: 590,
+            delayOffsetSec: 600,
             category: 'ATOS',
             text: '田端〜西日暮里間 D-ATC健全性確認完了。通常速度パターンへ復帰しました。',
           },
@@ -1647,7 +1665,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '日暮里駅長了解、駅係員を3号車へ急行させます。常磐快速線上野〜北千住間は後続抑止とします。',
           },
           {
-            delayOffsetSec: 465,
+            delayOffsetSec: 480,
             category: 'DRIVER',
             text: '801H運転士、3号車ドアコック処置・締め切り扱い完了。安全よし、出発できます！',
           },
@@ -1659,13 +1677,13 @@ export const SCENARIOS: ScenarioDef[] = [
         severity: 'MEDIUM',
         title: '鶯谷〜上野間 線路内人立ち入り（防護無線）',
         description:
-          '山手線鶯谷〜上野間で線路内人立ち入りが発生し防護無線が発報。安全確認のため約6分間注意運転25km/hとなる。',
+          '山手線鶯谷〜上野間で線路内人立ち入りが発生し防護無線が発報。安全確認のため約6分間運転見合わせ・注意運転25km/hとなる。',
         lineId: 'JY',
         stationId: 'uguisudani',
         toStationId: 'ueno',
         durationSec: 360,
         tsrSpeedKmh: 25,
-        suspendsTrack: false,
+        suspendsTrack: true,
         radioMessages: [
           {
             delayOffsetSec: 0,
@@ -1678,7 +1696,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '鶯谷駅より指令、立ち入り者の保護を完了。現在は線路上の遺留物点検を行っています。',
           },
           {
-            delayOffsetSec: 350,
+            delayOffsetSec: 360,
             category: 'ATOS',
             text: '鶯谷〜上野間 線路内安全確認完了、防護無線解除。通常運転へ戻ります。',
           },
@@ -1774,31 +1792,33 @@ export const SCENARIOS: ScenarioDef[] = [
         triggerOffsetSec: 200,
         kind: 'INCIDENT_RESPONSE',
         urgency: 'HIGH',
-        title: '田端D-ATC障害・JK各停化と山手補完',
+        title: '田端D-ATC障害・JK抑止と山手補完',
         requester: '田端駅長',
         situationSummary:
           '田端〜西日暮里間の京浜東北線D-ATCが低下しています。25km/h徐行の徹底と、山手線での振替強化を行ってください。',
         speechText: '田端駅長です。京浜東北線のATC信号が低下しています。25キロ制限と山手線の増発を判断してください。',
         assistantHint:
-          '京浜東北線を各駅停車化して通過待ち・ホーム詰まりを抑えるか、快速運転を残して外回り増発で速達輸送を補うか、西日暮里周辺の混雑度で判断してください。',
+          '田端駅（JK下り）の抑止で詰まりを抑えつつ内回り増発で逃がすか、駅抑止はかけず大崎から外回り増発で西日暮里周辺の混雑を広く吸収するか判断してください。',
         lineId: 'JK',
         stationId: 'tabata',
         timeLimitSec: 200,
-        manualMatchCommands: ['SET_TSR', 'SET_THROUGH_SERVICE', 'DISPATCH_EXTRA', 'HOLD_STATION'],
+        manualMatchCommands: ['SET_TSR', 'DISPATCH_EXTRA', 'HOLD_STATION'],
         manualSteps: [
           {
             id: 'sc4-m2-s1',
             label: '京浜東北線 田端〜西日暮里に25km/h徐行を設定',
             commandTypes: ['SET_TSR'],
             targetStationId: 'tabata',
+            targetToStationId: 'nishi-nippori',
             targetLineId: 'JK',
+            tsrMode: 'SET',
             focusStationId: 'tabata',
             completed: false,
           },
           {
             id: 'sc4-m2-s2',
-            label: '京浜東北線の快速中止 または 山手線（池袋/大崎）から臨時増発',
-            commandTypes: ['SET_THROUGH_SERVICE', 'DISPATCH_EXTRA'],
+            label: '田端（JK下り）抑止 または 山手線（池袋/大崎）から臨時増発',
+            commandTypes: ['HOLD_STATION', 'DISPATCH_EXTRA'],
             focusStationId: 'ikebukuro',
             completed: false,
           },
@@ -1806,10 +1826,10 @@ export const SCENARIOS: ScenarioDef[] = [
         choices: [
           {
             id: 'sc4-m2-jk-suspend-rapid-jy',
-            label: 'JK25km/h＋各停化＋池袋JY内回り増発',
-            tag: '各停化安全',
+            label: 'JK25km/h＋田端下り抑止＋池袋JY内回り増発',
+            tag: '抑止安全',
             description:
-              '田端〜西日暮里25km/h制限とJK各停化で速度差詰まりを抑え、池袋から山手線内回り臨時便を投入します。所要時間は延びますが安全余裕が高まります。',
+              '田端〜西日暮里25km/h制限と田端駅（JK下り）発車抑止で閉塞詰まりを抑え、池袋から山手線内回り臨時便を投入します。所要時間は延びますが安全余裕が高まります。',
             commands: [
               {
                 type: 'SET_TSR',
@@ -1819,7 +1839,7 @@ export const SCENARIOS: ScenarioDef[] = [
                 speedKmh: 25,
                 reason: 'D-ATC連動障害',
               },
-              { type: 'SET_THROUGH_SERVICE', key: 'KEIHIN_RAPID_SUSPEND', active: true },
+              { type: 'HOLD_STATION', stationId: 'tabata', lineId: 'JK', direction: 'DOWN' },
               {
                 type: 'DISPATCH_EXTRA',
                 depotId: 'depot-ikebukuro',
@@ -1834,10 +1854,10 @@ export const SCENARIOS: ScenarioDef[] = [
           },
           {
             id: 'sc4-m2-jk-tsr-osaki',
-            label: 'JK25km/h＋快速維持＋大崎JY外回り増発',
-            tag: '速達維持',
+            label: 'JK25km/h＋流動維持＋大崎JY外回り増発',
+            tag: '流動維持',
             description:
-              '田端〜西日暮里を25km/h徐行にしつつ快速運転は継続、大崎から山手線外回り臨時便を回して混雑を逃がします。追いつき待ちが発生しやすくなります。',
+              '田端〜西日暮里を25km/h徐行にしつつ駅抑止は行わず、大崎から山手線外回り臨時便を回して混雑を逃がします。追いつき待ちが発生しやすくなります。',
             commands: [
               {
                 type: 'SET_TSR',
@@ -1878,10 +1898,10 @@ export const SCENARIOS: ScenarioDef[] = [
         title: '日暮里常磐車両故障・上野口滞留回避',
         requester: '日暮里駅長',
         situationSummary:
-          '常磐線快速が日暮里で戸閉故障を起こしました。上野口を抑止しつつ、尾久または大崎からの臨時列車で受け止めてください。',
+          '常磐線快速が日暮里で戸閉故障を起こしました。上野口を抑止しつつ、田町または大崎からの臨時列車で受け止めてください。',
         speechText: '日暮里駅長です。常磐快速線の車両故障で上野方面へ出られません。抑止と代替増発の指示をお願いします。',
         assistantHint:
-          '尾久のJT臨時便で北側幹線の輸送力を先に確保するか、大崎から山手線内回りを投入して東京・秋葉原・上野方面の乗客を広く吸収するか、各線の混雑を比較してください。',
+          '尾久〜上野がまだ信号故障中のため、田町のJT上り臨時で南側幹線を補うか、大崎から山手線内回りを投入して東京・秋葉原・上野方面の乗客を広く吸収するか比較してください。',
         lineId: 'JJ',
         stationId: 'nippori',
         timeLimitSec: 210,
@@ -1897,19 +1917,19 @@ export const SCENARIOS: ScenarioDef[] = [
           },
           {
             id: 'sc4-m3-s2',
-            label: '尾久（JT下り）または大崎（JY内回り）から代替列車を出区',
+            label: '田町（JT上り）または大崎（JY内回り）から代替列車を出区',
             commandTypes: ['DISPATCH_EXTRA'],
-            focusStationId: 'oku',
+            focusStationId: 'tamachi',
             completed: false,
           },
         ],
         choices: [
           {
             id: 'sc4-m3-jj-suspend-oku',
-            label: '日暮里〜上野抑止＋尾久からJT下り増発',
+            label: '日暮里〜上野抑止＋田町からJT上り増発',
             tag: '幹線優先',
             description:
-              '常磐快速線日暮里〜上野間を抑止し、回復見込みに合わせて尾久からJT下り臨時を投入します。上野以北の整理は整いますが山手線の混雑残存は大きくなります。',
+              '常磐快速線日暮里〜上野間を抑止し、尾久〜上野障害を避けて田町からJT上り臨時を投入します。品川〜東京〜上野間の幹線輸送は整いますが山手線の混雑残存は大きくなります。',
             commands: [
               {
                 type: 'SUSPEND_SECTION',
@@ -1920,10 +1940,10 @@ export const SCENARIOS: ScenarioDef[] = [
               },
               {
                 type: 'DISPATCH_EXTRA',
-                depotId: 'depot-oku',
+                depotId: 'depot-tamachi',
                 lineId: 'JT',
-                direction: 'DOWN',
-                destinationName: '上野・東京方面',
+                direction: 'UP',
+                destinationName: '品川・東京・上野',
               },
             ],
             rewardScore: 275,
@@ -1989,7 +2009,9 @@ export const SCENARIOS: ScenarioDef[] = [
             label: '山手線 鶯谷〜上野間に抑止または25km/h徐行を設定',
             commandTypes: ['SUSPEND_SECTION', 'SET_TSR'],
             targetStationId: 'uguisudani',
+            targetToStationId: 'ueno',
             targetLineId: 'JY',
+            tsrMode: 'SET',
             focusStationId: 'uguisudani',
             completed: false,
           },
@@ -2060,7 +2082,6 @@ export const SCENARIOS: ScenarioDef[] = [
                 toStationId: 'nishi-nippori',
                 speedKmh: null,
               },
-              { type: 'SET_THROUGH_SERVICE', key: 'KEIHIN_RAPID_SUSPEND', active: false },
               { type: 'SET_THROUGH_SERVICE', key: 'UENO_TOKYO', active: true },
             ],
             rewardScore: 220,
@@ -2150,7 +2171,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '御茶ノ水駅より中間報告、救急搬送完了・現場検証を継続中。運転再開見込みまで約8分です。',
           },
           {
-            delayOffsetSec: 1065,
+            delayOffsetSec: 1080,
             category: 'ATOS',
             text: '中央快速線 現場検証終了、安全確認よし！御茶ノ水〜四ツ谷間運転再開可能です。',
           },
@@ -2172,7 +2193,7 @@ export const SCENARIOS: ScenarioDef[] = [
           {
             delayOffsetSec: 0,
             category: 'DRIVER',
-            text: '1801K運転士より指令、池袋駅3番線でブレーキ不緩解発生！発車できません。救援・点検手配願います。',
+            text: '2801K運転士より指令、池袋駅3番線でブレーキ不緩解発生！発車できません。救援・点検手配願います。',
           },
           {
             delayOffsetSec: 30,
@@ -2180,9 +2201,9 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '指令了解、埼京線池袋〜新宿間を抑止。回復運転に向け板橋電留線・池袋電留線からの臨時出区を準備します。',
           },
           {
-            delayOffsetSec: 705,
+            delayOffsetSec: 720,
             category: 'DRIVER',
-            text: '1801K運転士、空気圧力復旧およびブレーキ緩解確認完了！運転再開できます。',
+            text: '2801K運転士、空気圧力復旧およびブレーキ緩解確認完了！運転再開できます。',
           },
         ],
       },
@@ -2215,7 +2236,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '電力係より報告、飛来物の除去完了。これより絶縁測定および再送電試験を実施します。',
           },
           {
-            delayOffsetSec: 1065,
+            delayOffsetSec: 1080,
             category: 'ATOS',
             text: '品川〜新橋間 送電再開よし、架線異常なし。上野東京ライン運転再開準備完了です。',
           },
@@ -2262,7 +2283,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '【落雷障害】蛇窪信号場〜西大井間で信号設備異常！JO/JS平面交差は 25km/h 注意運転および手動優先制御へ切り替えてください。',
           },
           {
-            delayOffsetSec: 590,
+            delayOffsetSec: 600,
             category: 'ATOS',
             text: '蛇窪信号場の連動装置復旧を確認。通常自動鎖錠に復帰します。',
           },
@@ -2288,7 +2309,7 @@ export const SCENARIOS: ScenarioDef[] = [
             text: '【局地豪雨】亀戸〜平井間の時間雨量が規制基準を超過！総武各駅停車は 45km/h 徐行運転へ移行します。',
           },
           {
-            delayOffsetSec: 470,
+            delayOffsetSec: 480,
             category: 'WEATHER',
             text: '東部エリア雨量低下を確認。亀戸〜平井間の降雨規制を解除可能です。',
           },
@@ -2407,12 +2428,13 @@ export const SCENARIOS: ScenarioDef[] = [
         lineId: 'JA',
         stationId: 'ikebukuro',
         timeLimitSec: 200,
-        manualMatchCommands: ['DISPATCH_EXTRA', 'HOLD_STATION', 'RESUME_STATION', 'SHORT_TURN', 'CANCEL_TRAIN'],
+        manualMatchCommands: ['DISPATCH_EXTRA', 'HOLD_STATION', 'SHORT_TURN', 'CANCEL_TRAIN'],
         manualSteps: [
           {
             id: 'sc5-m2-s1',
             label: '板橋駅を抑止 または 板橋電留線からJA上り臨時を出区',
             commandTypes: ['HOLD_STATION', 'DISPATCH_EXTRA'],
+            targetStationId: 'itabashi',
             focusStationId: 'itabashi',
             completed: false,
           },
@@ -2498,7 +2520,7 @@ export const SCENARIOS: ScenarioDef[] = [
         lineId: 'JT',
         stationId: 'shinagawa',
         timeLimitSec: 210,
-        manualMatchCommands: ['SET_THROUGH_SERVICE', 'DISPATCH_EXTRA', 'SUSPEND_SECTION', 'RESUME_STATION'],
+        manualMatchCommands: ['SET_THROUGH_SERVICE', 'DISPATCH_EXTRA', 'SUSPEND_SECTION'],
         manualSteps: [
           {
             id: 'sc5-m3-s1',
@@ -2509,7 +2531,7 @@ export const SCENARIOS: ScenarioDef[] = [
           },
           {
             id: 'sc5-m3-s2',
-            label: '尾久/田町（JT）または蒲田（JK）から代替臨時を出区',
+            label: '尾久（JT下り）または田町/蒲田（JK上り）から代替臨時を出区',
             commandTypes: ['DISPATCH_EXTRA'],
             focusStationId: 'kamata',
             completed: false,
@@ -2518,10 +2540,10 @@ export const SCENARIOS: ScenarioDef[] = [
         choices: [
           {
             id: 'sc5-m3-split-utl-oku-tamachi',
-            label: 'JT抑止＋UTL中止＋尾久・田町から増発',
+            label: 'JT抑止＋UTL中止＋尾久JT・田町JK増発',
             tag: '防護・両端投入',
             description:
-              '品川〜新橋（JT）を確実に抑止のうえ上野東京ラインを中止し、尾久と田町から臨時編成を同時投入します。予備2編成を消費しますが保安と幹線維持の両面で堅実です。',
+              '品川〜新橋（JT）を確実に抑止のうえ上野東京ラインを中止し、尾久からJT下り・田町からJK上りの臨時編成を同時投入して障害区間を避けつつ南北を補完します。',
             commands: [
               {
                 type: 'SUSPEND_SECTION',
@@ -2541,9 +2563,9 @@ export const SCENARIOS: ScenarioDef[] = [
               {
                 type: 'DISPATCH_EXTRA',
                 depotId: 'depot-tamachi',
-                lineId: 'JT',
+                lineId: 'JK',
                 direction: 'UP',
-                destinationName: '東京・上野',
+                destinationName: '東京・大宮方面',
               },
             ],
             rewardScore: 310,
@@ -2552,19 +2574,12 @@ export const SCENARIOS: ScenarioDef[] = [
           },
           {
             id: 'sc5-m3-split-utl-kamata',
-            label: 'UTL中止＋板橋確認解除＋蒲田JK増発',
+            label: 'UTL中止＋蒲田JK増発（並走振替）',
             tag: '並走振替',
             description:
-              '上野東京ラインを中止し、板橋（JA下り）を25km/h確認付きで解除のうえ蒲田から京浜東北線上り臨時で品川〜東京を補完します。予備消費を抑えつつ広く混雑を逃がします。',
+              '上野東京ラインを中止し、蒲田から京浜東北線上り臨時で品川〜東京を並走補完します（埼京線障害中は板橋の抑止を継続します）。予備消費を抑えつつ広く混雑を逃がします。',
             commands: [
               { type: 'SET_THROUGH_SERVICE', key: 'UENO_TOKYO', active: false },
-              {
-                type: 'RESUME_STATION',
-                stationId: 'itabashi',
-                lineId: 'JA',
-                direction: 'DOWN',
-                caution25: true,
-              },
               {
                 type: 'DISPATCH_EXTRA',
                 depotId: 'depot-kamata',

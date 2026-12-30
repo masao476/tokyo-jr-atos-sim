@@ -31,6 +31,7 @@ import { StationBoardPanel } from './components/StationBoardPanel';
 import { SPEED_STEPS, TopCommandBar } from './components/TopCommandBar';
 import { TrainListPanel } from './components/TrainListPanel';
 import { TutorialOverlay } from './components/TutorialOverlay';
+import { FREE_MODE_PRESETS } from './sim/data/scenarios';
 import { LINES } from './sim/data/lines';
 import { STATIONS } from './sim/data/stations';
 import { AtosSimulationEngine } from './sim/engine';
@@ -55,7 +56,7 @@ import type {
 
 type CenterViewMode = 'NETWORK' | 'LINE_STRIP' | 'INTERLOCKING' | 'SPLIT';
 type RightBottomTab = 'RADIO' | 'BOARD';
-type ToastTone = 'ok' | 'err' | 'warn' | 'info';
+type ToastTone = 'ok' | 'err' | 'warn' | 'info' | 'fatal';
 
 const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
 const BEST_RECORDS_STORAGE_KEY = 'tokyo-atos-23-records-v1';
@@ -189,6 +190,8 @@ export function App(): React.ReactElement {
   );
 
   const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
+  const [runKey, setRunKey] = useState(0);
+  const lastFreeConfigRef = useRef<FreeModeConfig>(FREE_MODE_PRESETS[0].config);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !loadOnboarded());
   const [onboardingStep, setOnboardingStep] = useState(0);
@@ -232,6 +235,15 @@ export function App(): React.ReactElement {
       setHasOpenedInterlockingOrExtra(true);
     }
   }, [centerMode]);
+
+  // Clear dangling train selection if selected train disappeared or finished/cancelled
+  useEffect(() => {
+    if (selection.kind !== 'TRAIN') return;
+    const tr = snapshot.trains.find((t) => t.id === selection.trainId);
+    if (!tr || tr.state === 'FINISHED' || tr.state === 'CANCELLED') {
+      setSelection({ kind: 'NONE' });
+    }
+  }, [selection, snapshot.trains]);
 
   const recordBestIfImproved = useCallback((next: SimulationSnapshot) => {
     if (
@@ -283,8 +295,10 @@ export function App(): React.ReactElement {
   }, [recordBestIfImproved]);
 
   const showToast = useCallback((result: DispatchResult, toneOverride?: ToastTone) => {
-    const tone: ToastTone = toneOverride ?? (result.ok ? 'ok' : 'err');
-    if (tone === 'ok' || tone === 'err') {
+    const tone: ToastTone =
+      toneOverride ??
+      (result.soundCue === 'FATAL_ACCIDENT' ? 'fatal' : result.ok ? 'ok' : 'err');
+    if (tone === 'ok' || tone === 'err' || tone === 'fatal') {
       setLastResult(result);
     }
     toastSeqRef.current += 1;
@@ -297,7 +311,7 @@ export function App(): React.ReactElement {
         setToast(null);
         toastTimerRef.current = null;
       },
-      tone === 'err' ? 5800 : 4200,
+      tone === 'fatal' ? 8000 : tone === 'err' ? 5800 : 4200,
     );
   }, []);
 
@@ -412,7 +426,7 @@ export function App(): React.ReactElement {
 
   // Dispatch wrapper with immediate sync & feedback
   const handleDispatch = useCallback(
-    (cmd: DispatchCommand, options?: { autoTurnback?: boolean }) => {
+    (cmd: DispatchCommand) => {
       const engine = engineRef.current;
       if (!engine) return;
       soundRef.current?.unlock();
@@ -421,12 +435,6 @@ export function App(): React.ReactElement {
         setHasOpenedInterlockingOrExtra(true);
       }
       const res = engine.dispatch(cmd);
-      if (res.ok && cmd.type === 'SHORT_TURN' && options?.autoTurnback !== undefined) {
-        const targetTrain = engine.getLiveRenderFrame().trains.find((t) => t.id === cmd.trainId);
-        if (targetTrain) {
-          targetTrain.autoTurnback = options.autoTurnback;
-        }
-      }
       drainAndPlayAudio();
       syncSnapshot();
       if (res.soundCue === 'FATAL_ACCIDENT') {
@@ -484,6 +492,20 @@ export function App(): React.ReactElement {
   const handleSkipToNextEvent = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
+    const curSnap = engine.getSnapshot();
+    if (curSnap.scenarioCompleted || curSnap.gameOver) {
+      syncSnapshot();
+      showToast(
+        {
+          ok: true,
+          code: 'SKIP_ENDED',
+          message: '業務は既に終了しています。',
+          soundCue: 'CLICK_OK',
+        },
+        'info',
+      );
+      return;
+    }
     soundRef.current?.unlock();
     const { jumpedSec, reason } = engine.skipToNextEvent();
     voiceRef.current?.setSpeedMultiplier(engine.getSnapshot().speedMultiplier);
@@ -633,21 +655,41 @@ export function App(): React.ReactElement {
   const handleSelectTrainById = useCallback(
     (trainId: string) => {
       const tr = engineRef.current?.getLiveRenderFrame().trains.find((t) => t.id === trainId);
+      if (!tr || tr.state === 'FINISHED' || tr.state === 'CANCELLED') {
+        showToast(
+          {
+            ok: true,
+            code: 'TRAIN_NOT_SPAWNED',
+            message: 'この列車はまだ始発駅から発車前です。',
+            soundCue: 'CLICK_OK',
+          },
+          'info',
+        );
+        return;
+      }
       setSelection({ kind: 'TRAIN', trainId });
-      const stId = tr?.currentStationId ?? tr?.nextStationId;
+      const stId = tr.currentStationId ?? tr.nextStationId;
       if (stId) setSelectedStationId(stId);
-      if (tr) triggerFocus('TRAIN', tr.id);
+      triggerFocus('TRAIN', tr.id);
     },
-    [triggerFocus],
+    [showToast, triggerFocus],
   );
 
   const handleFocusStation = useCallback(
     (stationId: string) => {
+      if (!STATIONS[stationId]) return;
+      if (
+        centerMode === 'LINE_STRIP' &&
+        selectedLineId !== 'ALL' &&
+        !LINES[selectedLineId].stations.includes(stationId)
+      ) {
+        setCenterMode('NETWORK');
+      }
       setSelectedStationId(stationId);
       setSelection({ kind: 'STATION', stationId });
       triggerFocus('STATION', stationId);
     },
-    [triggerFocus],
+    [centerMode, selectedLineId, triggerFocus],
   );
 
   const handleFocusCrowdedStation = useCallback(() => {
@@ -709,6 +751,21 @@ export function App(): React.ReactElement {
     [],
   );
 
+  const resetRunUiState = useCallback(() => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    setToast(null);
+    setModalMode(null);
+    setSelectedLineId('ALL');
+    setSelection({ kind: 'NONE' });
+    setCenterMode('NETWORK');
+    setMissionCollapsed(false);
+    setLastResult(null);
+    setRunKey((k) => k + 1);
+  }, []);
+
   const handleSelectScenario = useCallback(
     (scenarioId: string) => {
       const engine = engineRef.current;
@@ -719,32 +776,34 @@ export function App(): React.ReactElement {
       engine.loadScenario(scenarioId);
       const next = engine.getSnapshot();
       setSnapshot(next);
-      setModalMode(null);
-      setSelectedLineId('ALL');
-      setSelection({ kind: 'NONE' });
+      resetRunUiState();
       const focusSt = next.scenario?.focusStationId ?? 'tokyo';
       setSelectedStationId(focusSt);
-      setLastResult(null);
       soundRef.current?.play('ATOS_CHIME');
     },
-    [],
+    [resetRunUiState],
   );
 
-  const handleStartFreeMode = useCallback((config: FreeModeConfig) => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    soundRef.current?.unlock();
-    voiceRef.current?.cancelAll();
-    resultShownRef.current = false;
-    engine.loadFreeMode(config);
-    setSnapshot(engine.getSnapshot());
-    setModalMode(null);
-    setSelectedLineId('ALL');
-    setSelection({ kind: 'NONE' });
-    setSelectedStationId('tokyo');
-    setLastResult(null);
-    soundRef.current?.play('ATOS_CHIME');
-  }, []);
+  const handleStartFreeMode = useCallback(
+    (config: FreeModeConfig) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      lastFreeConfigRef.current = config;
+      soundRef.current?.unlock();
+      voiceRef.current?.cancelAll();
+      resultShownRef.current = false;
+      engine.loadFreeMode(config);
+      setSnapshot(engine.getSnapshot());
+      resetRunUiState();
+      setSelectedStationId('tokyo');
+      soundRef.current?.play('ATOS_CHIME');
+    },
+    [resetRunUiState],
+  );
+
+  const handleRestartFreeMode = useCallback(() => {
+    handleStartFreeMode(lastFreeConfigRef.current);
+  }, [handleStartFreeMode]);
 
   const handleTriggerIncident = useCallback(
     (input: ManualIncidentInput) => {
@@ -1058,6 +1117,11 @@ export function App(): React.ReactElement {
                   onDispatch={handleDispatch}
                   stationCrowd={selectedStationCrowd}
                   stationCrowds={snapshot.stationCrowds}
+                  incidents={snapshot.incidents}
+                  weather={snapshot.weather}
+                  stationHeld={snapshot.stationHeld}
+                  scopedStationHolds={snapshot.scopedStationHolds}
+                  network={engineRef.current!.getNetwork()}
                 />
               </div>
             )}
@@ -1094,6 +1158,11 @@ export function App(): React.ReactElement {
                     onDispatch={handleDispatch}
                     stationCrowd={selectedStationCrowd}
                     stationCrowds={snapshot.stationCrowds}
+                    incidents={snapshot.incidents}
+                    weather={snapshot.weather}
+                    stationHeld={snapshot.stationHeld}
+                    scopedStationHolds={snapshot.scopedStationHolds}
+                    network={engineRef.current!.getNetwork()}
                   />
                 </div>
               </div>
@@ -1101,6 +1170,7 @@ export function App(): React.ReactElement {
 
             {/* Mission Request Overlay & Assistant Navigator */}
             <MissionOverlay
+              key={runKey}
               missions={snapshot.missions}
               assistantAdvice={snapshot.assistantAdvice}
               assistantEnabled={assistantEnabled}
@@ -1134,6 +1204,7 @@ export function App(): React.ReactElement {
                 lastResult={lastResult}
                 incidents={snapshot.incidents}
                 weather={snapshot.weather}
+                network={engineRef.current!.getNetwork()}
                 onDispatch={handleDispatch}
                 onOpenInterlocking={handleOpenInterlocking}
               />
@@ -1212,6 +1283,7 @@ export function App(): React.ReactElement {
         onClose={() => setModalMode(null)}
         onSelectScenario={handleSelectScenario}
         onStartFreeMode={handleStartFreeMode}
+        onRestartFreeMode={handleRestartFreeMode}
         onTriggerIncident={handleTriggerIncident}
         onApplyWeather={handleApplyWeather}
       />
@@ -1256,13 +1328,15 @@ export function App(): React.ReactElement {
             aria-live="polite"
           >
             <span className="atos-toast-status">
-              {toast.tone === 'ok'
-                ? '✓ 指令完了'
-                : toast.tone === 'err'
-                  ? '✕ 連動拒否'
-                  : toast.tone === 'warn'
-                    ? '⚠ 速度制御'
-                    : '⏭ 早送り'}
+              {toast.tone === 'fatal'
+                ? '⛔ 保安事故'
+                : toast.tone === 'ok'
+                  ? '✓ 指令完了'
+                  : toast.tone === 'err'
+                    ? '✕ 連動拒否'
+                    : toast.tone === 'warn'
+                      ? '⚠ 速度制御'
+                      : '⏭ 早送り'}
             </span>
             <span className="atos-toast-msg">{toast.result.message}</span>
             <button

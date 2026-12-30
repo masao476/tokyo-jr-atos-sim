@@ -8,6 +8,16 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
+import { getValidDirectionsForDepot } from '../sim/dispatch';
+import { platformSupportsLineDir } from '../sim/interlocking';
+import {
+  getSectionFatalBlockers,
+  getStationFatalBlockers,
+  getTrainFatalBlockers,
+  getTsrFatalBlocker,
+  isTrainStoppedBySafetyIncident,
+  type SafetyEvalContext,
+} from '../sim/safety';
 import { ATC_NOTCHES, formatSignalIndication } from '../sim/signaling';
 import type {
   BlockSection,
@@ -23,6 +33,7 @@ import type {
   SignalAspect,
   StationLayout,
   ThroughServiceKey,
+  TrackNetwork,
   TrainState,
   TrainType,
   WeatherState,
@@ -41,7 +52,8 @@ export interface DispatchConsoleProps {
   lastResult: DispatchResult | null;
   incidents?: IncidentState[];
   weather?: WeatherState;
-  onDispatch: (cmd: DispatchCommand, options?: { autoTurnback?: boolean }) => void;
+  network?: TrackNetwork;
+  onDispatch: (cmd: DispatchCommand) => void;
   onOpenInterlocking: (stationId: string) => void;
 }
 
@@ -77,53 +89,21 @@ const ASPECT_COLORS: Record<SignalAspect, string> = {
 
 const ATS_ASPECT_ORDER: readonly SignalAspect[] = ['G', 'YG', 'Y', 'YY', 'R'];
 
-const OBSTRUCTION_CLEARANCE_TYPES = new Set<IncidentState['type']>([
-  'HUMAN_ACCIDENT',
-  'TRESPASS',
-  'OVERHEAD_WIRE',
-  'VEHICLE_FAULT',
-]);
+const DEFAULT_SAFE_WEATHER: WeatherState = {
+  condition: 'CLEAR',
+  precipitationMmH: 0,
+  windSpeedMs: 0,
+  rainCells: [],
+  windZones: [],
+  timeOfDayPhase: 'DAY',
+  lightingOverride: 'AUTO',
+};
 
 function formatDurationMMSS(sec: number): string {
   const safe = Math.max(0, Math.floor(Number.isFinite(sec) ? sec : 0));
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-}
-
-function sectionOverlapsIncidentClient(
-  inc: IncidentState,
-  blocks: Record<string, BlockSection>,
-  segBlocks: BlockSection[],
-  lineId: LineId,
-  fromStationId: string,
-  toStationId: string,
-  direction: DirectionId | undefined,
-  matchCorridor: boolean,
-): boolean {
-  const segBlockIds = new Set(segBlocks.map((b) => b.id));
-  const segCorridors = new Set(segBlocks.map((b) => b.corridorId));
-
-  for (const bid of inc.blockIds) {
-    if (segBlockIds.has(bid)) return true;
-    if (matchCorridor && !bid.startsWith('PLAT:')) {
-      const b = blocks[bid];
-      if (b && segCorridors.has(b.corridorId)) return true;
-    }
-  }
-
-  if (inc.lineId && inc.lineId !== lineId && !matchCorridor) return false;
-  if (inc.stationId === fromStationId || inc.stationId === toStationId) {
-    if (!inc.toStationId) {
-      if (!inc.lineId || inc.lineId === lineId) return true;
-    } else {
-      const samePair =
-        (inc.stationId === fromStationId && inc.toStationId === toStationId) ||
-        (inc.stationId === toStationId && inc.toStationId === fromStationId);
-      if (samePair && (!direction || segBlocks.length > 0)) return true;
-    }
-  }
-  return false;
 }
 
 interface ThroughServiceMeta {
@@ -202,29 +182,6 @@ const THROUGH_SERVICES_META: ThroughServiceMeta[] = [
   },
 ];
 
-function resolveDepotSpawnStation(depot: DepotSnapshotEntry, lineId: LineId): string | null {
-  const line = LINES[lineId];
-  if (!line) return null;
-  if (line.stations.includes(depot.stationId)) return depot.stationId;
-  if (depot.id === 'depot-tamachi' && lineId === 'JT') return 'shinagawa';
-  if (depot.id === 'depot-oku' && lineId === 'JS') return 'akabane';
-  return line.stations[0] ?? null;
-}
-
-function getValidDirectionsForDepot(depot: DepotSnapshotEntry, lineId: LineId): DirectionId[] {
-  const line = LINES[lineId];
-  if (!line) return ['UP'];
-  if (line.isLoop) return [...line.directions];
-  const stId = resolveDepotSpawnStation(depot, lineId);
-  if (!stId) return [...line.directions];
-  const idx = line.stations.indexOf(stId);
-  if (idx === -1) return [...line.directions];
-  const dirs: DirectionId[] = [];
-  if (idx > 0) dirs.push('UP');
-  if (idx < line.stations.length - 1) dirs.push('DOWN');
-  return dirs.length > 0 ? dirs : [...line.directions];
-}
-
 function getDirectionText(lineId: LineId, dir: DirectionId): string {
   const line = LINES[lineId];
   const label = line?.directionLabels[dir];
@@ -245,6 +202,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   lastResult,
   incidents,
   weather,
+  network,
   onDispatch,
   onOpenInterlocking,
 }) => {
@@ -254,6 +212,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   const [targetPlatStationId, setTargetPlatStationId] = useState('');
   const [targetPlatformId, setTargetPlatformId] = useState('');
   const [stationScope, setStationScope] = useState('');
+  const [armedScopedHoldKey, setArmedScopedHoldKey] = useState<string | null>(null);
   const [sectionDirection, setSectionDirection] = useState<'ALL' | DirectionId>('ALL');
   const [depotSelections, setDepotSelections] = useState<
     Partial<Record<DepotId, { lineId: LineId; direction: DirectionId }>>
@@ -269,6 +228,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   const selectedStationKey = selection.kind === 'STATION' ? selection.stationId : '';
   useEffect(() => {
     setStationScope('');
+    setArmedScopedHoldKey(null);
   }, [selectedStationKey]);
 
   const selectedSectionKey = selection.kind === 'SECTION' ? selection.sectionKey : '';
@@ -276,18 +236,44 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     setSectionDirection('ALL');
   }, [selectedSectionKey]);
 
+  const safetyCtx = useMemo<SafetyEvalContext>(() => {
+    const trainsById: Record<string, TrainState> = {};
+    for (const t of trains) {
+      trainsById[t.id] = t;
+    }
+    const evalNetwork: TrackNetwork = network ?? {
+      blocks,
+      blockOrder: Object.keys(blocks),
+      corridorBlocks: {},
+      stationLayouts,
+      depots: {} as TrackNetwork['depots'],
+      junctionPriority,
+      sectionKeys: [],
+    };
+    return {
+      network: evalNetwork,
+      trainsById,
+      incidents: incidents ?? [],
+      weather: weather ?? DEFAULT_SAFE_WEATHER,
+    };
+  }, [network, blocks, stationLayouts, junctionPriority, trains, incidents, weather]);
+
   const selectedTrain = useMemo(() => {
     if (selection.kind !== 'TRAIN') return null;
     return trains.find((t) => t.id === selection.trainId) ?? null;
   }, [selection, trains]);
 
-  // Turnback station candidates on forward route
+  // Turnback station candidates strictly on forward route (never already-departed stations or non-loop origin index 0)
   const turnbackCandidates = useMemo(() => {
     if (!selectedTrain) return [];
-    const start = Math.max(0, selectedTrain.routeStationIndex);
+    const lineDef = LINES[selectedTrain.lineId];
+    const start = selectedTrain.currentStationId
+      ? Math.max(0, selectedTrain.routeStationIndex)
+      : Math.max(0, selectedTrain.routeStationIndex + 1);
     const seen = new Set<string>();
     const out: Array<{ id: string; name: string }> = [];
     for (let i = start; i < selectedTrain.routeStations.length; i += 1) {
+      if (i === 0 && !lineDef?.isLoop) continue;
       const sid = selectedTrain.routeStations[i];
       if (seen.has(sid)) continue;
       seen.add(sid);
@@ -296,7 +282,13 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
       const layout = stationLayouts[sid];
       const canTurn =
         st.canTurnbackLines.includes(selectedTrain.lineId) ||
-        Boolean(layout?.platforms.some((p) => p.isTurnback && p.lineIds.includes(selectedTrain.lineId)));
+        Boolean(
+          layout?.platforms.some(
+            (p) =>
+              p.isTurnback &&
+              platformSupportsLineDir(p, selectedTrain.lineId, selectedTrain.direction, 'ENTRY'),
+          ),
+        );
       if (canTurn) {
         out.push({ id: sid, name: st.nameJa });
       }
@@ -313,10 +305,10 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     setTurnStationId(turnbackCandidates[0]?.id ?? '');
   }, [selectedTrain?.id, turnbackCandidates, turnStationId]);
 
-  // Upcoming stations for CHANGE_PLATFORM (must not be currentStationId)
+  // Strictly upcoming stations for CHANGE_PLATFORM (never currentStationId or departed stations)
   const aheadStations = useMemo(() => {
     if (!selectedTrain) return [];
-    const start = Math.max(0, selectedTrain.routeStationIndex);
+    const start = Math.max(0, selectedTrain.routeStationIndex + 1);
     const seen = new Set<string>();
     const out: Array<{ id: string; name: string }> = [];
     for (let i = start; i < selectedTrain.routeStations.length && out.length < 8; i += 1) {
@@ -325,7 +317,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
       seen.add(sid);
       const st = STATIONS[sid];
       if (!st || st.isJunction) continue;
-      if (stationLayouts[sid]?.platforms.some((p) => p.lineIds.includes(selectedTrain.lineId))) {
+      if (
+        stationLayouts[sid]?.platforms.some((p) =>
+          platformSupportsLineDir(p, selectedTrain.lineId, selectedTrain.direction, 'ENTRY'),
+        )
+      ) {
         out.push({ id: sid, name: st.nameJa });
       }
     }
@@ -350,7 +346,9 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     if (!selectedTrain || !targetPlatStationId) return [];
     const layout = stationLayouts[targetPlatStationId];
     if (!layout) return [];
-    return layout.platforms.filter((p) => p.lineIds.includes(selectedTrain.lineId));
+    return layout.platforms.filter((p) =>
+      platformSupportsLineDir(p, selectedTrain.lineId, selectedTrain.direction, 'ENTRY'),
+    );
   }, [selectedTrain, targetPlatStationId, stationLayouts]);
 
   useEffect(() => {
@@ -365,7 +363,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
       saved && depot.supportedLines.includes(saved.lineId)
         ? saved.lineId
         : depot.supportedLines[0] ?? 'JY';
-    const validDirs = getValidDirectionsForDepot(depot, lineId);
+    const validDirs = getValidDirectionsForDepot(depot.id, depot.stationId, lineId);
     const direction = saved && validDirs.includes(saved.direction) ? saved.direction : validDirs[0];
     return { lineId, direction };
   };
@@ -376,7 +374,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   ) => {
     const cur = getDepotForm(depot);
     const nextLine = patch.lineId ?? cur.lineId;
-    const validDirs = getValidDirectionsForDepot(depot, nextLine);
+    const validDirs = getValidDirectionsForDepot(depot.id, depot.stationId, nextLine);
     const nextDir =
       patch.direction && validDirs.includes(patch.direction)
         ? patch.direction
@@ -408,11 +406,6 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     const occCount = segBlocks.reduce((acc, b) => acc + b.occupiedByTrainIds.length, 0);
     return { segBlocks, suspended, signalFailed, minTsr, occCount };
   }, [selection, blocks, sectionDirection]);
-
-  const activeIncidents = useMemo(
-    () => (incidents ?? []).filter((inc) => inc.active && !inc.resolved),
-    [incidents],
-  );
 
   const abnormalThroughCount = THROUGH_SERVICES_META.filter(
     (m) => throughServices[m.key] !== m.normalIsTrue,
@@ -519,54 +512,8 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
           );
           const strandedSec = selectedTrain.betweenStationStoppedSec ?? 0;
 
-          const trainClearanceInc = activeIncidents.find((inc) => {
-            if (!inc.requiresSafetyClearance || inc.safetyCleared) return false;
-            if (OBSTRUCTION_CLEARANCE_TYPES.has(inc.type)) {
-              return (
-                inc.trainId === selectedTrain.id ||
-                (selectedTrain.state === 'FAULTED' &&
-                  (!inc.stationId ||
-                    selectedTrain.currentStationId === inc.stationId ||
-                    inc.blockIds.includes(selectedTrain.currentBlockId))) ||
-                inc.blockIds.includes(selectedTrain.currentBlockId)
-              );
-            }
-            if (inc.type === 'MEDICAL_EMERGENCY') {
-              return (
-                inc.stationId !== null &&
-                selectedTrain.currentStationId === inc.stationId &&
-                (selectedTrain.state === 'STOPPED_STATION' ||
-                  selectedTrain.state === 'HELD' ||
-                  selectedTrain.state === 'WAITING_SIGNAL' ||
-                  selectedTrain.state === 'TURNBACK' ||
-                  selectedTrain.state === 'FAULTED') &&
-                (!inc.lineId || selectedTrain.lineId === inc.lineId)
-              );
-            }
-            return false;
-          });
-
-          const trainBlock = blocks[selectedTrain.currentBlockId];
-          const trainProtectionInc = activeIncidents.find((inc) => {
-            if (inc.protectionRadioActive !== true) return false;
-            const sameLineOrCorridor =
-              !inc.lineId ||
-              selectedTrain.lineId === inc.lineId ||
-              (trainBlock !== undefined &&
-                (trainBlock.lineIds.includes(inc.lineId) ||
-                  inc.blockIds.some(
-                    (bid) => !bid.startsWith('PLAT:') && blocks[bid]?.corridorId === trainBlock.corridorId,
-                  )));
-            const atOrHeadingToIncident =
-              (inc.stationId !== null &&
-                (selectedTrain.currentStationId === inc.stationId ||
-                  selectedTrain.nextStationId === inc.stationId)) ||
-              (inc.toStationId !== null &&
-                (selectedTrain.currentStationId === inc.toStationId ||
-                  selectedTrain.nextStationId === inc.toStationId)) ||
-              inc.blockIds.includes(selectedTrain.currentBlockId);
-            return sameLineOrCorridor && atOrHeadingToIncident;
-          });
+          const trainBlockers = getTrainFatalBlockers(selectedTrain, safetyCtx);
+          const safetyStop = isTrainStoppedBySafetyIncident(selectedTrain, safetyCtx);
 
           return (
             <>
@@ -722,14 +669,32 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                 </div>
 
-                {strandedSec >= 60 && (
-                  <div className="atos-stranded-banner" role="status">
-                    <span className="tabular">
-                      ⚠ 駅間缶詰警告 {formatDurationMMSS(strandedSec)}
-                    </span>
-                    <span className="atos-stranded-sub">3分超で車掌無線・信頼低下</span>
-                  </div>
-                )}
+                {strandedSec >= 60 &&
+                  (safetyStop.blocked ? (
+                    <div
+                      className="atos-stranded-banner"
+                      role="status"
+                      style={{
+                        backgroundColor: '#122638',
+                        borderColor: '#38BDF8',
+                        color: '#BAE6FD',
+                      }}
+                    >
+                      <span className="tabular">
+                        🛡 現場安全確認のため停車待機中（再開厳禁） {formatDurationMMSS(strandedSec)}
+                      </span>
+                      <span className="atos-stranded-sub" style={{ color: '#93C5FD' }}>
+                        {safetyStop.reason ?? '安全確認完了まで進行不可（信頼低下なし）'}
+                      </span>
+                    </div>
+                  ) : (
+                    <div className="atos-stranded-banner" role="status">
+                      <span className="tabular">
+                        ⚠ 駅間缶詰警告 {formatDurationMMSS(strandedSec)}
+                      </span>
+                      <span className="atos-stranded-sub">3分超で車掌無線・信頼低下</span>
+                    </div>
+                  ))}
 
                 {(selectedTrain.cautionMode25 || selectedTrain.shortTurnStationId || selectedTrain.yieldForOvertake) && (
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, fontSize: 10 }}>
@@ -749,16 +714,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                 )}
 
-                {trainProtectionInc && (
-                  <div className="atos-fatal-warn-banner" role="alert">
-                    ⛔ 防護無線発報中（発進・再開厳禁）
+                {trainBlockers.map((b, idx) => (
+                  <div key={`${b.code}-${idx}`} className="atos-fatal-warn-banner" role="alert">
+                    ⛔ {b.title}（強行再開すると重大保安事故・即業務停止）
                   </div>
-                )}
-                {trainClearanceInc && (
-                  <div className="atos-fatal-warn-banner" role="alert">
-                    ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
-                  </div>
-                )}
+                ))}
 
                 <div className="atos-btn-grid">
                   <button
@@ -805,6 +765,23 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     自動折返
                   </label>
                 </div>
+                {selectedTrain.state === 'TURNBACK' && selectedTrain.currentStationId && (
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--ok"
+                    style={{ marginBottom: 6, width: '100%' }}
+                    onClick={() =>
+                      onDispatch({
+                        type: 'SHORT_TURN',
+                        trainId: selectedTrain.id,
+                        turnStationId: selectedTrain.currentStationId!,
+                        autoTurnback: true,
+                      })
+                    }
+                  >
+                    折返実行（{STATIONS[selectedTrain.currentStationId]?.nameJa ?? selectedTrain.currentStationId}）
+                  </button>
+                )}
                 {turnbackCandidates.length === 0 ? (
                   <div style={{ fontSize: 10.5, color: 'var(--atos-text-muted)' }}>
                     前方経路に折返し設備のある駅がありません
@@ -828,14 +805,12 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                       className="atos-btn atos-btn--sm atos-btn--active"
                       disabled={!turnStationId}
                       onClick={() =>
-                        onDispatch(
-                          {
-                            type: 'SHORT_TURN',
-                            trainId: selectedTrain.id,
-                            turnStationId,
-                          },
-                          { autoTurnback: autoTurnbackChecked },
-                        )
+                        onDispatch({
+                          type: 'SHORT_TURN',
+                          trainId: selectedTrain.id,
+                          turnStationId,
+                          autoTurnback: autoTurnbackChecked,
+                        })
                       }
                     >
                       打切設定
@@ -981,20 +956,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
               return { key, lineId: lid as LineId, direction: dir as DirectionId };
             });
 
-          const stationClearanceInc = activeIncidents.find(
-            (inc) =>
-              Boolean(inc.requiresSafetyClearance) &&
-              !inc.safetyCleared &&
-              (OBSTRUCTION_CLEARANCE_TYPES.has(inc.type) || inc.type === 'MEDICAL_EMERGENCY') &&
-              inc.stationId === st.id &&
-              (!scopedLineId || !inc.lineId || scopedLineId === inc.lineId),
-          );
-
-          const stationProtectionInc = activeIncidents.find(
-            (inc) =>
-              inc.protectionRadioActive === true &&
-              (inc.stationId === st.id || inc.toStationId === st.id) &&
-              (!scopedLineId || !inc.lineId || scopedLineId === inc.lineId),
+          const stationBlockers = getStationFatalBlockers(
+            st.id,
+            scopedLineId,
+            scopedDirection,
+            safetyCtx,
           );
 
           return (
@@ -1050,26 +1016,59 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     const lineDef = LINES[h.lineId];
                     const lineShort = lineDef?.shortName ?? h.lineId;
                     const dirText = lineDef?.directionLabels[h.direction] ?? h.direction;
+                    const pillBlockers = getStationFatalBlockers(
+                      st.id,
+                      h.lineId,
+                      h.direction,
+                      safetyCtx,
+                    );
+                    const isHazard = pillBlockers.length > 0;
+                    const isArmed = armedScopedHoldKey === h.key;
                     return (
-                      <span key={h.key} className="atos-scoped-hold-pill">
+                      <span
+                        key={h.key}
+                        className="atos-scoped-hold-pill"
+                        style={
+                          isHazard
+                            ? {
+                                borderColor: '#EF4444',
+                                backgroundColor: isArmed ? '#450A0A' : '#2C1114',
+                                color: '#FCA5A5',
+                              }
+                            : undefined
+                        }
+                      >
                         <span>
+                          {isHazard ? '⛔ ' : ''}
                           {lineShort} {dirText} 抑止中
+                          {isArmed ? '（再押下で強行解除）' : ''}
                         </span>
                         <button
                           type="button"
                           className="atos-scoped-hold-release"
-                          title={`${lineShort} ${dirText}の抑止を解除`}
+                          title={
+                            isHazard
+                              ? isArmed
+                                ? `警告：再クリックで強行解除（${pillBlockers[0].title}）`
+                                : `安全確認中（${pillBlockers[0].title}）。解除するには2回クリック`
+                              : `${lineShort} ${dirText}の抑止を解除`
+                          }
                           aria-label={`${lineShort} ${dirText}の抑止を解除`}
-                          onClick={() =>
+                          onClick={() => {
+                            if (isHazard && !isArmed) {
+                              setArmedScopedHoldKey(h.key);
+                              return;
+                            }
+                            setArmedScopedHoldKey(null);
                             onDispatch({
                               type: 'RESUME_STATION',
                               stationId: st.id,
                               lineId: h.lineId,
                               direction: h.direction,
-                            })
-                          }
+                            });
+                          }}
                         >
-                          ×
+                          {isArmed ? '!' : '×'}
                         </button>
                       </span>
                     );
@@ -1111,16 +1110,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </select>
               </div>
 
-              {stationProtectionInc && (
-                <div className="atos-fatal-warn-banner" role="alert">
-                  ⛔ 防護無線発報中（発進・再開厳禁）
+              {stationBlockers.map((b, idx) => (
+                <div key={`${b.code}-${idx}`} className="atos-fatal-warn-banner" role="alert">
+                  ⛔ {b.title}（強行再開すると重大保安事故・即業務停止）
                 </div>
-              )}
-              {stationClearanceInc && (
-                <div className="atos-fatal-warn-banner" role="alert">
-                  ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
-                </div>
-              )}
+              ))}
 
               <div className="atos-btn-grid">
                 <button
@@ -1210,41 +1204,28 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
             sectionDirection !== 'ALL' ? { direction: sectionDirection } : {};
           const dirFilter = sectionDirection !== 'ALL' ? sectionDirection : undefined;
 
-          const sectionClearanceInc = activeIncidents.find(
-            (inc) =>
-              Boolean(inc.requiresSafetyClearance) &&
-              !inc.safetyCleared &&
-              OBSTRUCTION_CLEARANCE_TYPES.has(inc.type) &&
-              sectionOverlapsIncidentClient(
-                inc,
-                blocks,
-                sectionInfo.segBlocks,
-                selection.lineId,
-                selection.fromStationId,
-                selection.toStationId,
-                dirFilter,
-                false,
-              ),
+          const sectionBlockers = getSectionFatalBlockers(
+            selection.lineId,
+            selection.fromStationId,
+            selection.toStationId,
+            dirFilter,
+            safetyCtx,
           );
-
-          const sectionProtectionInc = activeIncidents.find(
-            (inc) =>
-              inc.protectionRadioActive === true &&
-              sectionOverlapsIncidentClient(
-                inc,
-                blocks,
-                sectionInfo.segBlocks,
-                selection.lineId,
-                selection.fromStationId,
-                selection.toStationId,
-                dirFilter,
-                true,
-              ),
-          );
-
-          const hasHighWindHazard =
-            (weather?.windSpeedMs ?? 0) >= 25 &&
-            sectionInfo.segBlocks.some((b) => b.isWindProne === true);
+          const tsrFatalBlocker =
+            getTsrFatalBlocker(
+              selection.lineId,
+              selection.fromStationId,
+              selection.toStationId,
+              null,
+              safetyCtx,
+            ) ??
+            getTsrFatalBlocker(
+              selection.lineId,
+              selection.fromStationId,
+              selection.toStationId,
+              60,
+              safetyCtx,
+            );
 
           return (
             <div className="atos-console-section">
@@ -1292,7 +1273,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   value={sectionDirection}
                   onChange={(e) => setSectionDirection(e.target.value as 'ALL' | DirectionId)}
                 >
-                  <option value="ALL">上下両方向</option>
+                  <option value="ALL">{line.isLoop ? '内外両方向' : '上下両方向'}</option>
                   {line.directions.map((dir) => (
                     <option key={dir} value={dir}>
                       {line.directionLabels[dir] ?? dir}
@@ -1301,16 +1282,11 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 </select>
               </div>
 
-              {sectionProtectionInc && (
-                <div className="atos-fatal-warn-banner" role="alert">
-                  ⛔ 防護無線発報中（発進・再開厳禁）
+              {sectionBlockers.map((b, idx) => (
+                <div key={`${b.code}-${idx}`} className="atos-fatal-warn-banner" role="alert">
+                  ⛔ {b.title}（強行再開すると重大保安事故・即業務停止）
                 </div>
-              )}
-              {sectionClearanceInc && (
-                <div className="atos-fatal-warn-banner" role="alert">
-                  ⛔ 現場確認中・再開厳禁（強行再開すると重大保安事故・即業務停止）
-                </div>
-              )}
+              ))}
 
               <div className="atos-btn-grid">
                 <button
@@ -1355,9 +1331,9 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     {sectionInfo.minTsr !== null ? `現在 ${sectionInfo.minTsr}km/h` : '規制なし'}
                   </span>
                 </div>
-                {hasHighWindHazard && (
+                {tsrFatalBlocker && (
                   <div className="atos-fatal-warn-banner" role="alert" style={{ marginBottom: 4 }}>
-                    ⛔ 強風25m/s超（徐行解除すると重大保安事故・即業務停止）
+                    ⛔ 強風25m/s超：45km/h超・解除は重大保安事故（即業務停止）
                   </div>
                 )}
                 <div className="atos-btn-grid-4">
@@ -1455,7 +1431,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
             <div className="atos-section-label">車両基地 臨時特発出区（全8拠点）</div>
             {depots.map((depot) => {
               const { lineId, direction } = getDepotForm(depot);
-              const validDirs = getValidDirectionsForDepot(depot, lineId);
+              const validDirs = getValidDirectionsForDepot(depot.id, depot.stationId, lineId);
               const isEmpty = depot.spareCount <= 0;
               const coolingSec = Math.ceil(depot.cooldownRemainingSec ?? 0);
               const isCooling = coolingSec > 0;

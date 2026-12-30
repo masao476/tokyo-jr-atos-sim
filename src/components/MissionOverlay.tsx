@@ -7,7 +7,7 @@
  * Matte JR East ATOS control-room palette; zero external assets.
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
 import type {
@@ -210,6 +210,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
 }) => {
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const [openHintIds, setOpenHintIds] = useState<Record<string, boolean>>({});
+  const [showAllMissions, setShowAllMissions] = useState(false);
 
   const isCollapsed = collapsed ?? internalCollapsed;
   const handleToggleHint = (missionId: string): void => {
@@ -229,12 +230,32 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
   const activeMissions = missions
     .filter((m) => m.status === 'ACTIVE' || m.status === 'MANUAL_TRACKING')
     .sort((a, b) => {
+      const aUrgent = a.remainingSec <= 30 ? 1 : 0;
+      const bUrgent = b.remainingSec <= 30 ? 1 : 0;
+      if (aUrgent !== bUrgent) return bUrgent - aUrgent;
       const rankDiff = URGENCY_RANK[b.urgency] - URGENCY_RANK[a.urgency];
       if (rankDiff !== 0) return rankDiff;
       return a.remainingSec - b.remainingSec;
     });
 
-  const visibleMissions = activeMissions.slice(0, 2);
+  const activeIdsKey = activeMissions.map((m) => m.id).join(',');
+  useEffect(() => {
+    const activeSet = new Set(activeIdsKey ? activeIdsKey.split(',') : []);
+    setOpenHintIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.every((k) => activeSet.has(k))) return prev;
+      const next: Record<string, boolean> = {};
+      for (const k of keys) {
+        if (activeSet.has(k)) next[k] = prev[k];
+      }
+      return next;
+    });
+    if (activeSet.size <= 2) {
+      setShowAllMissions(false);
+    }
+  }, [activeIdsKey]);
+
+  const visibleMissions = showAllMissions ? activeMissions : activeMissions.slice(0, 2);
   const overflowCount = Math.max(0, activeMissions.length - 2);
   const topUrgency: MissionUrgency = activeMissions[0]?.urgency ?? 'NORMAL';
   const topUrgencyMeta = URGENCY_META[topUrgency];
@@ -278,7 +299,6 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
             <button
               type="button"
               className={`atos-mission-collapsed-pill urgency-${topUrgency}`}
-              data-tour="mission-dock"
               onClick={handleToggleCollapsed}
               title="要請パネルを展開"
               aria-expanded={false}
@@ -382,23 +402,28 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                     指令要請 ({activeMissions.length})
                   </span>
                   {overflowCount > 0 && (
-                    <span
+                    <button
+                      type="button"
                       className="atos-mission-queue-badge"
+                      onClick={() => setShowAllMissions((prev) => !prev)}
+                      title={showAllMissions ? '上位2件のみ表示' : '待機中の要請もすべて表示'}
+                      aria-expanded={showAllMissions}
                       style={{
                         padding: '1px 5px',
                         borderRadius: 3,
-                        backgroundColor: '#182230',
-                        border: '1px solid #384A62',
-                        color: '#CBD5E1',
+                        backgroundColor: showAllMissions ? '#0F2536' : '#182230',
+                        border: `1px solid ${showAllMissions ? '#38BDF8' : '#384A62'}`,
+                        color: showAllMissions ? '#BAE6FD' : '#CBD5E1',
                         fontSize: 9.5,
                         fontWeight: 700,
                         fontFamily: FONT_MONO,
                         fontVariantNumeric: 'tabular-nums',
                         whiteSpace: 'nowrap',
+                        cursor: 'pointer',
                       }}
                     >
-                      +{overflowCount}件待機
-                    </span>
+                      {showAllMissions ? '2件表示' : `+${overflowCount}件待機`}
+                    </button>
                   )}
                 </div>
                 <button
@@ -466,7 +491,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                         'atos-mission-card',
                         `urgency-${mission.urgency}`,
                         isTracking ? 'is-manual-tracking' : '',
-                        isUrgent ? 'atos-mission-card--urgent' : '',
+                        isUrgentPulse ? 'atos-mission-card--urgent' : '',
                       ]
                         .filter(Boolean)
                         .join(' ')}
@@ -566,7 +591,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                           className="atos-mission-head-actions"
                           style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}
                         >
-                          {!isTracking && hasHint && (
+                          {hasHint && (
                             <button
                               type="button"
                               className={`atos-mission-icon-btn atos-mission-hint-toggle-btn ${
@@ -722,8 +747,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                         {mission.situationSummary}
                       </div>
 
-                      {/* Optional Spoiler-Free Assistant Hint (hidden by default; never shown in MANUAL_TRACKING) */}
-                      {!isTracking && hasHint && isHintOpen && (
+                      {/* Optional Spoiler-Free Assistant Hint */}
+                      {hasHint && isHintOpen && (
                         <div
                           className="atos-mission-hint"
                           style={{
@@ -1047,6 +1072,11 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                             const isCooling =
                               !isDepleted &&
                               depotStatuses.some((s) => s.tone === 'COOLING');
+                            const hasNoDepotCommand =
+                              mission.kind === 'CROWD_RELIEF' &&
+                              choice.id === 'extra-dispatch' &&
+                              choice.commands.length === 0;
+                            const isDisabled = isDepleted || isCooling || hasNoDepotCommand;
                             const statusTooltipNotes = depotStatuses
                               .filter((s) => s.tone !== 'READY')
                               .map((s) => s.tooltip);
@@ -1065,8 +1095,9 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                                       ? ' is-depot-cooling'
                                       : ''
                                 }`}
+                                disabled={isDisabled}
                                 onClick={() => onSelectChoice(mission.id, choice.id)}
-                                aria-disabled={isDepleted || undefined}
+                                aria-disabled={isDisabled || undefined}
                                 title={buttonTitle || undefined}
                                 style={{
                                   display: 'flex',
@@ -1082,8 +1113,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                                   }`,
                                   color: '#E5ECF3',
                                   textAlign: 'left',
-                                  opacity: isDepleted ? 0.72 : 1,
-                                  cursor: 'pointer',
+                                  opacity: isDisabled ? 0.65 : 1,
+                                  cursor: isDisabled ? 'not-allowed' : 'pointer',
                                 }}
                               >
                                 <div

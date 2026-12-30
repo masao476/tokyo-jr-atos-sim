@@ -1761,6 +1761,13 @@
   color: #e0f2fe;
 }
 
+.atos-toast.is-fatal {
+  background-color: #3f0912;
+  border-color: #ef4444;
+  color: #fef2f2;
+  box-shadow: 0 0 0 1px rgba(239, 68, 68, 0.5), 0 8px 24px rgba(0, 0, 0, 0.65);
+}
+
 /* ==========================================================================
    9. Harmonizing Agent 7 (atos-map-*) & Agent 8 (atos-il-*, atos-board-*)
    Without modifying their component files.

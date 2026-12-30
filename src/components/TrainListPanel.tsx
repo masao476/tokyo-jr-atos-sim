@@ -49,8 +49,9 @@ function priorityScore(train: TrainState): number {
   if (train.state === 'FAULTED') return 0;
   if (train.state === 'HELD' || train.heldByDispatcher) return 1;
   if (train.state === 'WAITING_SIGNAL') return 2;
-  if (train.delaySec >= 60) return 3;
-  return 4;
+  if (train.state === 'TURNBACK') return 3;
+  if (train.delaySec >= 60) return 4;
+  return 5;
 }
 
 function formatLocation(train: TrainState): string {
@@ -79,10 +80,14 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
     return map;
   }, [lineSummaries]);
 
+  const activeTrains = useMemo(
+    () => trains.filter((t) => t.state !== 'FINISHED' && t.state !== 'CANCELLED'),
+    [trains],
+  );
+
   const filteredTrains = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = trains.filter((t) => {
-      if (t.state === 'FINISHED' || t.state === 'CANCELLED') return false;
+    const list = activeTrains.filter((t) => {
       if (selectedLineId !== 'ALL' && t.lineId !== selectedLineId) return false;
       if (!q) return true;
       const line = LINES[t.lineId];
@@ -116,11 +121,11 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
     });
 
     return list;
-  }, [trains, selectedLineId, query, sortMode]);
+  }, [activeTrains, selectedLineId, query, sortMode]);
 
   const totalDelayed = useMemo(
-    () => trains.filter((t) => t.delaySec >= 60).length,
-    [trains],
+    () => activeTrains.filter((t) => t.delaySec >= 60).length,
+    [activeTrains],
   );
 
   return (
@@ -153,7 +158,7 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
         >
           <span className="atos-line-chip-id">ALL</span>
           <span className="atos-line-chip-meta">
-            <span>{trains.length}</span>
+            <span>{activeTrains.length}</span>
             {totalDelayed > 0 && <span className="atos-line-chip-delay">!{totalDelayed}</span>}
           </span>
         </button>
@@ -277,8 +282,30 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
                       ? '⚠ 車両故障'
                       : isHeld
                         ? `抑止 · ${formatLocation(train)}`
-                        : formatLocation(train)}
+                        : train.state === 'TURNBACK'
+                          ? `折返 · ${formatLocation(train)}`
+                          : train.state === 'WAITING_SIGNAL'
+                            ? `信号待 · ${formatLocation(train)}`
+                            : formatLocation(train)}
                   </span>
+                  {train.isExtra && (
+                    <span
+                      className="atos-stranded-badge"
+                      style={{ color: '#6EE7B7', borderColor: '#059669', backgroundColor: '#0A291F' }}
+                      title="臨時特発列車"
+                    >
+                      臨
+                    </span>
+                  )}
+                  {train.cautionMode25 && (
+                    <span
+                      className="atos-stranded-badge"
+                      style={{ color: '#FCD34D', borderColor: '#92400E', backgroundColor: '#2B1F0A' }}
+                      title="25km/h注意運転中"
+                    >
+                      25徐
+                    </span>
+                  )}
                   {isStranded && (
                     <span
                       className="atos-stranded-badge tabular"

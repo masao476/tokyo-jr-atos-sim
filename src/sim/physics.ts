@@ -26,7 +26,7 @@ import { LINES } from './data/lines';
 import { ROLLING_STOCK } from './data/rollingStock';
 import { STATIONS } from './data/stations';
 import { getSegmentBlocks } from './data/tracks';
-import { canEnterBlock, getTrainEffectiveSignal } from './signaling';
+import { canEnterBlock, getTrainEffectiveSignal, isStationDirectionHeld } from './signaling';
 import {
   autoSetStationRoutePRC,
   releaseAllRoutesForTrain,
@@ -439,7 +439,7 @@ export function getTrainNextBlock(train: TrainState, network: TrackNetwork): Blo
 
   for (let i = 0; i < layout.platforms.length; i += 1) {
     const p = layout.platforms[i];
-    if (p.lineIds.includes(train.lineId)) {
+    if (p.lineIds.includes(train.lineId) && curBlk.nextBlockIds.includes(p.blockId)) {
       const blk = network.blocks[p.blockId];
       if (blk) return blk;
     }
@@ -720,6 +720,10 @@ function computeSegmentProgressRatio(
 ): number {
   const pair = resolveNextStationPair(train);
   if (!pair) return 0;
+  // 既に到着駅ホーム閉塞に進入済みの場合は進捗 1.0 を返す（到着時の遅延スパイク防止）
+  if (train.currentBlockId.startsWith(`PLAT:${pair.toStationId}:`)) {
+    return 1;
+  }
   const segBlocks = getCachedSegmentBlocks(
     cache,
     network,
@@ -782,17 +786,35 @@ function updateTrainDelay(
   }
 }
 
-function updateBetweenStationStoppedSec(train: TrainState, dt: number): void {
-  const onPlatform = isPlatformBlockId(train.currentBlockId);
+function updateBetweenStationStoppedSec(
+  train: TrainState,
+  dt: number,
+  targetSpeedKmh: number = 0,
+): void {
+  const isPlat = isPlatformBlockId(train.currentBlockId);
+  const platStId = isPlat ? train.currentBlockId.split(':')[1] : null;
+  const onPassengerPlatform = isPlat && !(platStId && STATIONS[platStId]?.isJunction);
+
   if (
-    !onPlatform &&
-    train.speedKmh < 1 &&
-    (train.state === 'WAITING_SIGNAL' || train.state === 'HELD' || train.state === 'RUNNING')
+    train.state === 'TURNBACK' ||
+    train.state === 'FAULTED' ||
+    train.state === 'FINISHED' ||
+    train.state === 'CANCELLED' ||
+    train.state === 'STOPPED_STATION' ||
+    onPassengerPlatform ||
+    train.speedKmh >= 5
   ) {
+    train.betweenStationStoppedSec = 0;
+    return;
+  }
+
+  const isStalledBetweenStations =
+    train.state === 'WAITING_SIGNAL' ||
+    train.state === 'HELD' ||
+    (train.state === 'RUNNING' && train.speedKmh < 1 && targetSpeedKmh < 1);
+  if (isStalledBetweenStations) {
     train.betweenStationStoppedSec =
       Math.max(0, safeNum(train.betweenStationStoppedSec ?? 0, 0)) + dt;
-  } else if (train.speedKmh >= 5 || onPlatform || train.state === 'STOPPED_STATION') {
-    train.betweenStationStoppedSec = 0;
   }
 }
 
@@ -812,6 +834,7 @@ function handleStationArrival(
 
   train.speedKmh = 0;
   train.targetSpeedKmh = 0;
+  train.atcLimitKmh = 0;
   train.betweenStationStoppedSec = 0;
   train.state = 'STOPPED_STATION';
   train.currentStationId = stationId;
@@ -826,9 +849,11 @@ function handleStationArrival(
   }
   train.nextStationId = train.routeStations[train.routeStationIndex + 1] ?? null;
 
-  // 25km/h 警戒運転モードは次駅到着・確認完了で解除
-  const clearedCautionCheck = train.cautionMode25;
-  train.cautionMode25 = false;
+  // 25km/h 警戒運転モードは信号場以外の旅客駅到着・確認完了で解除
+  const clearedCautionCheck = train.cautionMode25 && !STATIONS[stationId]?.isJunction;
+  if (clearedCautionCheck) {
+    train.cautionMode25 = false;
+  }
 
   const stop = getStopForStationIndex(train, train.routeStationIndex);
   const scheduledDwell = stop && !stop.pass && stop.dwellSec > 0 ? stop.dwellSec : stdDwell;
@@ -839,8 +864,21 @@ function handleStationArrival(
     train.delaySec = Math.max(0, Math.round(simTimeSec - expectedArrSec));
   }
 
-  // 尾端開放（駅ホーム長 >= 列車長なら接近閉塞および R_IN 進路を即時開放）
+  // 尾端開放（駅ホーム長 >= 列車長またはホーム先端まで停止完了時は接近閉塞・R_IN進路を強制開放）
   releaseTailBlocks(cache, network, train, stationId, onEvent);
+  if (train.blockProgressM >= platformBlock.lengthM - 1) {
+    const vacated: string[] = [];
+    for (let i = train.occupiedBlockIds.length - 1; i >= 0; i -= 1) {
+      const bid = train.occupiedBlockIds[i];
+      if (bid === train.currentBlockId || isPlatformBlockId(bid)) continue;
+      train.occupiedBlockIds.splice(i, 1);
+      removeTrainFromBlock(cache, network, bid, train.id);
+      vacated.push(bid);
+    }
+    if (vacated.length > 0) {
+      releaseClearedRoutesForVacated(cache, network, train, vacated, stationId, onEvent);
+    }
+  }
   recomputeTrainCoordinates(train, network);
 
   onEvent?.({
@@ -875,6 +913,7 @@ export function stepTrainPhysics(
   trainsById: Record<string, TrainState>,
   stationHeld: Record<string, boolean>,
   onEvent?: (evt: PhysicsEvent) => void,
+  scopedStationHolds?: Record<string, boolean>,
 ): void {
   if (!Number.isFinite(dtSec) || dtSec <= 0) return;
   if (train.state === 'CANCELLED' || train.state === 'FINISHED') return;
@@ -892,6 +931,7 @@ export function stepTrainPhysics(
   if (!currentBlock) {
     train.speedKmh = 0;
     train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
     return;
   }
 
@@ -911,6 +951,7 @@ export function stepTrainPhysics(
     if (conflictingOccupant !== undefined) {
       train.speedKmh = 0;
       train.targetSpeedKmh = 0;
+      train.atcLimitKmh = 0;
       train.aspect = 'R';
       onEvent?.({
         type: 'SAFETY_VIOLATION',
@@ -938,13 +979,16 @@ export function stepTrainPhysics(
   // --- 1. FAULTED（車両故障）: 減速停止維持（復帰は incidents.ts が管理） ---
   if (train.state === 'FAULTED') {
     train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
     train.aspect = 'R';
+    train.betweenStationStoppedSec = 0;
     if (train.speedKmh > 0) {
       train.speedKmh = Math.max(0, train.speedKmh - serviceDecelKmhPerSec * dt);
       const rollM = (train.speedKmh / 3.6) * dt;
       const clampedRoll = Math.min(rollM, Math.max(0, currentBlock.lengthM - train.blockProgressM));
       train.blockProgressM += clampedRoll;
       train.distanceTraveledM += clampedRoll;
+      releaseTailBlocks(cache, network, train, null, onEvent);
       recomputeTrainCoordinates(train, network);
     }
     updateTrainDelay(cache, train, simTimeSec, network);
@@ -955,7 +999,9 @@ export function stepTrainPhysics(
   if (train.state === 'TURNBACK') {
     train.speedKmh = 0;
     train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
     train.aspect = 'R';
+    train.betweenStationStoppedSec = 0;
     updateTrainDelay(cache, train, simTimeSec, network);
     return;
   }
@@ -963,6 +1009,7 @@ export function stepTrainPhysics(
   // --- 3. HELD または指令抑止中 ---
   if (train.state === 'HELD' || train.heldByDispatcher) {
     train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
     train.aspect = 'R';
     if (train.speedKmh > 0) {
       train.speedKmh = Math.max(0, train.speedKmh - serviceDecelKmhPerSec * dt);
@@ -970,9 +1017,10 @@ export function stepTrainPhysics(
       const clampedRoll = Math.min(rollM, Math.max(0, currentBlock.lengthM - train.blockProgressM));
       train.blockProgressM += clampedRoll;
       train.distanceTraveledM += clampedRoll;
+      releaseTailBlocks(cache, network, train, null, onEvent);
       recomputeTrainCoordinates(train, network);
     }
-    updateBetweenStationStoppedSec(train, dt);
+    updateBetweenStationStoppedSec(train, dt, 0);
     updateTrainDelay(cache, train, simTimeSec, network);
     return;
   }
@@ -981,6 +1029,7 @@ export function stepTrainPhysics(
   if (train.state === 'STOPPED_STATION') {
     train.speedKmh = 0;
     train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
     train.betweenStationStoppedSec = 0;
 
     const stationId = train.currentStationId ?? currentBlock.fromStationId;
@@ -1004,6 +1053,21 @@ export function stepTrainPhysics(
       train.state = 'TURNBACK';
       train.turnbackPending = false;
       train.aspect = 'R';
+      // 折り返し移行時に現在ホーム以外の尾端閉塞・他駅進路をクリーンアップ
+      for (let i = train.occupiedBlockIds.length - 1; i >= 0; i -= 1) {
+        const bid = train.occupiedBlockIds[i];
+        if (bid === train.currentBlockId) continue;
+        train.occupiedBlockIds.splice(i, 1);
+        removeTrainFromBlock(cache, network, bid, train.id);
+      }
+      for (const [stId, stLayout] of Object.entries(network.stationLayouts)) {
+        if (stId === stationId) continue;
+        for (const r of stLayout.routes) {
+          if (r.locked && r.lockedByTrainId === train.id) {
+            releaseRoute(network, stId, r.id, train.id);
+          }
+        }
+      }
       recomputeTrainCoordinates(train, network);
       onEvent?.({
         type: 'TURNBACK_TRIGGERED',
@@ -1030,13 +1094,17 @@ export function stepTrainPhysics(
       return;
     }
 
-    // 駅抑止・個別駅抑止・番線抑止中は発車見送り（他番線の運行は継続）
+    // 駅抑止・スコープ抑止・個別駅抑止・番線抑止中は発車見送り（他番線の運行は継続）
     const plat =
       cache.platformByBlockId.get(train.currentBlockId) ??
       (train.assignedPlatformId
         ? cache.platformByBlockId.get(`PLAT:${stationId}:${train.assignedPlatformId}`)
         : undefined);
-    if (stationHeld[stationId] || train.holdStationId === stationId || plat?.held) {
+    const heldForExit =
+      isStationDirectionHeld(stationId, train.lineId, train.direction, stationHeld, scopedStationHolds) ||
+      train.holdStationId === stationId ||
+      Boolean(plat?.held);
+    if (heldForExit) {
       train.aspect = 'R';
       return;
     }
@@ -1052,26 +1120,36 @@ export function stepTrainPhysics(
     }
 
     // 出発進路鎖錠 & 次閉塞進入許可 & 排他在線チェック
+    const nextBlock = getTrainNextBlock(train, network);
     const prc = autoSetStationRoutePRC(
       network,
       stationId,
       train,
       'DEPART',
       train.assignedPlatformId,
+      trainsById,
+      nextBlock?.id ?? null,
     );
-    const nextBlock = getTrainNextBlock(train, network);
     if (!prc.ok || !nextBlock) {
+      if (prc.ok && prc.routeId) {
+        releaseRoute(network, stationId, prc.routeId, train.id);
+      }
       train.aspect = 'R';
       return;
     }
 
-    const effSig = getTrainEffectiveSignal(train, network, stationHeld, nextBlock);
+    const effSig = getTrainEffectiveSignal(train, network, stationHeld, nextBlock, scopedStationHolds);
     if (
       !effSig.canProceed ||
-      !canEnterBlock(nextBlock, train.id, Boolean(stationHeld[stationId] || plat?.held)) ||
+      !canEnterBlock(nextBlock, train.id, heldForExit) ||
       !occupyBlockExclusive(nextBlock, train.id)
     ) {
+      // 発車不可となった場合は直前に鎖錠した出発進路を即時解錠（リーク防止）
+      if (prc.routeId) {
+        releaseRoute(network, stationId, prc.routeId, train.id);
+      }
       train.aspect = 'R';
+      train.atcLimitKmh = 0;
       return;
     }
 
@@ -1087,6 +1165,7 @@ export function stepTrainPhysics(
     train.nextStationId = pair.toStationId;
     train.assignedPlatformId = null;
     train.aspect = effSig.aspect;
+    train.atcLimitKmh = effSig.limitKmh;
     train.targetSpeedKmh = effSig.limitKmh;
     train.speedKmh = Math.min(effSig.limitKmh, accelKmhPerSec * dt);
 
@@ -1111,8 +1190,9 @@ export function stepTrainPhysics(
 
   // --- 5. RUNNING / WAITING_SIGNAL（駅間走行・信号追従・駅進入停止） ---
   const nextBlock = getTrainNextBlock(train, network);
-  const effSig = getTrainEffectiveSignal(train, network, stationHeld, nextBlock);
+  const effSig = getTrainEffectiveSignal(train, network, stationHeld, nextBlock, scopedStationHolds);
   train.aspect = effSig.aspect;
+  train.atcLimitKmh = effSig.canProceed ? effSig.limitKmh : 0;
 
   const distToBlockEndM = Math.max(0, currentBlock.lengthM - train.blockProgressM);
   const nextIsPlat = Boolean(nextBlock && isPlatformBlockId(nextBlock.id));
@@ -1123,10 +1203,18 @@ export function stepTrainPhysics(
   if (nextBlock && nextIsPlat && distToBlockEndM <= PRC_APPROACH_DISTANCE_M) {
     const arrStationId = nextBlock.fromStationId;
     const plat = cache.platformByBlockId.get(nextBlock.id);
-    const prc = autoSetStationRoutePRC(network, arrStationId, train, 'APPROACH', plat?.id ?? null);
+    const prc = autoSetStationRoutePRC(
+      network,
+      arrStationId,
+      train,
+      'APPROACH',
+      plat?.id ?? null,
+      trainsById,
+    );
     if (!prc.ok) {
       prcPermitsNext = false;
       train.aspect = 'R';
+      train.atcLimitKmh = 0;
     } else if (prc.platformId) {
       train.assignedPlatformId = prc.platformId;
     }
@@ -1137,15 +1225,36 @@ export function stepTrainPhysics(
     nextBlock && nextIsPlat && !isPassStopAtStation(train, nextBlock.fromStationId),
   );
   const curIsPlat = isPlatformBlockId(currentBlock.id);
+  const isStoppingAtCur = curIsPlat && !isPassStopAtStation(train, currentBlock.fromStationId);
 
-  // 目標速度計算（信号・TSR・ATC・停止ブレーキ曲線・警戒25km/h の最小値）
-  let targetLimitKmh = effSig.limitKmh;
-  if (train.cautionMode25) {
-    targetLimitKmh = Math.min(targetLimitKmh, 25);
-  }
+  // 現在閉塞の実効速度上限（TSR / 信号故障 / 警戒25km/h / 車両最高速度）
+  const curTsrCap =
+    currentBlock.tsrSpeedKmh !== null && Number.isFinite(currentBlock.tsrSpeedKmh)
+      ? Math.max(0, currentBlock.tsrSpeedKmh)
+      : Infinity;
+  const currentBlockSpeedCap = Math.max(
+    0,
+    Math.min(
+      safeNum(train.maxSpeedKmh, 100),
+      safeNum(currentBlock.baseSpeedLimitKmh, 100),
+      curTsrCap,
+      currentBlock.signalFailed ? 25 : Infinity,
+      train.cautionMode25 ? 25 : Infinity,
+    ),
+  );
+
+  // 目標速度計算（停車ホーム内バーシングを !canProceedNext より先に評価し、停止曲線を必ず上限でキャップ）
+  let targetLimitKmh = Math.min(effSig.limitKmh, currentBlockSpeedCap);
 
   if (currentBlock.suspended) {
     targetLimitKmh = 0;
+  } else if (isStoppingAtCur) {
+    const berthM = getPlatformBerthProgressM(currentBlock.lengthM, train.lengthM);
+    const remBerthM = Math.max(0, berthM - train.blockProgressM);
+    const berthCurveKmh = Math.sqrt(
+      Math.max(0, 7.2 * (serviceDecelKmhPerSec * 0.9) * remBerthM),
+    );
+    targetLimitKmh = Math.min(currentBlockSpeedCap, berthCurveKmh);
   } else if (!canProceedNext) {
     const stopCurveKmh = Math.sqrt(
       Math.max(0, 7.2 * (serviceDecelKmhPerSec * 0.85) * Math.max(0, distToBlockEndM - SIGNAL_STOP_MARGIN_M)),
@@ -1153,14 +1262,7 @@ export function stepTrainPhysics(
     targetLimitKmh =
       distToBlockEndM <= SIGNAL_STOP_MARGIN_M
         ? 0
-        : Math.min(targetLimitKmh === 0 ? stopCurveKmh : targetLimitKmh, stopCurveKmh);
-  } else if (curIsPlat && !isPassStopAtStation(train, currentBlock.fromStationId)) {
-    const berthM = getPlatformBerthProgressM(currentBlock.lengthM, train.lengthM);
-    const remBerthM = Math.max(0, berthM - train.blockProgressM);
-    const berthCurveKmh = Math.sqrt(
-      Math.max(0, 7.2 * (serviceDecelKmhPerSec * 0.9) * remBerthM),
-    );
-    targetLimitKmh = Math.min(targetLimitKmh, berthCurveKmh);
+        : Math.min(currentBlockSpeedCap, stopCurveKmh);
   } else if (isStoppingAtNext && nextBlock) {
     const berthM = getPlatformBerthProgressM(nextBlock.lengthM, train.lengthM);
     const distToBerthM = distToBlockEndM + berthM;
@@ -1184,17 +1286,20 @@ export function stepTrainPhysics(
 
   let remainingMoveM = Math.max(0, (train.speedKmh / 3.6) * dt);
 
-  // 既に閉塞境界で赤信号待機中の場合は即座に WAITING_SIGNAL 維持
-  if (remainingMoveM <= 1e-4 && distToBlockEndM <= SIGNAL_STOP_MARGIN_M + 2 && !canProceedNext) {
+  // 見合わせ閉塞内で停車した列車は位置に関わらず即座に WAITING_SIGNAL へ遷移
+  if (currentBlock.suspended && train.speedKmh <= 0.5) {
     train.speedKmh = 0;
+    train.targetSpeedKmh = 0;
+    train.atcLimitKmh = 0;
+    train.aspect = 'R';
     train.state = 'WAITING_SIGNAL';
-    updateBetweenStationStoppedSec(train, dt);
+    updateBetweenStationStoppedSec(train, dt, 0);
     updateTrainDelay(cache, train, simTimeSec, network);
     return;
   }
 
-  // 駅ホーム内の低速停止判定（remainingMoveM === 0 になり得るためループ前にも検査）
-  if (curIsPlat && !isPassStopAtStation(train, currentBlock.fromStationId)) {
+  // 駅ホーム内の低速停止判定（赤信号の次閉塞待機より先に処理して確実に駅到着へ遷移）
+  if (isStoppingAtCur) {
     const berthM = getPlatformBerthProgressM(currentBlock.lengthM, train.lengthM);
     const remBerthM = berthM - train.blockProgressM;
     if (remBerthM <= Math.max(remainingMoveM + 3, 6) || (remBerthM <= 18 && train.speedKmh <= 6)) {
@@ -1203,6 +1308,16 @@ export function stepTrainPhysics(
       handleStationArrival(cache, train, currentBlock, simTimeSec, network, onEvent);
       return;
     }
+  }
+
+  // 閉塞境界で赤信号待機中の場合は即座に WAITING_SIGNAL 維持
+  if (remainingMoveM <= 1e-4 && distToBlockEndM <= SIGNAL_STOP_MARGIN_M + 2 && !canProceedNext) {
+    train.speedKmh = 0;
+    train.atcLimitKmh = 0;
+    train.state = 'WAITING_SIGNAL';
+    updateBetweenStationStoppedSec(train, dt, clampedTarget);
+    updateTrainDelay(cache, train, simTimeSec, network);
+    return;
   }
 
   // 閉塞境界跨ぎループ（短ホームや大 dt でもトンネリングしない）
@@ -1240,6 +1355,7 @@ export function stepTrainPhysics(
       train.distanceTraveledM += remInCur;
       train.speedKmh = 0;
       train.targetSpeedKmh = 0;
+      train.atcLimitKmh = 0;
       train.state = 'FINISHED';
       releaseAllOccupancyForTrain(cache, network, train);
       recomputeTrainCoordinates(train, network);
@@ -1258,7 +1374,14 @@ export function stepTrainPhysics(
     if (nbIsPlat) {
       const arrStId = nb.fromStationId;
       const plat = cache.platformByBlockId.get(nb.id);
-      const prc = autoSetStationRoutePRC(network, arrStId, train, 'APPROACH', plat?.id ?? null);
+      const prc = autoSetStationRoutePRC(
+        network,
+        arrStId,
+        train,
+        'APPROACH',
+        plat?.id ?? null,
+        trainsById,
+      );
       if (!prc.ok) {
         routeAllowed = false;
       } else if (prc.platformId) {
@@ -1271,7 +1394,10 @@ export function stepTrainPhysics(
     }
 
     const curPlat = curBlkIsPlat ? cache.platformByBlockId.get(curBlk.id) : undefined;
-    const isExitHeld = curBlkIsPlat && Boolean(stationHeld[curBlk.fromStationId] || curPlat?.held);
+    const isExitHeld =
+      curBlkIsPlat &&
+      (isStationDirectionHeld(curBlk.fromStationId, train.lineId, train.direction, stationHeld, scopedStationHolds) ||
+        Boolean(curPlat?.held));
     if (
       !routeAllowed ||
       !canEnterBlock(nb, train.id, isExitHeld) ||
@@ -1282,6 +1408,7 @@ export function stepTrainPhysics(
       train.distanceTraveledM += remInCur;
       train.speedKmh = 0;
       train.targetSpeedKmh = 0;
+      train.atcLimitKmh = 0;
       train.state = 'WAITING_SIGNAL';
       train.aspect = 'R';
       break;
@@ -1310,7 +1437,7 @@ export function stepTrainPhysics(
           train.routeStationIndex += 1;
         }
         train.nextStationId = train.routeStations[train.routeStationIndex + 1] ?? null;
-        if (train.cautionMode25) {
+        if (train.cautionMode25 && !STATIONS[arrStId]?.isJunction) {
           train.cautionMode25 = false;
           onEvent?.({
             type: 'CAUTION_CHECK_COMPLETE',
@@ -1326,7 +1453,7 @@ export function stepTrainPhysics(
 
   // 尾端開放（複数閉塞長にまたがる車両の最後尾が抜けた閉塞・進路を O(1) 開放）
   releaseTailBlocks(cache, network, train, null, onEvent);
-  updateBetweenStationStoppedSec(train, dt);
+  updateBetweenStationStoppedSec(train, dt, clampedTarget);
   updateTrainDelay(cache, train, simTimeSec, network);
   recomputeTrainCoordinates(train, network);
 }

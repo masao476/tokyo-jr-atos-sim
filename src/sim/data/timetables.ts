@@ -702,30 +702,25 @@ function findStartStationIndexForElapsed(
     }
   }
 
-  // 蛇窪信号場上への初期配置は回避
-  if (ALWAYS_PASS_NODES.has(routeStations[candidate] ?? '')) {
-    if (candidate > 0 && !usedIndices.has(candidate - 1)) {
-      candidate -= 1;
-    } else if (candidate + 1 <= maxStartIdx && !usedIndices.has(candidate + 1)) {
-      candidate += 1;
-    } else {
-      return null;
-    }
-  }
+  const isSpawnable = (idx: number): boolean =>
+    idx >= 0 &&
+    idx <= maxStartIdx &&
+    !ALWAYS_PASS_NODES.has(routeStations[idx] ?? '') &&
+    !stops[idx]?.pass;
 
-  if (!usedIndices.has(candidate)) {
+  if (isSpawnable(candidate) && !usedIndices.has(candidate)) {
     return candidate;
   }
 
-  // 既に同駅に初期列車がいる場合は隣接する未使用駅へずらす
-  for (let offset = 1; offset <= 2; offset += 1) {
-    const prev = candidate - offset;
-    if (prev >= 0 && !usedIndices.has(prev) && !ALWAYS_PASS_NODES.has(routeStations[prev] ?? '')) {
-      return prev;
-    }
+  // 通過駅・信号場・既に初期列車がいる駅は回避し、進行方向の次駅→前駅の順で探索する
+  for (let offset = 1; offset <= 6; offset += 1) {
     const next = candidate + offset;
-    if (next <= maxStartIdx && !usedIndices.has(next) && !ALWAYS_PASS_NODES.has(routeStations[next] ?? '')) {
+    if (isSpawnable(next) && !usedIndices.has(next)) {
       return next;
+    }
+    const prev = candidate - offset;
+    if (isSpawnable(prev) && !usedIndices.has(prev)) {
+      return prev;
     }
   }
 

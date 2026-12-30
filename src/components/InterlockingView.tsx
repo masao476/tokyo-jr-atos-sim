@@ -6,13 +6,14 @@
  * covering all 15 major hubs (quick switcher pills) and all 78 stations/junctions.
  */
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   BlockSection,
   DepotId,
   DepotSnapshotEntry,
   DirectionId,
   DispatchCommand,
+  IncidentState,
   InterlockingRouteDef,
   JunctionPriorityMode,
   LineId,
@@ -23,11 +24,16 @@ import type {
   StationDepotLink,
   StationLayout,
   StationSignalDef,
+  TrackNetwork,
   TrainState,
   TurnoutDef,
+  WeatherState,
 } from '../sim/types';
 import { LINES } from '../sim/data/lines';
 import { MAJOR_HUB_IDS, STATIONS } from '../sim/data/stations';
+import { getValidDirectionsForDepot } from '../sim/dispatch';
+import { platformSupportsLineDir } from '../sim/interlocking';
+import { getTrainFatalBlockers, type SafetyEvalContext } from '../sim/safety';
 import { formatSignalIndication } from '../sim/signaling';
 
 export interface InterlockingViewProps {
@@ -43,6 +49,11 @@ export interface InterlockingViewProps {
   onDispatch: (cmd: DispatchCommand) => void;
   stationCrowd?: StationCrowdState | null;
   stationCrowds?: Record<string, StationCrowdState>;
+  incidents?: IncidentState[];
+  weather?: WeatherState;
+  stationHeld?: Record<string, boolean>;
+  scopedStationHolds?: Record<string, boolean>;
+  network?: TrackNetwork;
 }
 
 type RouteFilterMode = 'ALL' | 'HOME' | 'STARTER' | 'SPECIAL';
@@ -418,6 +429,16 @@ function getHubIndicatorColor(
   return { color: null, crowdAlert: false };
 }
 
+const DEFAULT_IL_WEATHER: WeatherState = {
+  condition: 'CLEAR',
+  precipitationMmH: 0,
+  windSpeedMs: 0,
+  rainCells: [],
+  windZones: [],
+  timeOfDayPhase: 'DAY',
+  lightingOverride: 'AUTO',
+};
+
 export function InterlockingView({
   stationId,
   onStationChange,
@@ -431,6 +452,11 @@ export function InterlockingView({
   onDispatch,
   stationCrowd = null,
   stationCrowds,
+  incidents,
+  weather,
+  stationHeld: _stationHeld,
+  scopedStationHolds: _scopedStationHolds,
+  network,
 }: InterlockingViewProps): React.ReactElement {
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(null);
   const [hoveredSignalId, setHoveredSignalId] = useState<string | null>(null);
@@ -439,6 +465,13 @@ export function InterlockingView({
   const [depotFormState, setDepotFormState] = useState<
     Partial<Record<DepotId, { lineId: LineId; direction: DirectionId }>>
   >({});
+
+  useEffect(() => {
+    setSelectedPlatformId(null);
+    setHoveredSignalId(null);
+    setActiveDepotPickerId(null);
+    setRouteFilter('ALL');
+  }, [stationId]);
 
   const station = STATIONS[stationId];
   const layout = stationLayouts[stationId];
@@ -450,6 +483,28 @@ export function InterlockingView({
     }
     return map;
   }, [trains]);
+
+  const safetyCtx = useMemo<SafetyEvalContext>(() => {
+    const trainsById: Record<string, TrainState> = {};
+    for (const t of trains) {
+      trainsById[t.id] = t;
+    }
+    const evalNetwork: TrackNetwork = network ?? {
+      blocks,
+      blockOrder: Object.keys(blocks),
+      corridorBlocks: {},
+      stationLayouts,
+      depots: {} as TrackNetwork['depots'],
+      junctionPriority,
+      sectionKeys: [],
+    };
+    return {
+      network: evalNetwork,
+      trainsById,
+      incidents: incidents ?? [],
+      weather: weather ?? DEFAULT_IL_WEATHER,
+    };
+  }, [network, blocks, stationLayouts, junctionPriority, trains, incidents, weather]);
 
   const depotById = useMemo(() => {
     const map = new Map<DepotId, DepotSnapshotEntry>();
@@ -569,10 +624,15 @@ export function InterlockingView({
 
   const getDepotForm = (dl: StationDepotLink): { lineId: LineId; direction: DirectionId } => {
     const existing = depotFormState[dl.depotId];
+    const info = depotById.get(dl.depotId);
     const defaultLine = dl.supportedLines[0] ?? 'JY';
     const validLine =
       existing && dl.supportedLines.includes(existing.lineId) ? existing.lineId : defaultLine;
-    const validDirs = LINES[validLine]?.directions ?? ['DOWN', 'UP'];
+    const validDirs = getValidDirectionsForDepot(
+      dl.depotId,
+      info?.stationId ?? stationId,
+      validLine,
+    );
     const validDir =
       existing && validDirs.includes(existing.direction) ? existing.direction : validDirs[0];
     return { lineId: validLine, direction: validDir };
@@ -583,8 +643,13 @@ export function InterlockingView({
     patch: Partial<{ lineId: LineId; direction: DirectionId }>,
   ): void => {
     const cur = getDepotForm(dl);
+    const info = depotById.get(dl.depotId);
     const nextLine = patch.lineId ?? cur.lineId;
-    const validDirs = LINES[nextLine]?.directions ?? ['DOWN', 'UP'];
+    const validDirs = getValidDirectionsForDepot(
+      dl.depotId,
+      info?.stationId ?? stationId,
+      nextLine,
+    );
     const nextDir =
       patch.direction && validDirs.includes(patch.direction)
         ? patch.direction
@@ -621,7 +686,13 @@ export function InterlockingView({
     if (dl.supportedLines.length <= 1) {
       const lineId = dl.supportedLines[0];
       if (!lineId) return;
-      const direction = LINES[lineId]?.directions[0] ?? 'DOWN';
+      const info = depotById.get(dl.depotId);
+      const validDirs = getValidDirectionsForDepot(
+        dl.depotId,
+        info?.stationId ?? stationId,
+        lineId,
+      );
+      const direction = validDirs[0] ?? 'DOWN';
       onDispatch({
         type: 'DISPATCH_EXTRA',
         depotId: dl.depotId,
@@ -747,7 +818,7 @@ export function InterlockingView({
         stroke: '#F59E0B',
         strokeWidth: 4.5,
         className: 'atos-il-track atos-il-track--occupied',
-        opacity: isInactiveTurnoutLeg ? 0.45 : 1,
+        opacity: 1,
         coreHighlight: false,
         title,
       };
@@ -757,8 +828,8 @@ export function InterlockingView({
         stroke: '#34D399',
         strokeWidth: 4,
         className: 'atos-il-track atos-il-track--locked',
-        opacity: isInactiveTurnoutLeg ? 0.4 : 1,
-        coreHighlight: !isInactiveTurnoutLeg,
+        opacity: 1,
+        coreHighlight: true,
         title,
       };
     }
@@ -2162,66 +2233,118 @@ export function InterlockingView({
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-          {activePlatform && (
-            <button
-              type="button"
-              className="atos-il-action-btn"
-              disabled={!selectedTrain}
-              onClick={() => {
-                if (!selectedTrain) return;
-                onDispatch({
-                  type: 'CHANGE_PLATFORM',
-                  trainId: selectedTrain.id,
-                  stationId,
-                  platformId: activePlatform.id,
-                });
-              }}
-              style={{
-                padding: '3px 8px',
-                fontSize: 11,
-                fontWeight: 600,
-                color: selectedTrain ? '#E0F2FE' : '#64748B',
-                backgroundColor: selectedTrain ? '#0C4A6E' : '#151D27',
-                border: selectedTrain ? '1px solid #38BDF8' : '1px solid #2A3646',
-                borderRadius: 3,
-                cursor: selectedTrain ? 'pointer' : 'not-allowed',
-              }}
-            >
-              {selectedTrain
-                ? `選択列車 (${selectedTrain.trainNumber}) をこの番線へ変更`
-                : '選択列車をこの番線へ変更'}
-            </button>
-          )}
+          {activePlatform &&
+            (() => {
+              const canChangePlatform = Boolean(
+                selectedTrain &&
+                  selectedTrain.state !== 'FINISHED' &&
+                  selectedTrain.state !== 'CANCELLED' &&
+                  selectedTrain.currentStationId !== stationId &&
+                  !isJunctionStation &&
+                  platformSupportsLineDir(
+                    activePlatform,
+                    selectedTrain.lineId,
+                    selectedTrain.direction,
+                    'ENTRY',
+                  ),
+              );
+              const disableReason = !selectedTrain
+                ? '先に列車を選択してください'
+                : isJunctionStation
+                  ? '信号場では着発番線変更はできません'
+                  : selectedTrain.currentStationId === stationId
+                    ? '現在停車中の駅は番線変更できません'
+                    : 'この番線は選択列車の路線・方向に対応していません';
+              return (
+                <button
+                  type="button"
+                  className="atos-il-action-btn"
+                  disabled={!canChangePlatform}
+                  title={canChangePlatform ? '前方駅の着発番線を変更' : disableReason}
+                  onClick={() => {
+                    if (!selectedTrain || !canChangePlatform) return;
+                    onDispatch({
+                      type: 'CHANGE_PLATFORM',
+                      trainId: selectedTrain.id,
+                      stationId,
+                      platformId: activePlatform.id,
+                    });
+                  }}
+                  style={{
+                    padding: '3px 8px',
+                    fontSize: 11,
+                    fontWeight: 600,
+                    color: canChangePlatform ? '#E0F2FE' : '#64748B',
+                    backgroundColor: canChangePlatform ? '#0C4A6E' : '#151D27',
+                    border: canChangePlatform ? '1px solid #38BDF8' : '1px solid #2A3646',
+                    borderRadius: 3,
+                    cursor: canChangePlatform ? 'pointer' : 'not-allowed',
+                  }}
+                >
+                  {selectedTrain
+                    ? `選択列車 (${selectedTrain.trainNumber}) をこの番線へ変更`
+                    : '選択列車をこの番線へ変更'}
+                </button>
+              );
+            })()}
           {(() => {
             const targetTrain = selectedTrain ?? activePlatformTrains[0] ?? null;
             if (!targetTrain) return null;
             const held = targetTrain.heldByDispatcher || targetTrain.state === 'HELD';
+            const resumeBlockers = held ? getTrainFatalBlockers(targetTrain, safetyCtx) : [];
+            const hasFatalBlocker = resumeBlockers.length > 0;
             return (
-              <button
-                type="button"
-                className="atos-il-action-btn"
-                onClick={() =>
-                  onDispatch(
-                    held
-                      ? { type: 'RESUME_TRAIN', trainId: targetTrain.id }
-                      : { type: 'HOLD_TRAIN', trainId: targetTrain.id },
-                  )
-                }
-                style={{
-                  padding: '3px 8px',
-                  fontSize: 11,
-                  fontWeight: 700,
-                  color: held ? '#A7F3D0' : '#FCA5A5',
-                  backgroundColor: held ? '#064E3B' : '#450A0A',
-                  border: held ? '1px solid #34D399' : '1px solid #DC2626',
-                  borderRadius: 3,
-                  cursor: 'pointer',
-                }}
-              >
-                {held
-                  ? `${targetTrain.trainNumber} 抑止解除`
-                  : `${targetTrain.trainNumber} 抑止`}
-              </button>
+              <>
+                {hasFatalBlocker && (
+                  <span
+                    className="atos-fatal-warn-banner"
+                    role="alert"
+                    style={{
+                      padding: '2px 6px',
+                      fontSize: 10,
+                      borderRadius: 3,
+                      lineHeight: 1.3,
+                    }}
+                    title={resumeBlockers[0].detail}
+                  >
+                    ⛔ 安全確認中・再開厳禁
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="atos-il-action-btn"
+                  title={
+                    hasFatalBlocker
+                      ? `警告：${resumeBlockers[0].title}（強行再開すると重大保安事故・即業務停止）`
+                      : undefined
+                  }
+                  onClick={() =>
+                    onDispatch(
+                      held
+                        ? { type: 'RESUME_TRAIN', trainId: targetTrain.id }
+                        : { type: 'HOLD_TRAIN', trainId: targetTrain.id },
+                    )
+                  }
+                  style={{
+                    padding: '3px 8px',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    color: hasFatalBlocker ? '#FEE2E2' : held ? '#A7F3D0' : '#FCA5A5',
+                    backgroundColor: hasFatalBlocker ? '#7F1D1D' : held ? '#064E3B' : '#450A0A',
+                    border: hasFatalBlocker
+                      ? '1px solid #EF4444'
+                      : held
+                        ? '1px solid #34D399'
+                        : '1px solid #DC2626',
+                    borderRadius: 3,
+                    cursor: 'pointer',
+                  }}
+                >
+                  {held
+                    ? `${targetTrain.trainNumber} 抑止解除`
+                    : `${targetTrain.trainNumber} 抑止`}
+                </button>
+              </>
             );
           })()}
         </div>
@@ -2254,7 +2377,11 @@ export function InterlockingView({
             const cooldownCeil = Math.ceil(cooldownSec);
             const canDispatch = spare > 0 && !isCoolingDown;
             const form = getDepotForm(dl);
-            const dirs = LINES[form.lineId]?.directions ?? ['DOWN', 'UP'];
+            const dirs = getValidDirectionsForDepot(
+              dl.depotId,
+              info?.stationId ?? stationId,
+              form.lineId,
+            );
             const isHighlighted = activeDepotPickerId === dl.depotId;
             return (
               <div
@@ -2375,7 +2502,7 @@ export function InterlockingView({
         </div>
       )}
 
-      {/* Route Setting Strip (MANUAL_SET_ROUTE) */}
+      {/* Route Setting Strip (MANUAL_SET_ROUTE / MANUAL_RELEASE_ROUTE) */}
       <div
         className="atos-il-routes"
         style={{
@@ -2453,6 +2580,13 @@ export function InterlockingView({
               (bid) => (blocks[bid]?.occupiedByTrainIds.length ?? 0) > 0,
             );
             const sigHeld = Boolean(signalById.get(r.signalId)?.heldByDispatcher);
+            const compatibleSelectedTrainId =
+              selectedTrain &&
+              selectedTrain.state !== 'FINISHED' &&
+              selectedTrain.state !== 'CANCELLED' &&
+              r.lineIds.includes(selectedTrain.lineId)
+                ? selectedTrain.id
+                : undefined;
 
             let statusText = '開通可';
             let statusColor = '#94A3B8';
@@ -2464,11 +2598,21 @@ export function InterlockingView({
               bg = '#073125';
               border = '#34D399';
             } else if (hasSuspended) {
-              statusText = '支障';
+              statusText = '見合';
               statusColor = '#FCA5A5';
               bg = '#2E1114';
               border = '#991B1B';
-            } else if (hasConflict || sigHeld || hasSigFail) {
+            } else if (hasSigFail) {
+              statusText = '信号故障';
+              statusColor = '#FCD34D';
+              bg = '#2B1F0A';
+              border = '#D97706';
+            } else if (sigHeld) {
+              statusText = '抑止';
+              statusColor = '#FCA5A5';
+              bg = '#2E1114';
+              border = '#991B1B';
+            } else if (hasConflict) {
               statusText = '支障';
               statusColor = '#FCD34D';
               bg = '#2B1F0A';
@@ -2486,16 +2630,28 @@ export function InterlockingView({
                 type="button"
                 className={`atos-il-route-btn${r.locked ? ' atos-il-route-btn--locked' : ''}`}
                 title={`${r.label} (${r.id}) | ${statusText}${
-                  selectedTrainId ? ` | 対象: ${selectedTrain?.trainNumber ?? selectedTrainId}` : ''
+                  r.locked
+                    ? ' | クリックで手動解錠'
+                    : compatibleSelectedTrainId
+                      ? ` | 対象: ${selectedTrain?.trainNumber ?? compatibleSelectedTrainId}`
+                      : ''
                 }`}
-                onClick={() =>
+                onClick={() => {
+                  if (r.locked) {
+                    onDispatch({
+                      type: 'MANUAL_RELEASE_ROUTE',
+                      stationId,
+                      routeId: r.id,
+                    });
+                    return;
+                  }
                   onDispatch({
                     type: 'MANUAL_SET_ROUTE',
                     stationId,
                     routeId: r.id,
-                    trainId: selectedTrainId ?? undefined,
-                  })
-                }
+                    trainId: compatibleSelectedTrainId,
+                  });
+                }}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',

@@ -11,6 +11,7 @@
 
 import type {
   AudioEvent,
+  DirectionId,
   FreeModeConfig,
   IncidentSeverity,
   IncidentState,
@@ -33,7 +34,7 @@ import type {
 import { LINES } from './data/lines';
 import { MANUAL_INCIDENT_TEMPLATES } from './data/scenarios';
 import { STATIONS } from './data/stations';
-import { getSectionBlocksBothDirections } from './dispatch';
+import { getSectionBlocksBothDirections, getSectionBlocksDirectional } from './dispatch';
 
 // ============================================================================
 // 1. Constants & Bridge Wind Zone Definitions
@@ -150,6 +151,7 @@ interface PendingScriptedIncident {
 }
 
 interface PendingRadioMessage {
+  incidentId?: string;
   deliverAtSec: number;
   category: RadioCategory;
   lineId: LineId | null;
@@ -293,18 +295,22 @@ function resolveIncidentBlockIds(
   stationId: string | null,
   toStationId: string | null,
   includeAdjacentWhenSuspended: boolean,
+  direction?: DirectionId,
 ): string[] {
   const collected = new Set<string>();
 
   if (lineId && stationId && toStationId) {
-    for (const blk of getSectionBlocksBothDirections(network, lineId, stationId, toStationId)) {
+    const segBlocks = direction
+      ? getSectionBlocksDirectional(network, lineId, stationId, toStationId, direction)
+      : getSectionBlocksBothDirections(network, lineId, stationId, toStationId);
+    for (const blk of segBlocks) {
       collected.add(blk.id);
     }
   } else if (stationId) {
     const layout = network.stationLayouts[stationId];
     if (layout) {
       for (const plat of layout.platforms) {
-        if (!lineId || plat.lineIds.includes(lineId)) {
+        if ((!lineId || plat.lineIds.includes(lineId)) && (!direction || plat.directions.includes(direction))) {
           collected.add(plat.blockId);
         }
       }
@@ -313,6 +319,7 @@ function resolveIncidentBlockIds(
       for (const blk of Object.values(network.blocks)) {
         if (blk.id.startsWith('PLAT:')) continue;
         if (!blk.lineIds.includes(lineId)) continue;
+        if (direction && blk.direction !== direction) continue;
         if (blk.fromStationId === stationId || blk.toStationId === stationId) {
           collected.add(blk.id);
         }
@@ -343,8 +350,16 @@ export class IncidentManager {
 
   /** 障害によって適用された閉塞状態の追跡（重複障害による早期解除を防止） */
   private baselineBlockTsr = new Map<string, number | null>();
+  private baselineBlockSuspended = new Map<string, boolean>();
   private blockSuspendedByIncident = new Set<string>();
   private blockFailedByIncident = new Set<string>();
+
+  /** 強風・大雨障害が一時的に引き上げた気象値のベースライン（全件解消時に復元） */
+  private baselineWeather: {
+    condition: WeatherCondition;
+    precipitationMmH: number;
+    windSpeedMs: number;
+  } | null = null;
 
   /** 天候規制によって自動付与した TSR の追跡 */
   private weatherTsrBlocks = new Set<string>();
@@ -408,9 +423,11 @@ export class IncidentManager {
     this.nextId = 1;
     this.savedTrainStates.clear();
     this.baselineBlockTsr.clear();
+    this.baselineBlockSuspended.clear();
     this.blockSuspendedByIncident.clear();
     this.blockFailedByIncident.clear();
     this.weatherTsrBlocks.clear();
+    this.baselineWeather = null;
   }
 
   setLightingOverride(override: LightingOverride, simTimeSec: number): void {
@@ -425,6 +442,7 @@ export class IncidentManager {
     simTimeSec: number,
     callbacks: IncidentCallbacks,
   ): void {
+    this.baselineWeather = null;
     const resolvedWind =
       windSpeedMs !== undefined && Number.isFinite(windSpeedMs)
         ? Math.max(0, Math.min(45, windSpeedMs))
@@ -643,6 +661,7 @@ export class IncidentManager {
       lineId: LineId | null;
       stationId: string | null;
       toStationId: string | null;
+      direction?: DirectionId;
       durationSec: number;
       tsrSpeedKmh: number | null;
       suspendsTrack: boolean;
@@ -661,6 +680,7 @@ export class IncidentManager {
       spec.stationId,
       spec.toStationId,
       spec.suspendsTrack,
+      spec.direction,
     );
 
     const activatesProtectionRadio =
@@ -669,7 +689,14 @@ export class IncidentManager {
       spec.type === 'OVERHEAD_WIRE' ||
       spec.type === 'VEHICLE_FAULT';
 
-    const matchedTrain = this.findAffectedTrain(spec.type, spec.lineId, spec.stationId, blockIds, trainsById);
+    const matchedTrain = this.findAffectedTrain(
+      spec.type,
+      spec.lineId,
+      spec.stationId,
+      blockIds,
+      trainsById,
+      spec.direction,
+    );
 
     const needsClearance = requiresClearance(spec.type);
 
@@ -704,6 +731,9 @@ export class IncidentManager {
       if (!this.baselineBlockTsr.has(bid)) {
         this.baselineBlockTsr.set(bid, blk.tsrSpeedKmh);
       }
+      if (spec.suspendsTrack && !this.baselineBlockSuspended.has(bid)) {
+        this.baselineBlockSuspended.set(bid, blk.suspended);
+      }
 
       if (spec.suspendsTrack) {
         blk.suspended = true;
@@ -731,48 +761,47 @@ export class IncidentManager {
         }
         matchedTrain.state = 'FAULTED';
         matchedTrain.faultRemainingSec = Math.max(matchedTrain.faultRemainingSec, spec.durationSec);
+        matchedTrain.betweenStationStoppedSec = 0;
         matchedTrain.speedKmh = 0;
         matchedTrain.targetSpeedKmh = 0;
+        matchedTrain.atcLimitKmh = 0;
         matchedTrain.aspect = 'R';
       } else if (spec.type === 'MEDICAL_EMERGENCY') {
-        matchedTrain.dwellRemainingSec = Math.max(
-          matchedTrain.dwellRemainingSec,
-          Math.min(spec.durationSec, 240),
-        );
+        matchedTrain.dwellRemainingSec = Math.max(matchedTrain.dwellRemainingSec, spec.durationSec);
       }
     }
 
-    // --- 気象ビジュアル要素の生成 ---
+    // --- 気象ビジュアル要素の生成（解消時復元用ベースライン保存） ---
     const mid = getMidpointForStations(spec.stationId, spec.toStationId);
     if (spec.type === 'HIGH_WIND') {
-      const zoneWind = spec.suspendsTrack ? 30.2 : Math.max(21.5, this.weather.windSpeedMs);
-      const existing = this.weather.windZones.find(
-        (z) =>
-          spec.stationId &&
-          spec.toStationId &&
-          z.affectedStationPairs.some(
-            ([a, b]) =>
-              (a === spec.stationId && b === spec.toStationId) ||
-              (b === spec.stationId && a === spec.toStationId),
-          ),
-      );
-      if (existing) {
-        existing.windSpeedMs = Math.max(existing.windSpeedMs, zoneWind);
-      } else {
-        this.weather.windZones.push({
-          id: `wind-${id}`,
-          label: `${getStationName(spec.stationId)}${spec.toStationId ? `〜${getStationName(spec.toStationId)}` : ''} 強風規制`,
-          x: mid.x,
-          y: mid.y,
-          radius: 150,
-          windSpeedMs: zoneWind,
-          affectedLineIds: spec.lineId ? [spec.lineId] : [],
-          affectedStationPairs:
-            spec.stationId && spec.toStationId ? [[spec.stationId, spec.toStationId]] : [],
-        });
+      if (!this.baselineWeather) {
+        this.baselineWeather = {
+          condition: this.weather.condition,
+          precipitationMmH: this.weather.precipitationMmH,
+          windSpeedMs: this.weather.windSpeedMs,
+        };
       }
+      const zoneWind = spec.suspendsTrack ? 30.2 : Math.max(21.5, this.weather.windSpeedMs);
+      this.weather.windZones.push({
+        id: `wind-${id}`,
+        label: `${getStationName(spec.stationId)}${spec.toStationId ? `〜${getStationName(spec.toStationId)}` : ''} 強風規制`,
+        x: mid.x,
+        y: mid.y,
+        radius: 150,
+        windSpeedMs: zoneWind,
+        affectedLineIds: spec.lineId ? [spec.lineId] : [],
+        affectedStationPairs:
+          spec.stationId && spec.toStationId ? [[spec.stationId, spec.toStationId]] : [],
+      });
       this.weather.windSpeedMs = Math.max(this.weather.windSpeedMs, zoneWind);
     } else if (spec.type === 'HEAVY_RAIN') {
+      if (!this.baselineWeather) {
+        this.baselineWeather = {
+          condition: this.weather.condition,
+          precipitationMmH: this.weather.precipitationMmH,
+          windSpeedMs: this.weather.windSpeedMs,
+        };
+      }
       this.weather.rainCells.push({
         id: `rain-${id}`,
         x: mid.x,
@@ -809,19 +838,40 @@ export class IncidentManager {
     stationId: string | null,
     blockIds: string[],
     trainsById: Record<string, TrainState>,
+    direction?: DirectionId,
   ): TrainState | null {
     if (type !== 'VEHICLE_FAULT' && type !== 'MEDICAL_EMERGENCY') {
       return null;
     }
 
+    const ownedIds = new Set(
+      this.incidents
+        .filter((inc) => inc.active && !inc.resolved && inc.trainId !== null)
+        .map((inc) => inc.trainId as string),
+    );
     const blockSet = new Set(blockIds);
     const active = Object.values(trainsById).filter(
-      (t) => t.state !== 'FINISHED' && t.state !== 'CANCELLED' && (!lineId || t.lineId === lineId),
+      (t) =>
+        t.state !== 'FINISHED' &&
+        t.state !== 'CANCELLED' &&
+        t.state !== 'FAULTED' &&
+        !ownedIds.has(t.id) &&
+        (!lineId || t.lineId === lineId) &&
+        (!direction || t.direction === direction),
     );
 
     if (type === 'MEDICAL_EMERGENCY') {
+      const notPassing = (t: TrainState): boolean => {
+        const stop = t.stops[t.routeStationIndex];
+        return !(stop && stop.stationId === stationId && stop.pass);
+      };
       return (
-        active.find((t) => t.currentStationId === stationId && t.state === 'STOPPED_STATION') ??
+        active.find(
+          (t) =>
+            t.currentStationId === stationId &&
+            (t.state === 'STOPPED_STATION' || t.state === 'HELD' || t.state === 'TURNBACK') &&
+            notPassing(t),
+        ) ??
         active.find((t) => t.nextStationId === stationId) ??
         null
       );
@@ -854,27 +904,50 @@ export class IncidentManager {
     inc.protectionRadioActive = false;
     this.resolvedCount += 1;
 
-    // 影響列車の FAULTED / 停車延長を復旧
+    // 該当障害に紐付いた未配信無線メッセージを破棄
+    this.pendingRadios = this.pendingRadios.filter((rm) => rm.incidentId !== inc.id);
+
+    // 影響列車の FAULTED / 停車延長を復旧（他障害に所有されていない場合のみ）
     if (inc.trainId) {
       const train = trainsById[inc.trainId];
       if (train && train.state !== 'FINISHED' && train.state !== 'CANCELLED') {
-        if (train.state === 'FAULTED') {
+        const stillFaultedByOther = this.incidents.some(
+          (other) =>
+            other.id !== inc.id &&
+            other.active &&
+            !other.resolved &&
+            other.trainId === train.id &&
+            (other.type === 'VEHICLE_FAULT' ||
+              other.type === 'OVERHEAD_WIRE' ||
+              other.type === 'HUMAN_ACCIDENT'),
+        );
+        if (train.state === 'FAULTED' && !stillFaultedByOther) {
           const prevState = this.savedTrainStates.get(train.id);
           train.faultRemainingSec = 0;
+          train.betweenStationStoppedSec = 0;
           train.state = train.heldByDispatcher
             ? 'HELD'
-            : prevState === 'STOPPED_STATION' || (train.currentBlockId.startsWith('PLAT:') && train.currentStationId !== null)
-              ? 'STOPPED_STATION'
-              : 'RUNNING';
+            : prevState === 'TURNBACK'
+              ? 'TURNBACK'
+              : prevState === 'STOPPED_STATION' ||
+                  (train.currentBlockId.startsWith('PLAT:') && train.currentStationId !== null)
+                ? 'STOPPED_STATION'
+                : 'RUNNING';
           train.cautionMode25 = true;
-        } else if (inc.type === 'MEDICAL_EMERGENCY' && train.state === 'STOPPED_STATION') {
+          this.savedTrainStates.delete(inc.trainId);
+        } else if (
+          inc.type === 'MEDICAL_EMERGENCY' &&
+          (train.state === 'STOPPED_STATION' || train.state === 'HELD')
+        ) {
           train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 10);
         }
+      } else {
+        this.savedTrainStates.delete(inc.trainId);
       }
-      this.savedTrainStates.delete(inc.trainId);
     }
 
-    // 他の未解決障害が同じ閉塞を占有していない場合のみ解除
+    // 他の未解決障害が同じ閉塞を占有していない場合のみ解除（ベースライン尊重）
+    const incBlockSet = new Set(inc.blockIds);
     for (const bid of inc.blockIds) {
       const blk = network.blocks[bid];
       if (!blk) continue;
@@ -888,8 +961,9 @@ export class IncidentManager {
           other.blockIds.includes(bid),
       );
       if (this.blockSuspendedByIncident.has(bid) && !stillSuspended) {
-        blk.suspended = false;
+        blk.suspended = this.baselineBlockSuspended.get(bid) ?? false;
         this.blockSuspendedByIncident.delete(bid);
+        this.baselineBlockSuspended.delete(bid);
       }
 
       const stillFailed = this.incidents.some(
@@ -931,6 +1005,68 @@ export class IncidentManager {
       }
     }
 
+    // 強風・大雨障害の解消時に気象ビジュアルとベースライン風速を復元（SC-03 M4 誤爆防止）
+    if (inc.type === 'HIGH_WIND') {
+      this.weather.windZones = this.weather.windZones.filter((z) => z.id !== `wind-${inc.id}`);
+      const hasOtherHighWind = this.incidents.some(
+        (other) => other.id !== inc.id && other.active && !other.resolved && other.type === 'HIGH_WIND',
+      );
+      if (!hasOtherHighWind && this.baselineWeather) {
+        this.weather.windSpeedMs = this.baselineWeather.windSpeedMs;
+        if (this.weather.windZones.length === 0) {
+          this.weather.windZones = buildBridgeWindZones(
+            this.baselineWeather.condition,
+            this.baselineWeather.windSpeedMs,
+          );
+        }
+      }
+    } else if (inc.type === 'HEAVY_RAIN') {
+      this.weather.rainCells = this.weather.rainCells.filter((c) => c.id !== `rain-${inc.id}`);
+      const hasOtherRain = this.incidents.some(
+        (other) => other.id !== inc.id && other.active && !other.resolved && other.type === 'HEAVY_RAIN',
+      );
+      if (!hasOtherRain && this.baselineWeather) {
+        this.weather.precipitationMmH = this.baselineWeather.precipitationMmH;
+      }
+    }
+    const anyWeatherInc = this.incidents.some(
+      (other) =>
+        other.id !== inc.id &&
+        other.active &&
+        !other.resolved &&
+        (other.type === 'HIGH_WIND' || other.type === 'HEAVY_RAIN'),
+    );
+    if (!anyWeatherInc && this.baselineWeather) {
+      this.weather.windSpeedMs = this.baselineWeather.windSpeedMs;
+      this.weather.precipitationMmH = this.baselineWeather.precipitationMmH;
+      this.weather.condition = this.baselineWeather.condition;
+      this.baselineWeather = null;
+    }
+
+    // 抑止・見合わせ区間で待機していた先頭列車の缶詰タイマーをリセットし 25km/h 確認運転を付与
+    if (inc.suspendsTrack || inc.requiresSafetyClearance) {
+      const leadByDir = new Map<DirectionId, TrainState>();
+      for (const train of Object.values(trainsById)) {
+        if (train.state === 'FINISHED' || train.state === 'CANCELLED' || train.state === 'FAULTED') continue;
+        const onInc =
+          incBlockSet.has(train.currentBlockId) ||
+          train.occupiedBlockIds.some((bid) => incBlockSet.has(bid));
+        const curBlk = network.blocks[train.currentBlockId];
+        const approaching = Boolean(curBlk && curBlk.nextBlockIds.some((nid) => incBlockSet.has(nid)));
+        if (!onInc && !approaching) continue;
+        train.betweenStationStoppedSec = 0;
+        const prevLead = leadByDir.get(train.direction);
+        if (!prevLead || (onInc && !incBlockSet.has(prevLead.currentBlockId))) {
+          leadByDir.set(train.direction, train);
+        }
+      }
+      for (const lead of leadByDir.values()) {
+        if (inc.requiresSafetyClearance) {
+          lead.cautionMode25 = true;
+        }
+      }
+    }
+
     if (!manualReason && inc.requiresSafetyClearance) {
       callbacks.addLog(
         inc.type === 'VEHICLE_FAULT' ? 'CONDUCTOR' : 'STATION',
@@ -952,7 +1088,8 @@ export class IncidentManager {
   }
 
   /**
-   * 指令員の「区間運転再開」操作に合わせて、対象区間の見合わせ障害を安全に解決扱いとする。
+   * 指令員の「区間運転再開」操作に合わせて、対象区間の見合わせ障害を部分解除する。
+   * 安全確認必須障害・信号故障・強風規制の早期解除は拒否する。
    */
   resolveSectionIncidents(
     lineId: LineId,
@@ -961,16 +1098,28 @@ export class IncidentManager {
     network: TrackNetwork,
     trainsById: Record<string, TrainState>,
     callbacks: IncidentCallbacks,
+    direction?: DirectionId,
   ): void {
-    const blocks = getSectionBlocksBothDirections(network, lineId, fromStationId, toStationId);
+    const blocks = direction
+      ? getSectionBlocksDirectional(network, lineId, fromStationId, toStationId, direction)
+      : getSectionBlocksBothDirections(network, lineId, fromStationId, toStationId);
     const blockSet = new Set(blocks.map((b) => b.id));
     if (blockSet.size === 0) return;
 
     for (const inc of this.incidents) {
       if (!inc.active || inc.resolved) continue;
       if (!inc.suspendsTrack) continue;
+      if (
+        (inc.requiresSafetyClearance && !inc.safetyCleared) ||
+        inc.type === 'SIGNAL_FAILURE' ||
+        inc.type === 'HIGH_WIND'
+      ) {
+        continue;
+      }
       const overlaps = inc.blockIds.some((bid) => blockSet.has(bid));
-      if (overlaps) {
+      if (!overlaps) continue;
+      inc.blockIds = inc.blockIds.filter((bid) => !blockSet.has(bid));
+      if (inc.blockIds.length === 0) {
         this.finalizeIncident(inc, network, trainsById, callbacks, '指令区間再開指示により解除');
       }
     }
@@ -1014,6 +1163,7 @@ export class IncidentManager {
           lineId: item.def.lineId,
           stationId: item.def.stationId,
           toStationId: item.def.toStationId ?? null,
+          direction: item.def.direction,
           durationSec: item.def.durationSec,
           tsrSpeedKmh: item.def.tsrSpeedKmh ?? null,
           suspendsTrack: Boolean(item.def.suspendsTrack),
@@ -1027,6 +1177,7 @@ export class IncidentManager {
       const trainNum = inc.trainId ? (trainsById[inc.trainId]?.trainNumber ?? null) : null;
       for (const rm of item.def.radioMessages) {
         this.pendingRadios.push({
+          incidentId: inc.id,
           deliverAtSec: simTimeSec + rm.delayOffsetSec,
           category: rm.category,
           lineId: item.def.lineId,
@@ -1055,7 +1206,7 @@ export class IncidentManager {
       this.pendingRadios = remaining;
     }
 
-    // 5. 発生中障害のカウントダウン・自動復旧・故障列車タイマー更新
+    // 5. 発生中障害のカウントダウン・自動復旧・故障/急病人タイマー維持
     for (const inc of this.incidents) {
       if (!inc.active || inc.resolved) continue;
       inc.remainingSec = Math.max(0, inc.remainingSec - dtSec);
@@ -1072,6 +1223,12 @@ export class IncidentManager {
         const train = trainsById[inc.trainId];
         if (train && train.state === 'FAULTED') {
           train.faultRemainingSec = Math.max(0, inc.remainingSec);
+        } else if (
+          train &&
+          inc.type === 'MEDICAL_EMERGENCY' &&
+          (train.state === 'STOPPED_STATION' || train.state === 'HELD')
+        ) {
+          train.dwellRemainingSec = Math.max(train.dwellRemainingSec, inc.remainingSec);
         }
       }
 

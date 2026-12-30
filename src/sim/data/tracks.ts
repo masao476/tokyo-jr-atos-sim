@@ -323,6 +323,94 @@ function resolveFlowDirs(
   return dirs;
 }
 
+interface CorridorRouteEntry {
+  blockId: string;
+  corridorId: string;
+  lineIds: LineId[];
+  direction: DirectionId;
+  primaryLineId: LineId;
+  fromStationId: string;
+  toStationId: string;
+  lineDirPairs: Array<{ lineId: LineId; direction: DirectionId }>;
+}
+
+/** Returns structured adjacent corridor entries for a platform respecting exact `(lineId, direction)` pairs. */
+function getAdjacentCorridorEntriesForStation(
+  stationId: string,
+  bindings: readonly CorridorBinding[],
+  lineIds: readonly LineId[],
+  directions: readonly DirectionId[],
+  kind: 'INCOMING' | 'OUTGOING',
+  exactAllowedPairs?: ReadonlyArray<{ lineId: LineId; direction: DirectionId }>,
+): CorridorRouteEntry[] {
+  const allowedSet = exactAllowedPairs && exactAllowedPairs.length > 0
+    ? new Set(exactAllowedPairs.map((p) => `${p.lineId}:${p.direction}`))
+    : null;
+  const primaryLine = lineIds[0];
+  const primaryDir = directions[0];
+  const seenBlocks = new Set<string>();
+  const result: CorridorRouteEntry[] = [];
+
+  for (const binding of bindings) {
+    if (kind === 'INCOMING' && binding.toStationId !== stationId) continue;
+    if (kind === 'OUTGOING' && binding.fromStationId !== stationId) continue;
+    if (binding.blockIds.length === 0) continue;
+
+    const matchedPairs: Array<{ lineId: LineId; direction: DirectionId }> = [];
+    for (const lid of lineIds) {
+      const dir = binding.lineDirMap.get(lid);
+      if (!dir) continue;
+      if (allowedSet) {
+        if (allowedSet.has(`${lid}:${dir}`)) {
+          matchedPairs.push({ lineId: lid, direction: dir });
+        }
+      } else if (directions.includes(dir)) {
+        matchedPairs.push({ lineId: lid, direction: dir });
+      }
+    }
+    if (matchedPairs.length === 0) continue;
+
+    const blkId =
+      kind === 'INCOMING'
+        ? binding.blockIds[binding.blockIds.length - 1]
+        : binding.blockIds[0];
+    if (seenBlocks.has(blkId)) continue;
+    seenBlocks.add(blkId);
+
+    const matchedLines = Array.from(new Set(matchedPairs.map((p) => p.lineId)));
+    const repPair =
+      matchedPairs.find((p) => p.lineId === primaryLine && p.direction === primaryDir) ??
+      matchedPairs.find((p) => p.lineId === primaryLine) ??
+      matchedPairs.find((p) => p.direction === primaryDir) ??
+      matchedPairs[0];
+
+    result.push({
+      blockId: blkId,
+      corridorId: binding.corridorId,
+      lineIds: matchedLines,
+      direction: repPair.direction,
+      primaryLineId: repPair.lineId,
+      fromStationId: binding.fromStationId,
+      toStationId: binding.toStationId,
+      lineDirPairs: matchedPairs,
+    });
+  }
+
+  result.sort((a, b) => {
+    const score = (e: CorridorRouteEntry): number => {
+      let s = 0;
+      if (e.lineDirPairs.some((p) => p.lineId === primaryLine && p.direction === primaryDir)) s += 100;
+      else if (e.lineDirPairs.some((p) => p.lineId === primaryLine)) s += 50;
+      if (e.direction === primaryDir) s += 25;
+      if (e.lineIds[0] === primaryLine) s += 10;
+      return s;
+    };
+    return score(b) - score(a);
+  });
+
+  return result;
+}
+
 /** Returns neighbor station IDs for a line at a given station. */
 function getAdjacentCorridorBlocksForStation(
   stationId: string,
@@ -330,29 +418,16 @@ function getAdjacentCorridorBlocksForStation(
   lineIds: readonly LineId[],
   directions: readonly DirectionId[],
   kind: 'INCOMING' | 'OUTGOING',
+  exactAllowedPairs?: ReadonlyArray<{ lineId: LineId; direction: DirectionId }>,
 ): string[] {
-  const result: string[] = [];
-  for (const binding of bindings) {
-    if (kind === 'INCOMING' && binding.toStationId !== stationId) continue;
-    if (kind === 'OUTGOING' && binding.fromStationId !== stationId) continue;
-    if (binding.blockIds.length === 0) continue;
-    let matches = false;
-    for (const lid of lineIds) {
-      const dir = binding.lineDirMap.get(lid);
-      if (dir && directions.includes(dir)) {
-        matches = true;
-        break;
-      }
-    }
-    if (matches) {
-      const blkId =
-        kind === 'INCOMING'
-          ? binding.blockIds[binding.blockIds.length - 1]
-          : binding.blockIds[0];
-      addUnique(result, blkId);
-    }
-  }
-  return result;
+  return getAdjacentCorridorEntriesForStation(
+    stationId,
+    bindings,
+    lineIds,
+    directions,
+    kind,
+    exactAllowedPairs,
+  ).map((e) => e.blockId);
 }
 
 /** Finds boundary block ID for a specific `(fromStationId, toStationId)` directed edge. */
@@ -385,6 +460,9 @@ function computePlatformLengthM(lineIds: readonly LineId[]): number {
   }
   if (lineIds.includes('JY')) {
     return 240; // 11-car Yamanote
+  }
+  if (lineIds.includes('JC')) {
+    return 250; // 12-car Chuo / E353 Limited Express (240m)
   }
   return 220; // 10-car standard
 }
@@ -491,6 +569,10 @@ interface PlatformSpec {
   svgLineId?: LineId;
   /** Optional exact `(lineId, direction)` filter for physical block-graph edges when shared platforms carry lines with opposite array orders. */
   allowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
+  /** Optional exact `(lineId, direction)` filter for arriving edges and HOME routes. */
+  entryAllowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
+  /** Optional exact `(lineId, direction)` filter for departing edges and STARTER routes (overrides turnback reverse expansion). */
+  exitAllowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
 }
 
 interface LayoutContext {
@@ -498,6 +580,8 @@ interface LayoutContext {
   stationBindings: CorridorBinding[];
   bindingsByPair: Map<string, CorridorBinding[]>;
   platformAllowedLineDirs: Map<string, Set<string>>;
+  platformEntryAllowedLineDirs: Map<string, Set<string>>;
+  platformExitAllowedLineDirs: Map<string, Set<string>>;
 }
 
 class StationLayoutBuilder {
@@ -570,6 +654,18 @@ class StationLayoutBuilder {
         new Set(spec.allowedLineDirs.map((ld) => `${ld.lineId}:${ld.direction}`)),
       );
     }
+    if (spec.entryAllowedLineDirs && spec.entryAllowedLineDirs.length > 0) {
+      this.ctx.platformEntryAllowedLineDirs.set(
+        blockId,
+        new Set(spec.entryAllowedLineDirs.map((ld) => `${ld.lineId}:${ld.direction}`)),
+      );
+    }
+    if (spec.exitAllowedLineDirs && spec.exitAllowedLineDirs.length > 0) {
+      this.ctx.platformExitAllowedLineDirs.set(
+        blockId,
+        new Set(spec.exitAllowedLineDirs.map((ld) => `${ld.lineId}:${ld.direction}`)),
+      );
+    }
 
     const platform: PlatformTrack = {
       id: spec.id,
@@ -590,6 +686,9 @@ class StationLayoutBuilder {
       held: false,
       faulted: false,
       blockId,
+      allowedLineDirs: spec.allowedLineDirs ? spec.allowedLineDirs.map((ld) => ({ ...ld })) : undefined,
+      entryAllowedLineDirs: spec.entryAllowedLineDirs ? spec.entryAllowedLineDirs.map((ld) => ({ ...ld })) : undefined,
+      exitAllowedLineDirs: spec.exitAllowedLineDirs ? spec.exitAllowedLineDirs.map((ld) => ({ ...ld })) : undefined,
     };
     this.platforms.push(platform);
 
@@ -835,7 +934,9 @@ class StationLayoutBuilder {
   }
 
   /**
-   * Adds standard HOME + STARTER signals and matching entry/exit routes for a platform track.
+   * Adds standard HOME + STARTER signals and matching per-corridor entry/exit routes
+   * for a platform track, respecting exact `allowedLineDirs`, `entryAllowedLineDirs`,
+   * `exitAllowedLineDirs`, `stubSide` buffer stops, and `isTurnback` reverse departures.
    */
   addStandardPlatformInterlocking(
     platform: PlatformTrack,
@@ -853,19 +954,44 @@ class StationLayoutBuilder {
     const turnoutSettings = opts?.includeTurnoutSettings ?? [];
     const sigY = Math.max(16, platform.y - 10);
 
-    const incoming = getAdjacentCorridorBlocksForStation(
+    const entryFilter = platform.entryAllowedLineDirs ?? platform.allowedLineDirs;
+    const exitBaseFilter = platform.exitAllowedLineDirs ?? platform.allowedLineDirs;
+
+    const incomingEntries = getAdjacentCorridorEntriesForStation(
       this.stationId,
       this.ctx.stationBindings,
       platform.lineIds,
       platform.directions,
       'INCOMING',
+      entryFilter,
     );
-    const outgoing = getAdjacentCorridorBlocksForStation(
+
+    // For outgoing routes:
+    // - Explicit exitAllowedLineDirs (e.g. stub-end terminals ueno:GND, ryogoku:JB_3) are strictly enforced.
+    // - Otherwise, if platform.isTurnback is true, include BOTH directions for each line served so turnbacks
+    //   never deadlock on a forward suspended corridor.
+    let exitDirs: DirectionId[] = [...platform.directions];
+    let exitFilter = exitBaseFilter;
+    if (!platform.exitAllowedLineDirs && platform.isTurnback) {
+      const expandedDirs = new Set<DirectionId>(platform.directions);
+      for (const lid of platform.lineIds) {
+        const line = LINES[lid];
+        if (line) {
+          expandedDirs.add(line.directions[0]);
+          expandedDirs.add(line.directions[1]);
+        }
+      }
+      exitDirs = Array.from(expandedDirs);
+      exitFilter = undefined;
+    }
+
+    const outgoingEntries = getAdjacentCorridorEntriesForStation(
       this.stationId,
       this.ctx.stationBindings,
       platform.lineIds,
-      platform.directions,
+      exitDirs,
       'OUTGOING',
+      exitFilter,
     );
 
     const homeX = leftToRight
@@ -878,81 +1004,133 @@ class StationLayoutBuilder {
     const homeSigId = `SIG_H_${platform.id}`;
     const starterSigId = `SIG_S_${platform.id}`;
 
+    const usedRouteIds = new Set(this.routes.map((r) => r.id));
+    const uniqueRouteId = (baseId: string): string => {
+      if (!usedRouteIds.has(baseId)) {
+        usedRouteIds.add(baseId);
+        return baseId;
+      }
+      let n = 2;
+      while (usedRouteIds.has(`${baseId}_${n}`)) n += 1;
+      const picked = `${baseId}_${n}`;
+      usedRouteIds.add(picked);
+      return picked;
+    };
+
     // Entry HOME signal (skip only on the closed side of a stub terminal)
     if (opts?.stubSide !== (leftToRight ? 'LEFT' : 'RIGHT')) {
+      const firstIn = incomingEntries[0];
+      const homeDir = firstIn?.direction ?? primaryDir;
       this.addSignal({
         id: homeSigId,
         label: `場内 ${prefix}`,
-        kind: platform.isDepotLink ? 'SHUNT' : 'HOME',
+        kind: 'HOME',
         lineId: primaryLine,
-        direction: primaryDir,
+        direction: homeDir,
         x: homeX,
         y: sigY,
         linkedPlatformId: platform.id,
       });
-      this.addRoute({
-        id: `R_IN_${platform.id}`,
-        label: `${prefix} 進入`,
-        fromId: `${this.stationId}:APPROACH_${platform.id}`,
-        toId: platform.id,
-        signalId: homeSigId,
-        lineIds: platform.lineIds,
-        direction: primaryDir,
-        blockIds: [platform.blockId, ...incoming.slice(0, 1)],
-        turnoutSettings,
-      });
+
+      if (incomingEntries.length === 0) {
+        this.addRoute({
+          id: uniqueRouteId(`R_IN_${platform.id}`),
+          label: `${prefix} 進入`,
+          fromId: `${this.stationId}:APPROACH_${platform.id}`,
+          toId: platform.id,
+          signalId: homeSigId,
+          lineIds: platform.lineIds,
+          direction: primaryDir,
+          blockIds: [platform.blockId],
+          turnoutSettings,
+        });
+      } else {
+        incomingEntries.forEach((entry, idx) => {
+          const id =
+            idx === 0
+              ? uniqueRouteId(`R_IN_${platform.id}`)
+              : uniqueRouteId(`R_IN_${platform.id}_${entry.primaryLineId}_${entry.direction}`);
+          const fromSt = STATIONS[entry.fromStationId]?.nameJa;
+          const label =
+            idx === 0
+              ? `${prefix} 進入`
+              : `${prefix} 進入(${fromSt ? `${fromSt}発` : entry.primaryLineId})`;
+          this.addRoute({
+            id,
+            label,
+            fromId: `${this.stationId}:APPROACH_${platform.id}`,
+            toId: platform.id,
+            signalId: homeSigId,
+            lineIds: entry.lineIds,
+            direction: entry.direction,
+            blockIds: [platform.blockId, entry.blockId],
+            turnoutSettings,
+          });
+        });
+      }
     }
 
-    // Departure STARTER signal (skip only on the closed side of a stub terminal)
-    if (opts?.stubSide !== (leftToRight ? 'RIGHT' : 'LEFT')) {
-      this.addSignal({
-        id: starterSigId,
-        label: `出発 ${prefix}`,
-        kind: platform.isDepotLink ? 'SHUNT' : 'STARTER',
-        lineId: primaryLine,
-        direction: primaryDir,
-        x: starterX,
-        y: sigY,
-        linkedPlatformId: platform.id,
-      });
-      this.addRoute({
-        id: `R_OUT_${platform.id}`,
-        label: `${prefix} 出発`,
-        fromId: platform.id,
-        toId: `${this.stationId}:EXIT_${platform.id}`,
-        signalId: starterSigId,
-        lineIds: platform.lineIds,
-        direction: primaryDir,
-        blockIds: [platform.blockId, ...outgoing.slice(0, 1)],
-        turnoutSettings,
-      });
-    } else if (platform.isTurnback || platform.isGroundTerminal) {
-      // Stub-end track reverses out from the open side
-      const revDir = platform.directions[1] ?? platform.directions[0] ?? 'UP';
-      const revStarterX = opts.stubSide === 'RIGHT'
-        ? Math.max(85, platform.x - 45)
-        : Math.min(1015, platform.x + platform.width + 45);
+    // Departure STARTER signal (on closed stub side, reverse departure opens toward the non-buffer side)
+    const isStubClosedExit = opts?.stubSide === (leftToRight ? 'RIGHT' : 'LEFT');
+    if (!isStubClosedExit || platform.isTurnback || platform.isGroundTerminal) {
+      const firstOut = outgoingEntries[0];
+      const starterDir = isStubClosedExit
+        ? (firstOut?.direction ?? platform.exitAllowedLineDirs?.[0]?.direction ?? platform.directions[1] ?? primaryDir)
+        : (firstOut?.direction ?? primaryDir);
+      const sx = isStubClosedExit
+        ? (opts?.stubSide === 'RIGHT'
+            ? Math.max(85, platform.x - 45)
+            : Math.min(1015, platform.x + platform.width + 45))
+        : starterX;
+      const sy = isStubClosedExit ? Math.min(VIEWBOX_H - 16, platform.y + 8) : sigY;
+
       this.addSignal({
         id: starterSigId,
         label: `出発 ${prefix}`,
         kind: 'STARTER',
         lineId: primaryLine,
-        direction: revDir,
-        x: revStarterX,
-        y: Math.min(VIEWBOX_H - 16, platform.y + 8),
+        direction: starterDir,
+        x: sx,
+        y: sy,
         linkedPlatformId: platform.id,
       });
-      this.addRoute({
-        id: `R_OUT_${platform.id}`,
-        label: `${prefix} 折返出発`,
-        fromId: platform.id,
-        toId: `${this.stationId}:EXIT_${platform.id}`,
-        signalId: starterSigId,
-        lineIds: platform.lineIds,
-        direction: revDir,
-        blockIds: [platform.blockId, ...outgoing.slice(0, 1)],
-        turnoutSettings,
-      });
+
+      if (outgoingEntries.length === 0) {
+        this.addRoute({
+          id: uniqueRouteId(`R_OUT_${platform.id}`),
+          label: isStubClosedExit ? `${prefix} 折返出発` : `${prefix} 出発`,
+          fromId: platform.id,
+          toId: `${this.stationId}:EXIT_${platform.id}`,
+          signalId: starterSigId,
+          lineIds: platform.lineIds,
+          direction: starterDir,
+          blockIds: [platform.blockId],
+          turnoutSettings,
+        });
+      } else {
+        outgoingEntries.forEach((entry, idx) => {
+          const id =
+            idx === 0
+              ? uniqueRouteId(`R_OUT_${platform.id}`)
+              : uniqueRouteId(`R_OUT_${platform.id}_${entry.primaryLineId}_${entry.direction}`);
+          const toSt = STATIONS[entry.toStationId]?.nameJa;
+          const label =
+            idx === 0
+              ? (isStubClosedExit ? `${prefix} 折返出発` : `${prefix} 出発`)
+              : `${prefix} 出発(${toSt ? `${toSt}方面` : entry.primaryLineId})`;
+          this.addRoute({
+            id,
+            label,
+            fromId: platform.id,
+            toId: `${this.stationId}:EXIT_${platform.id}`,
+            signalId: starterSigId,
+            lineIds: entry.lineIds,
+            direction: entry.direction,
+            blockIds: [platform.blockId, entry.blockId],
+            turnoutSettings,
+          });
+        });
+      }
     }
   }
 
@@ -1150,6 +1328,7 @@ function buildTokyoLayout(ctx: LayoutContext): StationLayout {
   });
 
   // JC emergency turnback cross-route
+  const incomingJcUp = findBoundaryBlock(ctx.bindingsByPair, 'kanda', 'tokyo', 'JC', 'LAST');
   const jcCrossSig = 'SIG_H_JC_1';
   b.addRoute({
     id: 'R_JC_XOVER_1TO2',
@@ -1159,8 +1338,11 @@ function buildTokyoLayout(ctx: LayoutContext): StationLayout {
     signalId: jcCrossSig,
     lineIds: ['JC'],
     direction: jcStubDirs[0],
-    blockIds: [jc1.blockId, jc2.blockId],
-    turnoutSettings: [{ turnoutId: jcSw[0], position: 'REVERSE' }],
+    blockIds: incomingJcUp ? [incomingJcUp, jc2.blockId] : [jc2.blockId],
+    turnoutSettings: [
+      { turnoutId: jcSw[0], position: 'REVERSE' },
+      { turnoutId: jcSw[1], position: 'REVERSE' },
+    ],
   });
 
   return b.finalize();
@@ -1226,10 +1408,10 @@ function buildShinjukuLayout(ctx: LayoutContext): StationLayout {
 
   // JB / JY 13-16 (Directional cross-platform interchange)
   b.addNote(290, 304, '中央・総武各駅 / 山手線 13-16番線 (方向別対面乗換)', getLineColor('JB'));
-  const jb13 = b.addPlatform({ id: 'JB_13', label: '13番線 (総武各駅 東行)', lineIds: ['JB'], directions: jbEast, y: 320, isTurnback: false, isThroughTrack: true });
-  const jy14 = b.addPlatform({ id: 'JY_14', label: '14番線 (山手 内回り)', lineIds: ['JY'], directions: jyCcw, y: 340, isTurnback: false, isThroughTrack: true });
-  const jy15 = b.addPlatform({ id: 'JY_15', label: '15番線 (山手 外回り)', lineIds: ['JY'], directions: jyCw, y: 360, isTurnback: false, isThroughTrack: true });
-  const jb16 = b.addPlatform({ id: 'JB_16', label: '16番線 (総武各駅 西行)', lineIds: ['JB'], directions: jbWest, y: 380, isTurnback: false, isThroughTrack: true });
+  const jb13 = b.addPlatform({ id: 'JB_13', label: '13番線 (総武各駅 東行)', lineIds: ['JB'], directions: jbEast, y: 320, isTurnback: true, isThroughTrack: true });
+  const jy14 = b.addPlatform({ id: 'JY_14', label: '14番線 (山手 内回り)', lineIds: ['JY'], directions: jyCcw, y: 340, isTurnback: true, isThroughTrack: true });
+  const jy15 = b.addPlatform({ id: 'JY_15', label: '15番線 (山手 外回り)', lineIds: ['JY'], directions: jyCw, y: 360, isTurnback: true, isThroughTrack: true });
+  const jb16 = b.addPlatform({ id: 'JB_16', label: '16番線 (総武各駅 西行)', lineIds: ['JB'], directions: jbWest, y: 380, isTurnback: true, isThroughTrack: true });
   b.addStandardPlatformInterlocking(jb13, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jy14, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jy15, { flowLeftToRight: true });
@@ -1262,8 +1444,8 @@ function buildShinagawaLayout(ctx: LayoutContext): StationLayout {
 
   // JK 4-5
   b.addNote(290, 105, '京浜東北線 4-5番線', getLineColor('JK'));
-  const jk4 = b.addPlatform({ id: 'JK_4', label: '4番線 (京浜東北 北行)', lineIds: ['JK'], directions: jkNorth, y: 120, isTurnback: false, isThroughTrack: true });
-  const jk5 = b.addPlatform({ id: 'JK_5', label: '5番線 (京浜東北 南行)', lineIds: ['JK'], directions: jkSouth, y: 142, isTurnback: false, isThroughTrack: true });
+  const jk4 = b.addPlatform({ id: 'JK_4', label: '4番線 (京浜東北 北行)', lineIds: ['JK'], directions: jkNorth, y: 120, isTurnback: true, isThroughTrack: true });
+  const jk5 = b.addPlatform({ id: 'JK_5', label: '5番線 (京浜東北 南行)', lineIds: ['JK'], directions: jkSouth, y: 142, isTurnback: true, isThroughTrack: true });
   b.addStandardPlatformInterlocking(jk4, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jk5, { flowLeftToRight: true });
 
@@ -1313,10 +1495,10 @@ function buildUenoLayout(ctx: LayoutContext): StationLayout {
 
   // JY / JK 1-4
   b.addNote(290, 22, '京浜東北・山手 1-4番線', getLineColor('JK'));
-  const jk1 = b.addPlatform({ id: 'JK_1', label: '1番線 (京浜東北 北行)', lineIds: ['JK'], directions: jkNorth, y: 38, isTurnback: false, isThroughTrack: true });
-  const jy2 = b.addPlatform({ id: 'JY_2', label: '2番線 (山手 内回り)', lineIds: ['JY'], directions: jyCcw, y: 56, isTurnback: false, isThroughTrack: true });
-  const jy3 = b.addPlatform({ id: 'JY_3', label: '3番線 (山手 外回り)', lineIds: ['JY'], directions: jyCw, y: 74, isTurnback: false, isThroughTrack: true });
-  const jk4 = b.addPlatform({ id: 'JK_4', label: '4番線 (京浜東北 南行)', lineIds: ['JK'], directions: jkSouth, y: 92, isTurnback: false, isThroughTrack: true });
+  const jk1 = b.addPlatform({ id: 'JK_1', label: '1番線 (京浜東北 北行)', lineIds: ['JK'], directions: jkNorth, y: 38, isTurnback: true, isThroughTrack: true });
+  const jy2 = b.addPlatform({ id: 'JY_2', label: '2番線 (山手 内回り)', lineIds: ['JY'], directions: jyCcw, y: 56, isTurnback: true, isThroughTrack: true });
+  const jy3 = b.addPlatform({ id: 'JY_3', label: '3番線 (山手 外回り)', lineIds: ['JY'], directions: jyCw, y: 74, isTurnback: true, isThroughTrack: true });
+  const jk4 = b.addPlatform({ id: 'JK_4', label: '4番線 (京浜東北 南行)', lineIds: ['JK'], directions: jkSouth, y: 92, isTurnback: true, isThroughTrack: true });
   b.addStandardPlatformInterlocking(jk1, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jy2, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jy3, { flowLeftToRight: true });
@@ -1343,7 +1525,7 @@ function buildUenoLayout(ctx: LayoutContext): StationLayout {
   b.addCrossover('T_UTL_U', 160, 178, 175, 240, 'JT', { doubleScissor: true });
   b.addCrossover('T_JJ_U', 196, 214, 860, 925, 'JJ', { doubleScissor: true });
 
-  // Ground terminal 13-17 (stub-end at Tokyo side)
+  // Ground terminal 13-17 (stub-end at Tokyo side: arrive DOWN from north, depart UP to north)
   b.addNote(290, 276, '地平ホーム 13-17番線 (頭端式・折返専用)', getLineColor('JJ'));
   for (let i = 0; i < 5; i += 1) {
     const num = 13 + i;
@@ -1352,7 +1534,15 @@ function buildUenoLayout(ctx: LayoutContext): StationLayout {
       id: `GND_${num}`,
       label: `${num}番線 (地平頭端)`,
       lineIds,
-      directions: Array.from(new Set([...jtJjNorth, ...jtJjSouth])),
+      directions: ['DOWN', 'UP'],
+      entryAllowedLineDirs: [
+        { lineId: 'JT', direction: 'DOWN' },
+        { lineId: 'JJ', direction: 'DOWN' },
+      ],
+      exitAllowedLineDirs: [
+        { lineId: 'JT', direction: 'UP' },
+        { lineId: 'JJ', direction: 'UP' },
+      ],
       y: 294 + i * 20,
       x: 310,
       width: 470,
@@ -1444,14 +1634,14 @@ function buildAkabaneLayout(ctx: LayoutContext): StationLayout {
   b.addStandardPlatformInterlocking(jk2, { flowLeftToRight: false });
 
   b.addNote(290, 134, '宇都宮・高崎線 (上野東京ライン) 3-4番線', getLineColor('JT'));
-  const jt3 = b.addPlatform({ id: 'JT_3', label: '3番線 (上野東京 南行)', lineIds: ['JT'], directions: jtSouth, y: 160, isTurnback: false, isThroughTrack: true });
-  const jt4 = b.addPlatform({ id: 'JT_4', label: '4番線 (上野東京 北行)', lineIds: ['JT'], directions: jtNorth, y: 194, isTurnback: false, isThroughTrack: true });
+  const jt3 = b.addPlatform({ id: 'JT_3', label: '3番線 (上野東京 南行)', lineIds: ['JT'], directions: jtSouth, y: 160, isTurnback: true, isThroughTrack: true });
+  const jt4 = b.addPlatform({ id: 'JT_4', label: '4番線 (上野東京 北行)', lineIds: ['JT'], directions: jtNorth, y: 194, isTurnback: true, isThroughTrack: true });
   b.addStandardPlatformInterlocking(jt3, { flowLeftToRight: true });
   b.addStandardPlatformInterlocking(jt4, { flowLeftToRight: false });
 
   b.addNote(290, 226, '湘南新宿ライン 5-6番線', getLineColor('JS'));
-  const js5 = b.addPlatform({ id: 'JS_5', label: '5番線 (湘南新宿 南行)', lineIds: ['JS'], directions: jsSouth, y: 252, isTurnback: false, isThroughTrack: true });
-  const js6 = b.addPlatform({ id: 'JS_6', label: '6番線 (湘南新宿 北行)', lineIds: ['JS'], directions: jsNorth, y: 286, isTurnback: false, isThroughTrack: true });
+  const js5 = b.addPlatform({ id: 'JS_5', label: '5番線 (湘南新宿 南行)', lineIds: ['JS'], directions: jsSouth, y: 252, isTurnback: true, isThroughTrack: true });
+  const js6 = b.addPlatform({ id: 'JS_6', label: '6番線 (湘南新宿 北行)', lineIds: ['JS'], directions: jsNorth, y: 286, isTurnback: true, isThroughTrack: true });
   b.addStandardPlatformInterlocking(js5, { flowLeftToRight: true });
   b.addStandardPlatformInterlocking(js6, { flowLeftToRight: false });
 
@@ -1482,10 +1672,10 @@ function buildOchanomizuLayout(ctx: LayoutContext): StationLayout {
     ...jbEast.map((direction) => ({ lineId: 'JB' as const, direction })),
     ...jcEast.map((direction) => ({ lineId: 'JC' as const, direction })),
   ];
-  const p1 = b.addPlatform({ id: 'JC_1', label: '1番線 (中央快速 高尾方面)', lineIds: ['JC', 'JB'], directions: Array.from(new Set([...jcWest, ...jbWest])), y: 126, isTurnback: false, isThroughTrack: true, svgLineId: 'JC', allowedLineDirs: westPairs });
-  const p2 = b.addPlatform({ id: 'JB_2', label: '2番線 (総武各駅 三鷹方面)', lineIds: ['JB', 'JC'], directions: Array.from(new Set([...jbWest, ...jcWest])), y: 174, isTurnback: false, isThroughTrack: true, svgLineId: 'JB', allowedLineDirs: westPairs });
-  const p3 = b.addPlatform({ id: 'JB_3', label: '3番線 (総武各駅 千葉方面)', lineIds: ['JB', 'JC'], directions: Array.from(new Set([...jbEast, ...jcEast])), y: 266, isTurnback: false, isThroughTrack: true, svgLineId: 'JB', allowedLineDirs: eastPairs });
-  const p4 = b.addPlatform({ id: 'JC_4', label: '4番線 (中央快速 東京方面)', lineIds: ['JC', 'JB'], directions: Array.from(new Set([...jcEast, ...jbEast])), y: 314, isTurnback: false, isThroughTrack: true, svgLineId: 'JC', allowedLineDirs: eastPairs });
+  const p1 = b.addPlatform({ id: 'JC_1', label: '1番線 (中央快速 高尾方面)', lineIds: ['JC', 'JB'], directions: Array.from(new Set([...jcWest, ...jbWest])), y: 126, isTurnback: true, isThroughTrack: true, svgLineId: 'JC', allowedLineDirs: westPairs });
+  const p2 = b.addPlatform({ id: 'JB_2', label: '2番線 (総武各駅 三鷹方面)', lineIds: ['JB', 'JC'], directions: Array.from(new Set([...jbWest, ...jcWest])), y: 174, isTurnback: true, isThroughTrack: true, svgLineId: 'JB', allowedLineDirs: westPairs });
+  const p3 = b.addPlatform({ id: 'JB_3', label: '3番線 (総武各駅 千葉方面)', lineIds: ['JB', 'JC'], directions: Array.from(new Set([...jbEast, ...jcEast])), y: 266, isTurnback: true, isThroughTrack: true, svgLineId: 'JB', allowedLineDirs: eastPairs });
+  const p4 = b.addPlatform({ id: 'JC_4', label: '4番線 (中央快速 東京方面)', lineIds: ['JC', 'JB'], directions: Array.from(new Set([...jcEast, ...jbEast])), y: 314, isTurnback: true, isThroughTrack: true, svgLineId: 'JC', allowedLineDirs: eastPairs });
 
   // Emergency express <-> local crossover turnouts (west & east throats)
   const wWest = b.addCrossover('T_OC_W_OUT', 126, 174, 155, 240, 'JC', { doubleScissor: true });
@@ -1497,6 +1687,10 @@ function buildOchanomizuLayout(ctx: LayoutContext): StationLayout {
   b.addStandardPlatformInterlocking(p3, { flowLeftToRight: false, includeTurnoutSettings: [{ turnoutId: wEast[0], position: 'NORMAL' }] });
   b.addStandardPlatformInterlocking(p4, { flowLeftToRight: false, includeTurnoutSettings: [{ turnoutId: wEast[1], position: 'NORMAL' }] });
 
+  const incomingJcDown = findBoundaryBlock(ctx.bindingsByPair, 'kanda', 'ochanomizu', 'JC', 'LAST');
+  const incomingJbDown = findBoundaryBlock(ctx.bindingsByPair, 'suidobashi', 'ochanomizu', 'JB', 'LAST');
+  const outgoingJbDown = findBoundaryBlock(ctx.bindingsByPair, 'ochanomizu', 'akihabara', 'JB', 'FIRST');
+
   // Explicit emergency crossover routes (JC <-> JB diversion)
   b.addRoute({
     id: 'R_OC_EMERG_JC1_JB2',
@@ -1506,7 +1700,7 @@ function buildOchanomizuLayout(ctx: LayoutContext): StationLayout {
     signalId: 'SIG_H_JC_1',
     lineIds: ['JC', 'JB'],
     direction: jcWest[0] ?? 'DOWN',
-    blockIds: [p1.blockId, p2.blockId],
+    blockIds: incomingJcDown ? [incomingJcDown, p2.blockId] : [p1.blockId, p2.blockId],
     turnoutSettings: [{ turnoutId: wWest[0], position: 'REVERSE' }],
   });
   b.addRoute({
@@ -1516,8 +1710,8 @@ function buildOchanomizuLayout(ctx: LayoutContext): StationLayout {
     toId: 'JC_4',
     signalId: 'SIG_H_JB_3',
     lineIds: ['JB', 'JC'],
-    direction: jbEast[0] ?? 'UP',
-    blockIds: [p3.blockId, p4.blockId],
+    direction: jbEast[0] ?? 'DOWN',
+    blockIds: incomingJbDown ? [incomingJbDown, p4.blockId] : [p3.blockId, p4.blockId],
     turnoutSettings: [{ turnoutId: wEast[0], position: 'REVERSE' }],
   });
   b.addRoute({
@@ -1527,8 +1721,8 @@ function buildOchanomizuLayout(ctx: LayoutContext): StationLayout {
     toId: 'JB_3',
     signalId: 'SIG_S_JB_2',
     lineIds: ['JB'],
-    direction: jbEast[0] ?? 'UP',
-    blockIds: [p2.blockId, p3.blockId],
+    direction: jbEast[0] ?? 'DOWN',
+    blockIds: outgoingJbDown ? [p2.blockId, outgoingJbDown] : [p2.blockId, p3.blockId],
     turnoutSettings: [{ turnoutId: wMid[0], position: 'REVERSE' }],
   });
 
@@ -1583,8 +1777,8 @@ function buildKinshichoLayout(ctx: LayoutContext): StationLayout {
   const joWest = resolveFlowDirs(['JO'], 'kinshicho', ['bakurocho'], ['shin-koiwa'], ['DOWN', 'UP']);
 
   b.addNote(290, 74, '総武各駅 1-2番線', getLineColor('JB'));
-  const jb1 = b.addPlatform({ id: 'JB_1', label: '1番線 (総武各駅 西行)', lineIds: ['JB'], directions: jbWest, y: 112, isTurnback: false, isThroughTrack: true });
-  const jb2 = b.addPlatform({ id: 'JB_2', label: '2番線 (総武各駅 東行)', lineIds: ['JB'], directions: jbEast, y: 158, isTurnback: false, isThroughTrack: true });
+  const jb1 = b.addPlatform({ id: 'JB_1', label: '1番線 (総武各駅 西行)', lineIds: ['JB'], directions: jbWest, y: 112, isTurnback: true, isThroughTrack: true });
+  const jb2 = b.addPlatform({ id: 'JB_2', label: '2番線 (総武各駅 東行)', lineIds: ['JB'], directions: jbEast, y: 158, isTurnback: true, isThroughTrack: true });
   b.addCrossover('T_KS_JB', 112, 158, 175, 235, 'JB');
   b.addStandardPlatformInterlocking(jb1, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jb2, { flowLeftToRight: true });
@@ -1592,11 +1786,25 @@ function buildKinshichoLayout(ctx: LayoutContext): StationLayout {
   b.addNote(290, 214, '総武快速線 3-4番線 (錦糸町電留線連絡)', getLineColor('JO'));
   const jo3 = b.addPlatform({ id: 'JO_3', label: '3番線 (総武快速 東京方面)', lineIds: ['JO'], directions: joWest, y: 252, isTurnback: true, isThroughTrack: true, isDepotLink: true });
   const jo4 = b.addPlatform({ id: 'JO_4', label: '4番線 (総武快速 千葉方面)', lineIds: ['JO'], directions: joEast, y: 298, isTurnback: true, isThroughTrack: true, isDepotLink: true });
+  const joDep = b.addPlatform({
+    id: 'JO_DEP',
+    label: '錦糸町電留線 (出区・折返)',
+    lineIds: ['JO'],
+    directions: ['DOWN', 'UP'],
+    y: 368,
+    x: 340,
+    width: 420,
+    isTurnback: true,
+    isThroughTrack: false,
+    isDepotLink: true,
+  });
   b.addCrossover('T_KS_JO', 252, 298, 855, 920, 'JO', { doubleScissor: true });
+  b.addCrossover('T_KS_DEP', 298, 368, 830, 895, 'JO');
   b.addStandardPlatformInterlocking(jo3, { flowLeftToRight: false });
   b.addStandardPlatformInterlocking(jo4, { flowLeftToRight: true });
+  b.addStandardPlatformInterlocking(joDep, { flowLeftToRight: false });
 
-  b.addDepotLink('depot-kinshicho', 960, 368, { x: 810, y: 298, lineId: 'JO' });
+  b.addDepotLink('depot-kinshicho', 960, 368, { x: 760, y: 368, lineId: 'JO' });
   return b.finalize();
 }
 
@@ -1653,8 +1861,8 @@ function buildOkuLayout(ctx: LayoutContext): StationLayout {
   b.addNote(290, 96, '東北本線 (上野東京ライン) 1-2番線 ＋ 尾久車両センター入出区線', getLineColor('JT'));
   const p1 = b.addPlatform({ id: 'JT_1', label: '1番線 (南行 上野・東京方面)', lineIds: ['JT'], directions: jtSouth, y: 146, isTurnback: false, isThroughTrack: true });
   const p2 = b.addPlatform({ id: 'JT_2', label: '2番線 (北行 大宮方面)', lineIds: ['JT'], directions: jtNorth, y: 206, isTurnback: false, isThroughTrack: true });
-  const s1 = b.addPlatform({ id: 'DEP_IN', label: '車両センター入区線', lineIds: ['JT', 'JS'], directions: ['DOWN', 'UP'], y: 280, x: 350, width: 420, isTurnback: true, isThroughTrack: false, isDepotLink: true });
-  const s2 = b.addPlatform({ id: 'DEP_OUT', label: '車両センター出区線', lineIds: ['JT', 'JS'], directions: ['DOWN', 'UP'], y: 332, x: 350, width: 420, isTurnback: true, isThroughTrack: false, isDepotLink: true });
+  const s1 = b.addPlatform({ id: 'DEP_IN', label: '車両センター入区線', lineIds: ['JT'], directions: ['DOWN', 'UP'], y: 280, x: 350, width: 420, isTurnback: true, isThroughTrack: false, isDepotLink: true });
+  const s2 = b.addPlatform({ id: 'DEP_OUT', label: '車両センター出区線', lineIds: ['JT'], directions: ['DOWN', 'UP'], y: 332, x: 350, width: 420, isTurnback: true, isThroughTrack: false, isDepotLink: true });
 
   b.addCrossover('T_OK_DEP', 206, 280, 175, 250, 'JT');
   b.addCrossover('T_OK_OUT', 280, 332, 830, 895, 'JT');
@@ -1723,7 +1931,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     y: 118,
     x: 560,
     width: 280,
-    lengthM: 280,
+    lengthM: 310,
     isTurnback: false,
     isThroughTrack: true,
     baseSpeedLimitKmh: 95,
@@ -1737,7 +1945,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     y: 182,
     x: 560,
     width: 280,
-    lengthM: 280,
+    lengthM: 310,
     isTurnback: false,
     isThroughTrack: true,
     baseSpeedLimitKmh: 85,
@@ -1751,7 +1959,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     y: 258,
     x: 560,
     width: 280,
-    lengthM: 280,
+    lengthM: 310,
     isTurnback: false,
     isThroughTrack: true,
     baseSpeedLimitKmh: 75,
@@ -1765,7 +1973,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     y: 322,
     x: 560,
     width: 280,
-    lengthM: 280,
+    lengthM: 310,
     isTurnback: false,
     isThroughTrack: true,
     baseSpeedLimitKmh: 90,
@@ -1885,7 +2093,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     blockIds: blocksFor(inMergeUp, jsUp.blockId, outJsUp),
     turnoutSettings: [
       { turnoutId: 'T_JO_DIV', position: 'REVERSE' },
-      { turnoutId: 'T_JS_DIV', position: 'REVERSE' },
+      { turnoutId: 'T_JS_DIV', position: 'NORMAL' },
     ],
     isDiamondCrossing: true,
     crossingGroup: 'JS',
@@ -1945,7 +2153,7 @@ function buildHebikuboLayout(ctx: LayoutContext): StationLayout {
     blockIds: blocksFor(jsUp.blockId, outJsUp),
     turnoutSettings: [
       { turnoutId: 'T_JO_DIV', position: 'REVERSE' },
-      { turnoutId: 'T_JS_DIV', position: 'REVERSE' },
+      { turnoutId: 'T_JS_DIV', position: 'NORMAL' },
     ],
     isDiamondCrossing: true,
     crossingGroup: 'JS',
@@ -2069,9 +2277,22 @@ function buildStandardStationLayout(stationId: string, ctx: LayoutContext): Stat
     const jbDown = resolveFlowDirs(['JB'], stationId, ['kinshicho'], ['asakusabashi'], ['DOWN']);
     const jbUp = resolveFlowDirs(['JB'], stationId, ['asakusabashi'], ['kinshicho'], ['UP']);
     b.addNote(290, 96, '総武各駅停車 両国 (3番線 臨時/折返ホーム)', getLineColor('JB'));
-    const p1 = b.addPlatform({ id: 'JB_1', label: '1番線 (西行)', lineIds: ['JB'], directions: jbUp, y: 150, isTurnback: false, isThroughTrack: true });
-    const p2 = b.addPlatform({ id: 'JB_2', label: '2番線 (東行)', lineIds: ['JB'], directions: jbDown, y: 220, isTurnback: false, isThroughTrack: true });
-    const p3 = b.addPlatform({ id: 'JB_3', label: '3番線 (臨時・折返)', lineIds: ['JB'], directions: ['UP', 'DOWN'], y: 294, x: 320, width: 460, stubSide: 'LEFT', isTurnback: true, isThroughTrack: false });
+    const p1 = b.addPlatform({ id: 'JB_1', label: '1番線 (西行)', lineIds: ['JB'], directions: jbUp, y: 150, isTurnback: true, isThroughTrack: true });
+    const p2 = b.addPlatform({ id: 'JB_2', label: '2番線 (東行)', lineIds: ['JB'], directions: jbDown, y: 220, isTurnback: true, isThroughTrack: true });
+    const p3 = b.addPlatform({
+      id: 'JB_3',
+      label: '3番線 (臨時・折返)',
+      lineIds: ['JB'],
+      directions: ['UP', 'DOWN'],
+      entryAllowedLineDirs: [{ lineId: 'JB', direction: jbUp[0] ?? 'UP' }],
+      exitAllowedLineDirs: [{ lineId: 'JB', direction: jbDown[0] ?? 'DOWN' }],
+      y: 294,
+      x: 320,
+      width: 460,
+      stubSide: 'LEFT',
+      isTurnback: true,
+      isThroughTrack: false,
+    });
     b.addCrossover('T_RG_3', 220, 294, 845, 910, 'JB');
     b.addStandardPlatformInterlocking(p1, { flowLeftToRight: false });
     b.addStandardPlatformInterlocking(p2, { flowLeftToRight: true });
@@ -2169,8 +2390,14 @@ function buildStandardStationLayout(stationId: string, ctx: LayoutContext): Stat
     const siding = b.addPlatform({
       id: 'TM_DEP',
       label: '電留連絡線 (田町車両センター)',
-      lineIds: ['JT', 'JY', 'JK'],
-      directions: ['UP', 'DOWN'],
+      lineIds: ['JY', 'JK'],
+      directions: ['CW', 'CCW', 'UP', 'DOWN'],
+      allowedLineDirs: [
+        { lineId: 'JY', direction: 'CW' },
+        { lineId: 'JY', direction: 'CCW' },
+        { lineId: 'JK', direction: 'UP' },
+        { lineId: 'JK', direction: 'DOWN' },
+      ],
       y: Math.min(VIEWBOX_H - 42, curY + 8),
       x: 340,
       width: 420,
@@ -2179,9 +2406,9 @@ function buildStandardStationLayout(stationId: string, ctx: LayoutContext): Stat
       isDepotLink: true,
     });
     const prevY = b.platforms[b.platforms.length - 2]?.y ?? curY - spacing;
-    b.addCrossover('T_TM_DEP', prevY, siding.y, 830, 895, 'JT');
+    b.addCrossover('T_TM_DEP', prevY, siding.y, 830, 895, 'JK');
     b.addStandardPlatformInterlocking(siding, { flowLeftToRight: true });
-    b.addDepotLink('depot-tamachi', 955, siding.y, { x: 760, y: siding.y, lineId: 'JT' });
+    b.addDepotLink('depot-tamachi', 955, siding.y, { x: 760, y: siding.y, lineId: 'JK' });
   }
 
   return b.finalize();
@@ -2364,6 +2591,8 @@ export function buildTrackNetwork(): TrackNetwork {
   // --- Phase 2: Build all 78 StationLayouts (15 major hubs + 63 standard stations) ---
   const stationLayouts: Record<string, StationLayout> = {};
   const platformAllowedLineDirs = new Map<string, Set<string>>();
+  const platformEntryAllowedLineDirs = new Map<string, Set<string>>();
+  const platformExitAllowedLineDirs = new Map<string, Set<string>>();
   const allStationIds = Object.keys(STATIONS);
   for (const stationId of allStationIds) {
     const ctx: LayoutContext = {
@@ -2371,6 +2600,8 @@ export function buildTrackNetwork(): TrackNetwork {
       stationBindings: bindingsByStation.get(stationId) ?? [],
       bindingsByPair,
       platformAllowedLineDirs,
+      platformEntryAllowedLineDirs,
+      platformExitAllowedLineDirs,
     };
     const isHub = MAJOR_HUB_IDS_SET.has(stationId);
     const layout = isHub
@@ -2394,10 +2625,31 @@ export function buildTrackNetwork(): TrackNetwork {
     addUnique(nextBlk.prevBlockIds, prevId);
   };
 
-  const platformAccepts = (p: PlatformTrack, lid: LineId, dir: DirectionId): boolean => {
-    const exact = platformAllowedLineDirs.get(p.blockId);
-    if (exact) {
-      return exact.has(`${lid}:${dir}`);
+  const platformAccepts = (
+    p: PlatformTrack,
+    lid: LineId,
+    dir: DirectionId,
+    kind: 'ENTRY' | 'EXIT',
+  ): boolean => {
+    if (kind === 'ENTRY') {
+      const exactEntry =
+        platformEntryAllowedLineDirs.get(p.blockId) ?? platformAllowedLineDirs.get(p.blockId);
+      if (exactEntry) {
+        return exactEntry.has(`${lid}:${dir}`);
+      }
+      return p.lineIds.includes(lid) && p.directions.includes(dir);
+    }
+    const exactExit = platformExitAllowedLineDirs.get(p.blockId);
+    if (exactExit) {
+      return exactExit.has(`${lid}:${dir}`);
+    }
+    // Allow reverse turnback departure on turnback platforms unless explicitly restricted by exitAllowedLineDirs
+    if (p.isTurnback) {
+      return p.lineIds.includes(lid);
+    }
+    const exactAll = platformAllowedLineDirs.get(p.blockId);
+    if (exactAll) {
+      return exactAll.has(`${lid}:${dir}`);
     }
     return p.lineIds.includes(lid) && p.directions.includes(dir);
   };
@@ -2412,22 +2664,27 @@ export function buildTrackNetwork(): TrackNetwork {
     if (fromLayout) {
       let matchedAny = false;
       for (const [lid, dir] of binding.lineDirMap.entries()) {
-        const strict = fromLayout.platforms.filter((p) => platformAccepts(p, lid, dir));
+        const strict = fromLayout.platforms.filter((p) => platformAccepts(p, lid, dir, 'EXIT'));
         const candidates =
           strict.length > 0
             ? strict
-            : fromLayout.platforms.filter((p) => p.lineIds.includes(lid) && p.isTurnback);
+            : fromLayout.platforms.filter(
+                (p) => p.lineIds.includes(lid) && p.isTurnback && !platformExitAllowedLineDirs.has(p.blockId),
+              );
         const finalList =
           candidates.length > 0
             ? candidates
-            : fromLayout.platforms.filter((p) => p.lineIds.includes(lid));
+            : fromLayout.platforms.filter(
+                (p) => p.lineIds.includes(lid) && !platformExitAllowedLineDirs.has(p.blockId),
+              );
         for (const p of finalList) {
           connectPair(p.blockId, firstBlkId);
           matchedAny = true;
         }
       }
       if (!matchedAny && fromLayout.platforms.length > 0) {
-        connectPair(fromLayout.platforms[0].blockId, firstBlkId);
+        const fallback = fromLayout.platforms.find((p) => !platformExitAllowedLineDirs.has(p.blockId)) ?? fromLayout.platforms[0];
+        connectPair(fallback.blockId, firstBlkId);
       }
     }
 
@@ -2436,22 +2693,27 @@ export function buildTrackNetwork(): TrackNetwork {
     if (toLayout) {
       let matchedAny = false;
       for (const [lid, dir] of binding.lineDirMap.entries()) {
-        const strict = toLayout.platforms.filter((p) => platformAccepts(p, lid, dir));
+        const strict = toLayout.platforms.filter((p) => platformAccepts(p, lid, dir, 'ENTRY'));
         const candidates =
           strict.length > 0
             ? strict
-            : toLayout.platforms.filter((p) => p.lineIds.includes(lid) && p.isTurnback);
+            : toLayout.platforms.filter(
+                (p) => p.lineIds.includes(lid) && p.isTurnback && !platformEntryAllowedLineDirs.has(p.blockId),
+              );
         const finalList =
           candidates.length > 0
             ? candidates
-            : toLayout.platforms.filter((p) => p.lineIds.includes(lid));
+            : toLayout.platforms.filter(
+                (p) => p.lineIds.includes(lid) && !platformEntryAllowedLineDirs.has(p.blockId),
+              );
         for (const p of finalList) {
           connectPair(lastBlkId, p.blockId);
           matchedAny = true;
         }
       }
       if (!matchedAny && toLayout.platforms.length > 0) {
-        connectPair(lastBlkId, toLayout.platforms[0].blockId);
+        const fallback = toLayout.platforms.find((p) => !platformEntryAllowedLineDirs.has(p.blockId)) ?? toLayout.platforms[0];
+        connectPair(lastBlkId, fallback.blockId);
       }
     }
   }

@@ -1200,3 +1200,92 @@ describe('Upgrade v4: Pattern-1 Instant Fatal Safety Violations', () => {
   });
 });
 
+describe('Audit Regression: SHORT_TURN, MANUAL_RELEASE_ROUTE & Morning JK Rapid', () => {
+  it('rejects already-departed stations and non-loop origin index 0 in SHORT_TURN, and honors autoTurnback: false', () => {
+    const engine = createFreshMorningEngine();
+    const jcTrain = engine
+      .getSnapshot()
+      .trains.find((t) => t.lineId === 'JC' && t.routeStations.length >= 4)!;
+    expect(jcTrain).toBeDefined();
+
+    // Reject non-loop origin index 0 even when stopped at index 0
+    jcTrain.routeStationIndex = 0;
+    jcTrain.currentStationId = jcTrain.routeStations[0];
+    jcTrain.state = 'STOPPED_STATION';
+    const originRes = engine.dispatch({
+      type: 'SHORT_TURN',
+      trainId: jcTrain.id,
+      turnStationId: jcTrain.routeStations[0],
+    });
+    expect(originRes.ok).toBe(false);
+
+    // Reject station at routeStationIndex once train has already departed (currentStationId === null)
+    const midIdx = 1;
+    const departedSt = jcTrain.routeStations[midIdx];
+    jcTrain.routeStationIndex = midIdx;
+    jcTrain.currentStationId = null;
+    jcTrain.nextStationId = jcTrain.routeStations[midIdx + 1];
+    jcTrain.state = 'RUNNING';
+    const departedRes = engine.dispatch({
+      type: 'SHORT_TURN',
+      trainId: jcTrain.id,
+      turnStationId: departedSt,
+    });
+    expect(departedRes.ok).toBe(false);
+
+    // Accept valid forward turnback hub and honor autoTurnback: false
+    const forwardTurnHub = jcTrain.routeStations
+      .slice(midIdx + 1)
+      .find((stId) => ['shinjuku', 'nakano', 'ochanomizu', 'tokyo'].includes(stId));
+    if (forwardTurnHub) {
+      const okRes = engine.dispatch({
+        type: 'SHORT_TURN',
+        trainId: jcTrain.id,
+        turnStationId: forwardTurnHub,
+        autoTurnback: false,
+      });
+      expect(okRes.ok).toBe(true);
+      expect(jcTrain.autoTurnback).toBe(false);
+    }
+  });
+
+  it('locks and releases a station route cleanly via MANUAL_SET_ROUTE and MANUAL_RELEASE_ROUTE', () => {
+    const engine = createFreshMorningEngine();
+    const layout = engine.getNetwork().stationLayouts['shinjuku'];
+    const unlockedRoute = layout.routes.find((r) => !r.lockedByTrainId && !r.isDiamondCrossing);
+    expect(unlockedRoute).toBeDefined();
+
+    const lockRes = engine.dispatch({
+      type: 'MANUAL_SET_ROUTE',
+      stationId: 'shinjuku',
+      routeId: unlockedRoute!.id,
+    });
+    expect(lockRes.ok).toBe(true);
+    expect(unlockedRoute!.lockedByTrainId).not.toBeNull();
+
+    const releaseRes = engine.dispatch({
+      type: 'MANUAL_RELEASE_ROUTE',
+      stationId: 'shinjuku',
+      routeId: unlockedRoute!.id,
+    });
+    expect(releaseRes.ok).toBe(true);
+    expect(unlockedRoute!.lockedByTrainId).toBeNull();
+  });
+
+  it('does not convert MORNING_RUSH JK local trains into RAPID when KEIHIN_RAPID_SUSPEND is set to false', () => {
+    const engine = createFreshMorningEngine();
+    const jkLocalsBefore = engine
+      .getSnapshot()
+      .trains.filter((t) => t.lineId === 'JK' && t.trainType === 'LOCAL');
+    expect(jkLocalsBefore.length).toBeGreaterThan(0);
+
+    const res = engine.dispatch({
+      type: 'SET_THROUGH_SERVICE',
+      key: 'KEIHIN_RAPID_SUSPEND',
+      active: false,
+    });
+    expect(res.ok).toBe(true);
+    const convertedToRapid = jkLocalsBefore.filter((t) => t.trainType === 'RAPID');
+    expect(convertedToRapid).toHaveLength(0);
+  });
+});

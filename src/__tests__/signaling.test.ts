@@ -709,4 +709,15 @@ describe('Upgrade v4: Signal Indication Formatting & Between-Station Stop Timer'
     expect(train.currentStationId).toBe('gotanda');
     expect(train.betweenStationStoppedSec).toBe(0);
   });
+
+  it('caps ATC and ATS-P speed indications strictly by aspect ceiling including high raw limits and NaN/negative inputs', () => {
+    const sampleLines: LineId[] = ['JY', 'JK', 'JL', 'JC', 'JO', 'JS'];
+    for (const lineId of sampleLines) {
+      expect(formatSignalIndication(lineId, 'R', 120).speedKmh).toBe(0);
+      expect(formatSignalIndication(lineId, 'YY', 120).speedKmh).toBeLessThanOrEqual(25);
+      expect(formatSignalIndication(lineId, 'Y', 120).speedKmh).toBeLessThanOrEqual(45);
+      expect(formatSignalIndication(lineId, 'Y', Number.NaN).speedKmh).toBe(0);
+      expect(formatSignalIndication(lineId, 'YG', -30).speedKmh).toBe(0);
+    }
+  });
 });

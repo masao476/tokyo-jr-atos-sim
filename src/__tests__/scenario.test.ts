@@ -287,7 +287,8 @@ describe('Upgrade v2: Station Crowding Dynamics', () => {
       seenLevels.add(cs.level);
       if (cs.entryRestricted) {
         restrictedSeen = true;
-        expect(cs.crowdPct).toBeGreaterThanOrEqual(CROWD_THRESHOLDS.RESTRICTED_PCT);
+        expect(cs.peakCrowdPct).toBeGreaterThanOrEqual(CROWD_THRESHOLDS.RESTRICTED_PCT);
+        expect(cs.crowdPct).toBeGreaterThanOrEqual(CROWD_THRESHOLDS.RESTRICTION_CLEAR_PCT);
         break;
       }
     }
@@ -1246,4 +1247,97 @@ describe('60-Minute Headless MORNING_RUSH Stress Test', () => {
     },
     480_000,
   );
+});
+
+describe('Audit Regression: SC-05 Ochanomizu & SC-03 Wind Restoration', () => {
+  it('spawns SC-05 1803T on JC_1, keeps JB moving, rejects departed ochanomizu SHORT_TURN, and avoids catch-22 trust drain', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-5-tokyo-multi-crisis');
+
+    const initSnap = engine.getSnapshot();
+    const t1803Init = initSnap.trains.find((t) => t.trainNumber === '1803T');
+    expect(t1803Init).toBeDefined();
+    expect(t1803Init!.assignedPlatformId).toBe('JC_1');
+    expect(t1803Init!.currentBlockId).toBe('PLAT:ochanomizu:JC_1');
+
+    const jbInitPos = new Map<string, string>();
+    for (const t of initSnap.trains.filter((x) => x.lineId === 'JB')) {
+      jbInitPos.set(t.id, `${t.routeStationIndex}:${t.currentBlockId}`);
+    }
+
+    let departRejected = false;
+    for (let i = 0; i < 80; i += 1) {
+      await advanceSimSeconds(engine, 5, { autoResolveMissions: false });
+      const snap = engine.getSnapshot();
+      const t1803 = snap.trains.find((t) => t.trainNumber === '1803T');
+      if (t1803 && !departRejected && t1803.currentStationId === null) {
+        const ocIdx = t1803.routeStations.indexOf('ochanomizu');
+        if (ocIdx >= 0 && t1803.routeStationIndex >= ocIdx) {
+          const r = engine.dispatch({
+            type: 'SHORT_TURN',
+            trainId: t1803.id,
+            turnStationId: 'ochanomizu',
+          });
+          expect(r.ok).toBe(false);
+          departRejected = true;
+        }
+      }
+    }
+
+    const finalSnap = engine.getSnapshot();
+    let jbMoved = 0;
+    for (const t of finalSnap.trains.filter((x) => x.lineId === 'JB')) {
+      if (jbInitPos.get(t.id) !== `${t.routeStationIndex}:${t.currentBlockId}`) jbMoved += 1;
+    }
+    expect(jbMoved).toBeGreaterThanOrEqual(10);
+    expect(departRejected).toBe(true);
+
+    const lockedPenaltyLogs = finalSnap.radioLogs.filter(
+      (l) =>
+        l.category === 'CONDUCTOR' &&
+        (l.trainNumber === '1803T' || l.trainNumber === '1808H' || l.trainNumber === '1806H') &&
+        l.text.includes('駅間停車が3分を超えました'),
+    );
+    expect(lockedPenaltyLogs).toHaveLength(0);
+
+    const waitInfoLogs = finalSnap.radioLogs.filter(
+      (l) =>
+        l.category === 'CONDUCTOR' &&
+        (l.trainNumber === '1803T' || l.trainNumber === '1808H' || l.trainNumber === '1806H') &&
+        l.text.includes('停止待機'),
+    );
+    expect(waitInfoLogs.length).toBeGreaterThan(0);
+  }, 120_000);
+
+  it('restores wind below 25m/s in SC-03 and allows M4 Choice 2 TSR clear without fatal violation', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadScenario('sc-3-arakawa-storm');
+
+    let m4Checked = false;
+    for (let i = 0; i < 360; i += 1) {
+      await advanceSimSeconds(engine, 5, { autoResolveMissions: false });
+      const snap = engine.getSnapshot();
+      for (const m of snap.missions) {
+        if (m.status !== 'ACTIVE') continue;
+        if (m.title.includes('強風帯通過')) {
+          const windIncs = snap.incidents.filter((inc) => inc.type === 'HIGH_WIND');
+          expect(windIncs.length).toBe(3);
+          expect(windIncs.every((inc) => inc.resolved)).toBe(true);
+          expect(snap.weather.windSpeedMs).toBeLessThan(25);
+
+          const res = engine.resolveMissionChoice(m.id, m.choices[1].id);
+          expect(res.ok).toBe(true);
+          const after = engine.getSnapshot();
+          expect(after.gameOver).toBe(false);
+          expect(after.fatalViolation).toBeNull();
+          m4Checked = true;
+          break;
+        }
+        engine.resolveMissionChoice(m.id, m.choices[0].id);
+      }
+      if (m4Checked) break;
+    }
+
+    expect(m4Checked).toBe(true);
+  }, 180_000);
 });

@@ -19,6 +19,7 @@ import {
   STATIONS,
 } from '../sim/data/stations';
 import { buildTrackNetwork, getSegmentBlocks } from '../sim/data/tracks';
+import { platformSupportsLineDir } from '../sim/interlocking';
 import type { DirectionId, LineId } from '../sim/types';
 
 const EXPECTED_LINES: ReadonlyArray<{
@@ -490,6 +491,44 @@ describe('TOKYO ATOS-23 Infrastructure & Topology', () => {
             `${line.id} ${dir} ${fromId}->${toId}: last block ${lastBlk.id} not linked to any ${toId} platform`,
           ).toBe(true);
         }
+      }
+    }
+  });
+
+  it('has zero SHUNT signals, zero route/platform mismatches, valid turnback hubs across all 78 layouts, and no ghost JS turnback at oku', () => {
+    const network = buildTrackNetwork();
+
+    expect(STATIONS['oku'].canTurnbackLines).not.toContain('JS');
+
+    for (const [stId, layout] of Object.entries(network.stationLayouts)) {
+      const shuntSignals = layout.signals.filter((sig) => sig.kind === 'SHUNT');
+      expect(shuntSignals, `${stId} contains SHUNT signals`).toHaveLength(0);
+
+      for (const route of layout.routes) {
+        expect(route.blockIds.length, `${stId}:${route.id} has empty blockIds`).toBeGreaterThan(0);
+        const plat = layout.platforms.find((p) => p.id === route.fromId || p.id === route.toId);
+        if (!plat) continue;
+        const role = route.toId === plat.id ? 'ENTRY' : 'EXIT';
+        for (const lid of route.lineIds) {
+          expect(
+            plat.lineIds.includes(lid),
+            `${stId}:${route.id} (${role}) references unsupported line ${lid} on ${plat.id}`,
+          ).toBe(true);
+          expect(
+            plat.directions.some((d) => platformSupportsLineDir(plat, lid, d, role)),
+            `${stId}:${route.id} (${role}) has incompatible direction for ${lid} on ${plat.id}`,
+          ).toBe(true);
+        }
+      }
+    }
+
+    for (const line of LINE_LIST) {
+      for (const stId of line.stations) {
+        if (!STATIONS[stId].canTurnbackLines.includes(line.id)) continue;
+        const hasTurnback = network.stationLayouts[stId].platforms.some(
+          (p) => p.isTurnback && p.lineIds.includes(line.id),
+        );
+        expect(hasTurnback, `${stId}:${line.id} missing turnback platform`).toBe(true);
       }
     }
   });

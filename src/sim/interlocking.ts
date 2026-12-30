@@ -9,8 +9,11 @@
  */
 
 import type {
+  BlockSection,
+  DirectionId,
   InterlockingRouteDef,
   JunctionPriorityMode,
+  LineId,
   PlatformTrack,
   StationLayout,
   TrackNetwork,
@@ -18,6 +21,48 @@ import type {
 } from './types';
 import { STATIONS } from './data/stations';
 import { canEnterBlock } from './signaling';
+
+/**
+ * 番線が指定 `(lineId, direction)` の進入または出発を受け入れ可能か判定する。
+ * `entryAllowedLineDirs` / `exitAllowedLineDirs` / `allowedLineDirs` を厳密に尊重し、
+ * `isTurnback` 番線は明示的な `exitAllowedLineDirs` がない限り逆方向出発も許可する。
+ */
+export function platformSupportsLineDir(
+  plat: PlatformTrack,
+  lineId: LineId,
+  direction: DirectionId,
+  kind: 'ENTRY' | 'EXIT' = 'ENTRY',
+): boolean {
+  if (kind === 'ENTRY') {
+    const filter = plat.entryAllowedLineDirs ?? plat.allowedLineDirs;
+    if (filter && filter.length > 0) {
+      return filter.some((ld) => ld.lineId === lineId && ld.direction === direction);
+    }
+    return plat.lineIds.includes(lineId) && plat.directions.includes(direction);
+  }
+  if (plat.exitAllowedLineDirs && plat.exitAllowedLineDirs.length > 0) {
+    return plat.exitAllowedLineDirs.some((ld) => ld.lineId === lineId && ld.direction === direction);
+  }
+  if (plat.isTurnback) {
+    return plat.lineIds.includes(lineId);
+  }
+  if (plat.allowedLineDirs && plat.allowedLineDirs.length > 0) {
+    return plat.allowedLineDirs.some((ld) => ld.lineId === lineId && ld.direction === direction);
+  }
+  return plat.lineIds.includes(lineId) && plat.directions.includes(direction);
+}
+
+function resolveLastSegmentBlock(
+  network: TrackNetwork,
+  curBlk: BlockSection | undefined,
+): BlockSection | undefined {
+  if (!curBlk || curBlk.id.startsWith('PLAT:')) return curBlk;
+  const segIds = network.corridorBlocks[curBlk.corridorId];
+  if (segIds && segIds.length > 0) {
+    return network.blocks[segIds[segIds.length - 1]] ?? curBlk;
+  }
+  return curBlk;
+}
 
 // ============================================================================
 // 1. Route Lookup & Conflict Detection
@@ -65,15 +110,15 @@ export function isRouteConflicting(
     }
   }
 
-  // 転轍機の反対開通鎖錠確認
+  // 転轍機の反対開通鎖錠確認（全鎖錠済み進路を走査）
   for (const req of route.turnoutSettings) {
-    const turnout = layout.turnouts.find((t) => t.id === req.turnoutId);
-    if (!turnout || !turnout.locked || turnout.lockedByRouteId === null) continue;
-    if (turnout.lockedByRouteId === route.id) continue;
-    const ownerRoute = layout.routes.find((r) => r.id === turnout.lockedByRouteId);
-    const ownerTrainId = ownerRoute?.lockedByTrainId ?? null;
-    if (ownerTrainId !== requesterTrainId && turnout.position !== req.position) {
-      return true;
+    for (const other of layout.routes) {
+      if (!other.locked || other.id === route.id) continue;
+      if (other.lockedByTrainId === requesterTrainId) continue;
+      const otherSetting = other.turnoutSettings.find((ts) => ts.turnoutId === req.turnoutId);
+      if (otherSetting && otherSetting.position !== req.position) {
+        return true;
+      }
     }
   }
 
@@ -147,14 +192,13 @@ export function requestRoute(
     };
   }
 
-  // 同一列車による既に鎖錠済みの進路は冪等成功
-  if (route.locked && route.lockedByTrainId === trainId) {
-    return { ok: true };
-  }
-
-  // 信号機抑止チェック
+  // 信号機抑止チェック（冪等リターンより先に評価し、抑止後の古い鎖錠を無効化）
   const sig = layout.signals.find((s) => s.id === route.signalId);
+  const isHomeRoute = sig ? sig.kind === 'HOME' : route.fromId.includes(':APPROACH_');
   if (sig?.heldByDispatcher) {
+    if (route.locked && route.lockedByTrainId === trainId) {
+      releaseRoute(network, stationId, route.id, trainId);
+    }
     return {
       ok: false,
       code: 'SIGNAL_HELD',
@@ -167,6 +211,9 @@ export function requestRoute(
     const blk = network.blocks[bid];
     if (!blk) continue;
     if (blk.suspended) {
+      if (route.locked && route.lockedByTrainId === trainId) {
+        releaseRoute(network, stationId, route.id, trainId);
+      }
       return {
         ok: false,
         code: 'BLOCK_SUSPENDED',
@@ -184,18 +231,25 @@ export function requestRoute(
   }
 
   // 対象番線の故障・抑止・他列車在線チェック
+  // ※空ホームへの場内進入（HOME）は番線抑止中でも YY 警戒進入を許可し、出発進路のみ抑止でブロックする
   for (const plat of layout.platforms) {
     const usedByRoute = route.blockIds.includes(plat.blockId) || plat.id === route.toId;
     if (!usedByRoute) continue;
 
     if (plat.faulted) {
+      if (route.locked && route.lockedByTrainId === trainId) {
+        releaseRoute(network, stationId, route.id, trainId);
+      }
       return {
         ok: false,
         code: 'PLATFORM_FAULTED',
         reason: `${layout.nameJa} ${plat.label} は設備障害のため使用できません。`,
       };
     }
-    if (plat.held) {
+    if (plat.held && !isHomeRoute && plat.id === route.fromId) {
+      if (route.locked && route.lockedByTrainId === trainId) {
+        releaseRoute(network, stationId, route.id, trainId);
+      }
       return {
         ok: false,
         code: 'PLATFORM_HELD',
@@ -209,6 +263,23 @@ export function requestRoute(
         reason: `${layout.nameJa} ${plat.label} は他列車 (${plat.occupiedByTrainId}) が占有中です。`,
       };
     }
+  }
+
+  // 同一列車による既に鎖錠済みの進路は冪等成功（上記安全条件すべて通過後）
+  if (route.locked && route.lockedByTrainId === trainId) {
+    return { ok: true };
+  }
+
+  // 実列車は同一進路に設定された MANUAL:* 手動進路鎖錠を引き継ぎ可能
+  const adoptingManualLock = Boolean(
+    route.locked &&
+      route.lockedByTrainId !== null &&
+      route.lockedByTrainId.startsWith('MANUAL:') &&
+      !trainId.startsWith('MANUAL:'),
+  );
+  const previousManualOwner = adoptingManualLock ? route.lockedByTrainId : null;
+  if (adoptingManualLock && previousManualOwner) {
+    releaseRoute(network, stationId, route.id, previousManualOwner);
   }
 
   // 競合進路の詳細理由チェック
@@ -233,18 +304,19 @@ export function requestRoute(
     }
   }
 
-  // 転轍機鎖錠チェック
+  // 転轍機鎖錠チェック（全鎖錠済み進路に対して反対開通を防止）
   for (const req of route.turnoutSettings) {
     const turnout = layout.turnouts.find((t) => t.id === req.turnoutId);
     if (!turnout) continue;
-    if (turnout.locked && turnout.lockedByRouteId !== null && turnout.lockedByRouteId !== route.id) {
-      const ownerRoute = layout.routes.find((r) => r.id === turnout.lockedByRouteId);
-      const ownerTrainId = ownerRoute?.lockedByTrainId ?? null;
-      if (ownerTrainId !== trainId && turnout.position !== req.position) {
+    for (const other of layout.routes) {
+      if (!other.locked || other.id === route.id) continue;
+      if (other.lockedByTrainId === trainId) continue;
+      const otherSetting = other.turnoutSettings.find((ts) => ts.turnoutId === req.turnoutId);
+      if (otherSetting && otherSetting.position !== req.position) {
         return {
           ok: false,
           code: 'TURNOUT_LOCKED',
-          reason: `転轍機「${turnout.label}」は進路 (${ownerRoute?.label ?? turnout.lockedByRouteId}) により鎖錠中です。`,
+          reason: `転轍機「${turnout.label}」は進路 (${other.label}) により鎖錠中です。`,
         };
       }
     }
@@ -283,7 +355,8 @@ export function requestRoute(
 }
 
 /**
- * 指定進路を解錠する。転轍機は他の鎖錠中進路で使用されていない場合のみ解錠する。
+ * 指定進路を解錠する。転轍機は他の鎖錠中進路で使用されていない場合のみ解錠し、
+ * 残存する鎖錠進路がある場合はその開通位置を復元する。
  */
 export function releaseRoute(
   network: TrackNetwork,
@@ -304,7 +377,7 @@ export function releaseRoute(
   route.locked = false;
   route.lockedByTrainId = null;
 
-  // 転轍機を他鎖錠進路が共有していなければ解錠
+  // 転轍機を他鎖錠進路が共有していなければ解錠、共有中ならその位置へ復元
   for (const req of route.turnoutSettings) {
     const turnout = layout.turnouts.find((t) => t.id === req.turnoutId);
     if (!turnout) continue;
@@ -313,6 +386,10 @@ export function releaseRoute(
       (r) => r.locked && r.id !== route.id && r.turnoutSettings.some((ts) => ts.turnoutId === turnout.id),
     );
     if (otherOwner) {
+      const otherSetting = otherOwner.turnoutSettings.find((ts) => ts.turnoutId === turnout.id);
+      if (otherSetting) {
+        turnout.position = otherSetting.position;
+      }
       turnout.locked = true;
       turnout.lockedByRouteId = otherOwner.id;
     } else {
@@ -410,10 +487,10 @@ export function setJunctionPriority(
   junctionId: string,
   mode: JunctionPriorityMode,
 ): { ok: boolean; message: string } {
-  if (!STATIONS[junctionId] && !(junctionId in network.junctionPriority)) {
+  if (!STATIONS[junctionId]?.isJunction && !(junctionId in network.junctionPriority)) {
     return {
       ok: false,
-      message: `指定された信号場 (${junctionId}) が存在しません。`,
+      message: `指定された駅 (${junctionId}) は平面交差優先制御対象の信号場ではありません。`,
     };
   }
 
@@ -487,8 +564,9 @@ function isPlatformFreeForTrain(
   network: TrackNetwork,
   plat: PlatformTrack,
   train: TrainState,
+  allowHeldForApproach: boolean = false,
 ): boolean {
-  if (plat.faulted || plat.held) return false;
+  if (plat.faulted || (!allowHeldForApproach && plat.held)) return false;
   if (plat.occupiedByTrainId !== null && plat.occupiedByTrainId !== train.id) return false;
 
   const blk = network.blocks[plat.blockId];
@@ -502,7 +580,8 @@ function isPlatformFreeForTrain(
       owner &&
       owner.locked &&
       owner.lockedByTrainId !== null &&
-      owner.lockedByTrainId !== train.id
+      owner.lockedByTrainId !== train.id &&
+      !(owner.lockedByTrainId.startsWith('MANUAL:') && !train.id.startsWith('MANUAL:'))
     ) {
       return false;
     }
@@ -518,9 +597,11 @@ function isPlatformGraphConnected(
 ): boolean {
   const curBlk = network.blocks[train.currentBlockId];
   if (!curBlk || curBlk.id.startsWith('PLAT:')) return true;
-  if (curBlk.toStationId !== network.blocks[plat.blockId]?.fromStationId) return true;
-  // 直前閉塞から直接この番線へリンクされているかを検証（新宿EXP5/6や御茶ノ水の誤線進入を防止）
-  return curBlk.nextBlockIds.includes(plat.blockId);
+  const lastSegBlk = resolveLastSegmentBlock(network, curBlk);
+  if (!lastSegBlk || lastSegBlk.id.startsWith('PLAT:')) return true;
+  if (lastSegBlk.toStationId !== network.blocks[plat.blockId]?.fromStationId) return true;
+  // 直前駅間セグメント最終閉塞から直接この番線へリンクされているかを検証
+  return lastSegBlk.nextBlockIds.includes(plat.blockId);
 }
 
 function scoreCandidatePlatform(
@@ -538,16 +619,28 @@ function scoreCandidatePlatform(
     score += 400;
   }
   if (isPlatformGraphConnected(network, plat, train)) score += 300;
+  if (plat.lineIds[0] === train.lineId) score += 240;
+  if (plat.directions[0] === train.direction) score += 120;
+  if (plat.directions.length === 1 && plat.directions[0] === train.direction) score += 80;
   if (plat.directions.includes(train.direction)) score += 180;
 
   const wantsTurnback = train.turnbackPending || train.shortTurnStationId === stationId;
   if (wantsTurnback) {
-    score += plat.isTurnback ? 120 : -80;
+    if (plat.isTurnback) {
+      score += 120;
+      if (!plat.isThroughTrack) score += 80;
+    } else {
+      score -= 80;
+    }
   } else {
     score += plat.isThroughTrack ? 90 : -40;
+    if (!plat.isTurnback) score += 50;
   }
 
-  // 基地連絡専用番線（非通過）は通常営業列車では避け、他番線障害時のみフォールバック
+  // 基地連絡番線は通常営業列車では避け、非通過専用線はさらに強く回避
+  if (!wantsTurnback && plat.isDepotLink) {
+    score -= 40;
+  }
   if (plat.isDepotLink && !plat.isThroughTrack) {
     score -= 150;
   }
@@ -569,8 +662,9 @@ function scoreCandidatePlatform(
     score += 30;
   }
 
+  // 共用番線では主路線の SIG_H_* のみ存在するため lineId 非限定で抑止を確認
   const homeSig = layout.signals.find(
-    (s) => s.kind === 'HOME' && s.linkedPlatformId === plat.id && s.lineId === train.lineId,
+    (s) => s.kind === 'HOME' && s.linkedPlatformId === plat.id,
   );
   if (homeSig?.heldByDispatcher) {
     score -= 500;
@@ -584,32 +678,42 @@ function getRankedCompatiblePlatforms(
   stationId: string,
   train: TrainState,
   preferredPlatformId?: string | null,
+  kind: 'ENTRY' | 'EXIT' = 'ENTRY',
 ): PlatformTrack[] {
   const layout = network.stationLayouts[stationId];
   if (!layout) return [];
 
+  const allowHeldForApproach = kind === 'ENTRY';
   const curBlk = network.blocks[train.currentBlockId];
+  const lastSegBlk =
+    kind === 'ENTRY' ? resolveLastSegmentBlock(network, curBlk) : undefined;
   const checkDirectEdge = Boolean(
-    curBlk && !curBlk.id.startsWith('PLAT:') && curBlk.toStationId === stationId && curBlk.nextBlockIds.length > 0,
+    kind === 'ENTRY' &&
+      lastSegBlk &&
+      !lastSegBlk.id.startsWith('PLAT:') &&
+      lastSegBlk.toStationId === stationId &&
+      lastSegBlk.nextBlockIds.length > 0,
   );
+  const reachable = (p: PlatformTrack): boolean =>
+    !checkDirectEdge || Boolean(lastSegBlk && lastSegBlk.nextBlockIds.includes(p.blockId));
 
-  // 1次候補: 路線一致 + 方向一致 + 空き（直前閉塞の配線グラフ接続ありを優先）
+  // 1次候補: 路線・方向（entry/exit/allowedLineDirs含む）完全一致 + 空き + 直結
   const strict = layout.platforms.filter(
     (p) =>
-      p.lineIds.includes(train.lineId) &&
-      p.directions.includes(train.direction) &&
-      isPlatformFreeForTrain(layout, network, p, train) &&
-      (!checkDirectEdge || curBlk.nextBlockIds.includes(p.blockId)),
+      reachable(p) &&
+      platformSupportsLineDir(p, train.lineId, train.direction, kind) &&
+      isPlatformFreeForTrain(layout, network, p, train, allowHeldForApproach),
   );
 
-  // 2次候補: 路線一致 + 折り返し可（方向不一致の代替番線回避）または直結未判定の空き番線
+  // 2次候補: 路線一致 + 折り返し可（直結制約は絶対に外さない）
   const fallback =
     strict.length > 0
       ? strict
       : layout.platforms.filter(
           (p) =>
+            reachable(p) &&
             p.lineIds.includes(train.lineId) &&
-            isPlatformFreeForTrain(layout, network, p, train) &&
+            isPlatformFreeForTrain(layout, network, p, train, allowHeldForApproach) &&
             (p.isTurnback || p.directions.includes(train.direction)),
         );
 
@@ -617,7 +721,10 @@ function getRankedCompatiblePlatforms(
     fallback.length > 0
       ? fallback
       : layout.platforms.filter(
-          (p) => p.lineIds.includes(train.lineId) && isPlatformFreeForTrain(layout, network, p, train),
+          (p) =>
+            reachable(p) &&
+            p.lineIds.includes(train.lineId) &&
+            isPlatformFreeForTrain(layout, network, p, train, allowHeldForApproach),
         );
 
   return [...pool].sort((a, b) => {
@@ -625,14 +732,14 @@ function getRankedCompatiblePlatforms(
       scoreCandidatePlatform(layout, network, b, train, stationId, preferredPlatformId) -
       scoreCandidatePlatform(layout, network, a, train, stationId, preferredPlatformId);
     if (scoreDiff !== 0) return scoreDiff;
-    return a.id.localeCompare(b.id);
+    return a.id.localeCompare(b.id, undefined, { numeric: true });
   });
 }
 
 /**
  * PRC 番線自動選定ロジック。
  * 指定 `preferredPlatformId` が適合・空き・正常なら最優先で返し、
- * 故障・抑止・他列車占有・鎖錠競合時は同路線の他の適合空き番線へ自動退避する。
+ * 故障・他列車占有・鎖錠競合時は同路線の他の適合空き番線へ自動退避する。
  */
 export function selectBestPlatformForTrain(
   network: TrackNetwork,
@@ -647,53 +754,78 @@ export function selectBestPlatformForTrain(
     const pref = layout.platforms.find((p) => p.id === preferredPlatformId);
     if (
       pref &&
-      pref.lineIds.includes(train.lineId) &&
-      (pref.directions.includes(train.direction) || pref.isTurnback) &&
-      isPlatformFreeForTrain(layout, network, pref, train) &&
+      (platformSupportsLineDir(pref, train.lineId, train.direction, 'ENTRY') ||
+        (pref.isTurnback && pref.lineIds.includes(train.lineId))) &&
+      isPlatformFreeForTrain(layout, network, pref, train, true) &&
       isPlatformGraphConnected(network, pref, train)
     ) {
       return pref;
     }
   }
 
-  const ranked = getRankedCompatiblePlatforms(network, stationId, train, preferredPlatformId);
+  const ranked = getRankedCompatiblePlatforms(network, stationId, train, preferredPlatformId, 'ENTRY');
   return ranked[0] ?? null;
 }
 
 /**
  * 蛇窪信号場で優先設定（JO_PRIORITY / JS_PRIORITY）が有効な場合、
- * 排他的接近閉塞（品川→蛇窪=JO専用 / 大崎→蛇窪=JS専用）に対向優先列車が在線中であれば譲る。
+ * 既に自列車が鎖錠済みの場合は譲らず、未鎖錠時のみ対向・合流する稼働中の優先列車に譲る。
  */
 function shouldYieldAtHebikubo(
   network: TrackNetwork,
   layout: StationLayout,
   train: TrainState,
+  trainsById?: Record<string, TrainState>,
 ): string | null {
   const mode: JunctionPriorityMode = network.junctionPriority['hebikubo-jn'] ?? 'FIFO';
   if (mode === 'FIFO') return null;
 
+  // 既に信号場内の進路を鎖錠済みの場合は決して譲らない（相互デッドロック防止）
+  if (layout.routes.some((r) => r.locked && r.lockedByTrainId === train.id)) {
+    return null;
+  }
+
+  const hasActiveOpposing = (blk: BlockSection): boolean => {
+    for (const occId of blk.occupiedByTrainIds) {
+      if (occId === train.id) continue;
+      if (!trainsById) return true;
+      const other = trainsById[occId];
+      if (
+        !other ||
+        (other.state !== 'HELD' &&
+          other.state !== 'FAULTED' &&
+          other.state !== 'CANCELLED' &&
+          other.state !== 'FINISHED')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   if (mode === 'JO_PRIORITY' && train.lineId === 'JS' && train.direction === 'DOWN') {
-    const joApproachRoute = layout.routes.find((r) => r.id === 'R_JO_DN');
-    if (joApproachRoute) {
-      for (const bid of joApproachRoute.blockIds) {
+    const joRoutes = layout.routes.filter((r) => r.id === 'R_JO_DN' || r.id === 'R_JO_UP');
+    for (const joRoute of joRoutes) {
+      for (const bid of joRoute.blockIds) {
         const blk = network.blocks[bid];
         if (!blk || blk.suspended || blk.id.startsWith('PLAT:')) continue;
-        // JO 専用接近閉塞（shinagawa->hebikubo-jn）に JO 列車がいる場合のみ確実に譲る
-        if (blk.fromStationId === 'shinagawa' && blk.occupiedByTrainIds.length > 0) {
+        if (
+          (blk.fromStationId === 'shinagawa' || blk.fromStationId === 'nishi-oi') &&
+          hasActiveOpposing(blk)
+        ) {
           return '蛇窪信号場：横須賀線 (JO) 優先制御により待機中';
         }
       }
     }
   }
 
-  if (mode === 'JS_PRIORITY' && train.lineId === 'JO' && train.direction === 'DOWN') {
+  if (mode === 'JS_PRIORITY' && train.lineId === 'JO' && (train.direction === 'DOWN' || train.direction === 'UP')) {
     const jsApproachRoute = layout.routes.find((r) => r.id === 'R_JS_DN');
     if (jsApproachRoute) {
       for (const bid of jsApproachRoute.blockIds) {
         const blk = network.blocks[bid];
         if (!blk || blk.suspended || blk.id.startsWith('PLAT:')) continue;
-        // JS 専用接近閉塞（osaki->hebikubo-jn）に JS 列車がいる場合のみ確実に譲る
-        if (blk.fromStationId === 'osaki' && blk.occupiedByTrainIds.length > 0) {
+        if (blk.fromStationId === 'osaki' && hasActiveOpposing(blk)) {
           return '蛇窪信号場：湘南新宿ライン (JS) 優先制御により待機中';
         }
       }
@@ -714,6 +846,8 @@ export function autoSetStationRoutePRC(
   train: TrainState,
   kind: 'APPROACH' | 'DEPART',
   preferredPlatformId?: string | null,
+  trainsById?: Record<string, TrainState>,
+  nextBlockId?: string | null,
 ): { ok: boolean; platformId?: string; routeId?: string; reason?: string } {
   const layout = network.stationLayouts[stationId];
   if (!layout) {
@@ -724,7 +858,7 @@ export function autoSetStationRoutePRC(
 
   if (kind === 'APPROACH') {
     if (stationId === 'hebikubo-jn') {
-      const yieldReason = shouldYieldAtHebikubo(network, layout, train);
+      const yieldReason = shouldYieldAtHebikubo(network, layout, train, trainsById);
       if (yieldReason) {
         return { ok: false, reason: yieldReason };
       }
@@ -735,6 +869,7 @@ export function autoSetStationRoutePRC(
       stationId,
       train,
       preferredPlatformId ?? train.assignedPlatformId,
+      'ENTRY',
     );
 
     if (candidates.length === 0) {
@@ -744,13 +879,16 @@ export function autoSetStationRoutePRC(
       };
     }
 
+    const lastSegBlk = resolveLastSegmentBlock(network, network.blocks[train.currentBlockId]);
     let lastReason: string | undefined;
+
     for (const plat of candidates) {
-      // 場内進路候補を検索（蛇窪信号場のように toId が隣接駅名になっているケースも blockId で対応）
       const matchingRoutes = layout.routes
         .filter((r) => {
+          if (r.id.startsWith('R_OUT_')) return false;
           const sig = sigById.get(r.signalId);
-          const isHomeKind = sig ? sig.kind === 'HOME' || sig.kind === 'SHUNT' : r.fromId.includes(':APPROACH_');
+          if (sig && sig.kind === 'STARTER') return false;
+          const isHomeKind = sig ? sig.kind === 'HOME' : r.fromId.includes(':APPROACH_');
           if (!isHomeKind) return false;
           if (!r.lineIds.includes(train.lineId)) return false;
           const targetsPlat = r.toId === plat.id || r.blockIds.includes(plat.blockId);
@@ -758,15 +896,27 @@ export function autoSetStationRoutePRC(
           return true;
         })
         .sort((a, b) => {
-          // 1. 直接進路（R_IN_ 等）を緊急渡り進路より優先
+          // 1. 緊急渡り・クロスオーバー進路を後回しにし、通常の場内直進進路を優先
+          const emergA = a.id.includes('EMERG') || a.id.includes('XOVER') ? 1 : 0;
+          const emergB = b.id.includes('EMERG') || b.id.includes('XOVER') ? 1 : 0;
+          if (emergA !== emergB) return emergA - emergB;
+          // 2. 直接進路（R_IN_ 等）を優先
           const directA = a.toId === plat.id || a.isDiamondCrossing ? 1 : 0;
           const directB = b.toId === plat.id || b.isDiamondCrossing ? 1 : 0;
           if (directA !== directB) return directB - directA;
-          // 2. 進行方向一致を優先
+          // 3. セグメント最終接近閉塞を含む進路を優先
+          const segA = lastSegBlk && a.blockIds.includes(lastSegBlk.id) ? 1 : 0;
+          const segB = lastSegBlk && b.blockIds.includes(lastSegBlk.id) ? 1 : 0;
+          if (segA !== segB) return segB - segA;
+          // 4. 進行方向一致を優先
           const dirA = a.direction === train.direction ? 1 : 0;
           const dirB = b.direction === train.direction ? 1 : 0;
           if (dirA !== dirB) return dirB - dirA;
-          // 3. 現在閉塞を含む進路を優先
+          // 5. 主路線一致を優先
+          const lineA = a.lineIds[0] === train.lineId ? 1 : 0;
+          const lineB = b.lineIds[0] === train.lineId ? 1 : 0;
+          if (lineA !== lineB) return lineB - lineA;
+          // 6. 現在閉塞を含む進路を優先
           const curA = a.blockIds.includes(train.currentBlockId) ? 1 : 0;
           const curB = b.blockIds.includes(train.currentBlockId) ? 1 : 0;
           return curB - curA;
@@ -775,6 +925,15 @@ export function autoSetStationRoutePRC(
       for (const route of matchingRoutes) {
         const res = requestRoute(network, stationId, route.id, train.id);
         if (res.ok) {
+          // 同一列車がこの駅で保持していた旧 APPROACH 進路があれば解錠
+          for (const old of layout.routes) {
+            if (!old.locked || old.lockedByTrainId !== train.id || old.id === route.id) continue;
+            if (old.id.startsWith('R_OUT_')) continue;
+            const oldSig = sigById.get(old.signalId);
+            if (oldSig?.kind === 'HOME' || old.fromId.includes(':APPROACH_')) {
+              releaseRoute(network, stationId, old.id, train.id);
+            }
+          }
           return { ok: true, platformId: plat.id, routeId: route.id };
         }
         lastReason = res.reason;
@@ -787,18 +946,20 @@ export function autoSetStationRoutePRC(
     };
   }
 
-  // kind === 'DEPART'
-  let plat: PlatformTrack | undefined;
-  const prefId = preferredPlatformId ?? train.assignedPlatformId;
-  if (prefId) {
-    plat = layout.platforms.find((p) => p.id === prefId);
-  }
+  // kind === 'DEPART' — 現在在線中の番線軌道回路を最優先で特定
+  let plat: PlatformTrack | undefined = layout.platforms.find(
+    (p) => p.blockId === train.currentBlockId,
+  );
   if (!plat) {
     plat = layout.platforms.find(
       (p) =>
         p.occupiedByTrainId === train.id ||
         Boolean(network.blocks[p.blockId]?.occupiedByTrainIds.includes(train.id)),
     );
+  }
+  const prefId = preferredPlatformId ?? train.assignedPlatformId;
+  if (!plat && prefId) {
+    plat = layout.platforms.find((p) => p.id === prefId);
   }
   if (!plat) {
     plat = selectBestPlatformForTrain(network, stationId, train, prefId) ?? undefined;
@@ -818,13 +979,39 @@ export function autoSetStationRoutePRC(
     };
   }
 
-  const departRoutes = layout.routes
-    .filter((r) => r.fromId === plat!.id && r.lineIds.includes(train.lineId))
-    .sort((a, b) => {
-      const dirA = a.direction === train.direction ? 1 : 0;
-      const dirB = b.direction === train.direction ? 1 : 0;
-      return dirB - dirA;
-    });
+  const platIdSet = new Set(layout.platforms.map((p) => p.id));
+  const rawDepartRoutes = layout.routes.filter((r) => {
+    if (r.fromId !== plat!.id) return false;
+    if (r.id.startsWith('R_IN_')) return false;
+    const sig = sigById.get(r.signalId);
+    if (sig && sig.kind === 'HOME') return false;
+    if (!r.lineIds.includes(train.lineId)) return false;
+    return true;
+  });
+
+  const nonShuntRoutes = rawDepartRoutes.filter(
+    (r) => !(platIdSet.has(r.toId) && !r.toId.includes(':EXIT_')),
+  );
+  let departRoutes = nonShuntRoutes.length > 0 ? nonShuntRoutes : rawDepartRoutes;
+
+  if (nextBlockId) {
+    const exactNext = departRoutes.filter((r) => r.blockIds.includes(nextBlockId));
+    if (exactNext.length > 0) {
+      departRoutes = exactNext;
+    }
+  }
+
+  departRoutes = [...departRoutes].sort((a, b) => {
+    const nextA = nextBlockId && a.blockIds.includes(nextBlockId) ? 1 : 0;
+    const nextB = nextBlockId && b.blockIds.includes(nextBlockId) ? 1 : 0;
+    if (nextA !== nextB) return nextB - nextA;
+    const dirA = a.direction === train.direction ? 1 : 0;
+    const dirB = b.direction === train.direction ? 1 : 0;
+    if (dirA !== dirB) return dirB - dirA;
+    const lineA = a.lineIds[0] === train.lineId ? 1 : 0;
+    const lineB = b.lineIds[0] === train.lineId ? 1 : 0;
+    return lineB - lineA;
+  });
 
   if (departRoutes.length === 0) {
     return {

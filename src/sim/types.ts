@@ -336,6 +336,9 @@ export interface PlatformTrack {
   held: boolean;
   faulted: boolean;
   blockId: string;
+  allowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
+  entryAllowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
+  exitAllowedLineDirs?: Array<{ lineId: LineId; direction: DirectionId }>;
 }
 
 /** 分岐器（転轍機）定義・状態 */
@@ -664,7 +667,7 @@ export type DispatchCommand =
       speedKmh: number | null;
       reason?: string;
     }
-  | { type: 'SHORT_TURN'; trainId: string; turnStationId: string }
+  | { type: 'SHORT_TURN'; trainId: string; turnStationId: string; autoTurnback?: boolean }
   | {
       type: 'CHANGE_PLATFORM';
       trainId: string;
@@ -687,6 +690,11 @@ export type DispatchCommand =
       stationId: string;
       routeId: string;
       trainId?: string | null;
+    }
+  | {
+      type: 'MANUAL_RELEASE_ROUTE';
+      stationId: string;
+      routeId: string;
     }
   | {
       type: 'MANUAL_TOGGLE_SIGNAL_HOLD';
@@ -770,9 +778,14 @@ export interface ManualMissionStep {
   label: string;
   commandTypes: Array<DispatchCommand['type']>;
   targetStationId?: string;
+  targetToStationId?: string;
   targetLineId?: LineId;
   targetDirection?: DirectionId;
   requireCaution25?: boolean;
+  tsrMode?: 'SET' | 'CLEAR';
+  throughServiceKey?: ThroughServiceKey;
+  throughServiceActive?: boolean;
+  junctionPriorityModes?: JunctionPriorityMode[];
   focusStationId?: string;
   completed: boolean;
 }
@@ -853,6 +866,7 @@ export interface ScriptedIncidentDef {
   lineId: LineId | null;
   stationId: string | null;
   toStationId?: string;
+  direction?: DirectionId;
   durationSec: number;
   tsrSpeedKmh?: number | null;
   suspendsTrack?: boolean;

@@ -3,7 +3,7 @@
  * (src/components/IncidentControlModal.tsx)
  */
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import {
   FREE_MODE_PRESETS,
@@ -38,9 +38,17 @@ export interface IncidentControlModalProps {
   onClose: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onStartFreeMode: (config: FreeModeConfig) => void;
+  onRestartFreeMode?: () => void;
   onTriggerIncident: (input: ManualIncidentInput) => void;
   onApplyWeather: (condition: WeatherCondition, windSpeedMs: number) => void;
 }
+
+const TSR_DISABLED_INCIDENT_TYPES = new Set<IncidentType>([
+  'HUMAN_ACCIDENT',
+  'OVERHEAD_WIRE',
+  'VEHICLE_FAULT',
+  'MEDICAL_EMERGENCY',
+]);
 
 function gradeClassName(grade: ScenarioGrade): string {
   return grade === 'S+' ? 'grade-S-plus' : `grade-${grade}`;
@@ -86,6 +94,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   onClose,
   onSelectScenario,
   onStartFreeMode,
+  onRestartFreeMode,
   onTriggerIncident,
   onApplyWeather,
 }) => {
@@ -106,19 +115,30 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   // Weather injector state
   const [weatherCond, setWeatherCond] = useState<WeatherCondition>(currentWeather.condition);
   const [windMs, setWindMs] = useState<number>(Math.round(currentWeather.windSpeedMs));
+  const prevModeRef = useRef<IncidentModalMode | null>(null);
 
   useEffect(() => {
-    if (mode === 'MANUAL_INCIDENT') {
+    if (mode === 'MANUAL_INCIDENT' && prevModeRef.current !== 'MANUAL_INCIDENT') {
       setWeatherCond(currentWeather.condition);
       setWindMs(Math.round(currentWeather.windSpeedMs));
     }
+    prevModeRef.current = mode;
   }, [mode, currentWeather.condition, currentWeather.windSpeedMs]);
 
-  const lineStations = useMemo(() => LINES[incLineId].stations, [incLineId]);
+  const isTsrDisabled = TSR_DISABLED_INCIDENT_TYPES.has(incType);
+
+  const lineStations = useMemo(() => {
+    const stations = LINES[incLineId].stations;
+    if (incType === 'MEDICAL_EMERGENCY') {
+      return stations.filter((sid) => !STATIONS[sid]?.isJunction);
+    }
+    return stations;
+  }, [incLineId, incType]);
 
   useEffect(() => {
     if (!lineStations.includes(incStationId)) {
       setIncStationId(lineStations[0] ?? 'tokyo');
+      setIncToStationId('');
     }
   }, [lineStations, incStationId]);
 
@@ -140,19 +160,35 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
 
   useEffect(() => {
     if (incToStationId && !adjacentStations.includes(incToStationId)) {
-      setIncToStationId(adjacentStations[0] ?? '');
+      setIncToStationId('');
     }
   }, [adjacentStations, incToStationId]);
 
   if (!mode) return null;
+  if (mode === 'SCENARIO_RESULT' && !scenarioResult) return null;
 
   const handleTemplateSelect = (type: IncidentType) => {
     setIncType(type);
     const tpl = MANUAL_INCIDENT_TEMPLATES.find((t) => t.type === type);
     if (tpl) {
-      setIncDurationMin(Math.max(1, Math.round(tpl.defaultDurationSec / 60)));
-      setIncTsrKmh(tpl.defaultTsrKmh);
+      setIncDurationMin(Math.max(1, Math.min(120, Math.round(tpl.defaultDurationSec / 60))));
+      setIncTsrKmh(TSR_DISABLED_INCIDENT_TYPES.has(type) ? null : tpl.defaultTsrKmh);
     }
+    if (type === 'MEDICAL_EMERGENCY' && STATIONS[incStationId]?.isJunction) {
+      const firstValid = LINES[incLineId].stations.find((sid) => !STATIONS[sid]?.isJunction);
+      setIncStationId(firstValid ?? 'tokyo');
+      setIncToStationId('');
+    }
+  };
+
+  const handleLineChange = (nextLineId: LineId) => {
+    setIncLineId(nextLineId);
+    const candidates =
+      incType === 'MEDICAL_EMERGENCY'
+        ? LINES[nextLineId].stations.filter((sid) => !STATIONS[sid]?.isJunction)
+        : LINES[nextLineId].stations;
+    setIncStationId(candidates[0] ?? 'tokyo');
+    setIncToStationId('');
   };
 
   const nextScenario = (() => {
@@ -443,7 +479,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   <select
                     className="atos-select"
                     value={incLineId}
-                    onChange={(e) => setIncLineId(e.target.value as LineId)}
+                    onChange={(e) => handleLineChange(e.target.value as LineId)}
                   >
                     {LINE_ORDER.map((lid) => (
                       <option key={lid} value={lid}>
@@ -473,6 +509,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   <select
                     className="atos-select"
                     value={incToStationId}
+                    disabled={incType === 'MEDICAL_EMERGENCY'}
                     onChange={(e) => setIncToStationId(e.target.value)}
                   >
                     <option value="">指定なし（駅単体）</option>
@@ -493,21 +530,26 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                       min={1}
                       max={120}
                       value={incDurationMin}
-                      onChange={(e) => setIncDurationMin(Math.max(1, Number(e.target.value) || 1))}
+                      onChange={(e) =>
+                        setIncDurationMin(
+                          Math.max(1, Math.min(120, Math.round(Number(e.target.value) || 1))),
+                        )
+                      }
                     />
                   </label>
                   <label className="atos-form-field">
                     <span>徐行速度制限</span>
                     <select
                       className="atos-select"
-                      value={incTsrKmh === null ? '' : String(incTsrKmh)}
+                      disabled={isTsrDisabled}
+                      value={isTsrDisabled || incTsrKmh === null ? '' : String(incTsrKmh)}
                       onChange={(e) =>
                         setIncTsrKmh(e.target.value === '' ? null : Number(e.target.value))
                       }
                     >
                       {TSR_OPTIONS.map((opt) => (
                         <option key={opt.label} value={opt.value === null ? '' : String(opt.value)}>
-                          {opt.label}
+                          {isTsrDisabled && opt.value === null ? '対象外（見合/救護）' : opt.label}
                         </option>
                       ))}
                     </select>
@@ -524,9 +566,11 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                       type: incType,
                       lineId: incLineId,
                       stationId: incStationId,
-                      ...(incToStationId ? { toStationId: incToStationId } : {}),
-                      durationSec: incDurationMin * 60,
-                      tsrSpeedKmh: incTsrKmh,
+                      ...(incType !== 'MEDICAL_EMERGENCY' && incToStationId
+                        ? { toStationId: incToStationId }
+                        : {}),
+                      durationSec: Math.max(1, Math.min(120, incDurationMin)) * 60,
+                      tsrSpeedKmh: isTsrDisabled ? null : incTsrKmh,
                     })
                   }
                 >
@@ -560,6 +604,12 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   </button>
                 ))}
               </div>
+
+              {windMs >= 25 && (
+                <div className="atos-fatal-warn-banner" role="alert" style={{ marginTop: 6 }}>
+                  ⛔ 風速25m/s以上：橋梁・高架区間の徐行解除や45km/h超への緩和は重大保安事故（一発アウト）となります
+                </div>
+              )}
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 4 }}>
                 <label className="atos-form-field" style={{ flex: '1 1 auto' }}>
@@ -674,9 +724,9 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                 <span
                   style={{
                     color:
-                      scenarioResult.peakCrowdPct >= 90
+                      scenarioResult.peakCrowdPct >= 80
                         ? 'var(--atos-danger-soft)'
-                        : scenarioResult.peakCrowdPct >= 65
+                        : scenarioResult.peakCrowdPct >= 55
                           ? 'var(--atos-warn-soft)'
                           : 'var(--atos-ok-soft)',
                   }}
@@ -729,11 +779,21 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               <button
                 type="button"
                 className="atos-btn"
-                onClick={() => onSelectScenario(scenarioResult.scenarioId)}
+                onClick={() => {
+                  if (currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)) {
+                    onSelectScenario(scenarioResult.scenarioId);
+                  } else if (onRestartFreeMode) {
+                    onRestartFreeMode();
+                  } else {
+                    onStartFreeMode(FREE_MODE_PRESETS[0].config);
+                  }
+                }}
               >
-                再挑戦
+                {currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)
+                  ? '再挑戦'
+                  : 'フリーモード再起動'}
               </button>
-              {nextScenario && (
+              {currentScenarioId && nextScenario && (
                 <button
                   type="button"
                   className="atos-btn atos-btn--active"

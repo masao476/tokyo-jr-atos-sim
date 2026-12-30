@@ -86,7 +86,7 @@ const LATE_NIGHT_DECAY_RATE_PER_SEC = 0.0025;
 const STEADY_STATE_PEAK_RATIO = 0.37;
 
 /** 供給能力に対するベース流入の上限比率（通常運行で確実にNORMAL維持） */
-const HEALTHY_SUPPLY_HEADROOM_RATIO = 0.5;
+const HEALTHY_SUPPLY_HEADROOM_RATIO = 0.48;
 
 // ============================================================================
 // 2. Station Tier Definitions (All 77 Passenger Stations)
@@ -165,6 +165,7 @@ const MAJOR_STATION_SPECS: Record<string, { capacity: number; inflow: number }> 
 };
 
 function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
   if (value < min) return min;
   if (value > max) return max;
   return value;
@@ -198,8 +199,8 @@ function computeSupplyStats(stationId: string): {
     // 非環状線の終端・境界駅は実質片方向分の発着のみ＋折り返し・湧き待ち余力を補正
     let dirPairFreq = isTerminus ? (1 / headway) * 0.75 : 2 / headway;
 
-    // 快速通過・特急通過・朝ラッシュ通勤快速割合を timetables.ts に準拠して補正
-    if (line.rapidPassStations) {
+    // 快速通過・特急通過・朝ラッシュ通勤快速割合を timetables.ts に準拠して補正（始発終着は常に停車）
+    if (!isTerminus && line.rapidPassStations) {
       const skippedByAny = Object.values(line.rapidPassStations).some((list) =>
         list.includes(stationId)
       );
@@ -213,6 +214,19 @@ function computeSupplyStats(stationId: string): {
         } else {
           dirPairFreq *= 0.8;
         }
+      }
+    }
+
+    if (!isTerminus) {
+      const ltdSkipFactor: Partial<Record<LineId, { share: number; stops: string[] }>> = {
+        JC: { share: 1 / 6, stops: ['tokyo', 'shinjuku', 'nishi-ogikubo'] },
+        JO: { share: 1 / 5, stops: ['shin-koiwa', 'tokyo', 'shinagawa', 'nishi-oi'] },
+        JT: { share: 1 / 6, stops: ['akabane', 'ueno', 'tokyo', 'shimbashi', 'shinagawa'] },
+        JJ: { share: 1 / 5, stops: ['kita-senju', 'nippori', 'ueno', 'tokyo', 'shinagawa'] },
+      };
+      const spec = ltdSkipFactor[line.id];
+      if (spec && !spec.stops.includes(stationId)) {
+        dirPairFreq *= 1 - spec.share;
       }
     }
 
@@ -334,6 +348,7 @@ export class CrowdManager {
   private states: Record<string, StationCrowdState> = {};
   private entryRestrictionCount = 0;
   private overallPeakCrowdPct = 0;
+  private pendingRestrictedStationIds: string[] = [];
 
   constructor() {
     this.init('MORNING_RUSH', 28800);
@@ -344,6 +359,7 @@ export class CrowdManager {
     this.states = {};
     this.entryRestrictionCount = 0;
     this.overallPeakCrowdPct = 0;
+    this.pendingRestrictedStationIds = [];
 
     for (const stationId of PASSENGER_STATION_IDS) {
       const profile = CROWD_STATION_PROFILES[stationId];
@@ -389,33 +405,59 @@ export class CrowdManager {
   ): CrowdStepResult {
     const newlyCriticalStationIds: string[] = [];
     const newlyRestrictedStationIds: string[] = [];
+    if (this.pendingRestrictedStationIds.length > 0) {
+      for (const stId of this.pendingRestrictedStationIds) {
+        if (this.states[stId]?.entryRestricted && !newlyRestrictedStationIds.includes(stId)) {
+          newlyRestrictedStationIds.push(stId);
+        }
+      }
+      this.pendingRestrictedStationIds = [];
+    }
 
     const validDt = Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0;
 
-    const incidentStationSet = new Set<string>();
-    const adjacentSuspendedSet = new Set<string>();
+    const incidentLinesByStation = new Map<string, Set<LineId>>();
+    const suspendedLinesByStation = new Map<string, Set<LineId>>();
+    const addStationLines = (
+      map: Map<string, Set<LineId>>,
+      stationId: string,
+      lineIds: LineId[]
+    ): void => {
+      let set = map.get(stationId);
+      if (!set) {
+        set = new Set<LineId>();
+        map.set(stationId, set);
+      }
+      for (const lid of lineIds) {
+        set.add(lid);
+      }
+    };
+    const getAllLinesAtStation = (stationId: string): LineId[] =>
+      Object.values(LINES)
+        .filter((line) => line.stations.includes(stationId))
+        .map((line) => line.id);
 
     for (const incident of activeIncidents) {
       if (!incident.active || incident.resolved) continue;
-      if (incident.stationId) {
-        incidentStationSet.add(incident.stationId);
-      }
-      if (incident.toStationId) {
-        incidentStationSet.add(incident.toStationId);
-      }
-      if (incident.suspendsTrack) {
-        if (incident.stationId) adjacentSuspendedSet.add(incident.stationId);
-        if (incident.toStationId) adjacentSuspendedSet.add(incident.toStationId);
+      const targets = [incident.stationId, incident.toStationId].filter(
+        (id): id is string => Boolean(id)
+      );
+      for (const stId of targets) {
+        const incLines = incident.lineId ? [incident.lineId] : getAllLinesAtStation(stId);
+        addStationLines(incidentLinesByStation, stId, incLines);
+        if (incident.suspendsTrack) {
+          addStationLines(suspendedLinesByStation, stId, incLines);
+        }
       }
     }
 
     for (const block of Object.values(network.blocks)) {
       if (!block.suspended) continue;
-      adjacentSuspendedSet.add(block.fromStationId);
-      adjacentSuspendedSet.add(block.toStationId);
+      addStationLines(suspendedLinesByStation, block.fromStationId, block.lineIds);
+      addStationLines(suspendedLinesByStation, block.toStationId, block.lineIds);
     }
 
-    const periodMult = CROWD_PERIOD_MULTIPLIERS[period];
+    const periodMult = CROWD_PERIOD_MULTIPLIERS[period] ?? 1.0;
 
     let crowdedCount = 0;
     let criticalCount = 0;
@@ -429,30 +471,43 @@ export class CrowdManager {
 
       if (validDt > 0) {
         const isHeld = Boolean(stationHeld[stationId]);
-        const hasIncident = incidentStationSet.has(stationId);
-        const hasAdjacentSuspended = adjacentSuspendedSet.has(stationId);
+        const stationLineCount = Math.max(1, profile.lineCount);
+        const incFrac = Math.min(
+          1,
+          (incidentLinesByStation.get(stationId)?.size ?? 0) / stationLineCount
+        );
+        const suspFrac = Math.min(
+          1,
+          (suspendedLinesByStation.get(stationId)?.size ?? 0) / stationLineCount
+        );
+        const effIncFrac = incFrac > 0 ? Math.min(1, 0.75 + 0.25 * incFrac) : 0;
+        const effSuspFrac = suspFrac > 0 ? Math.min(1, 0.65 + 0.35 * suspFrac) : 0;
 
         let disruptMult = 1.0;
-        if (isHeld && hasIncident) {
-          disruptMult = CROWD_DISRUPTION_MULTIPLIERS.HELD_AND_INCIDENT;
+        if (isHeld && effIncFrac > 0) {
+          disruptMult =
+            CROWD_DISRUPTION_MULTIPLIERS.STATION_HELD +
+            (CROWD_DISRUPTION_MULTIPLIERS.HELD_AND_INCIDENT -
+              CROWD_DISRUPTION_MULTIPLIERS.STATION_HELD) *
+              effIncFrac;
         } else if (isHeld) {
           disruptMult = CROWD_DISRUPTION_MULTIPLIERS.STATION_HELD;
-        } else if (hasIncident) {
-          disruptMult = CROWD_DISRUPTION_MULTIPLIERS.ACTIVE_INCIDENT;
+        } else if (effIncFrac > 0) {
+          disruptMult = 1 + (CROWD_DISRUPTION_MULTIPLIERS.ACTIVE_INCIDENT - 1) * effIncFrac;
         }
 
-        if (hasAdjacentSuspended) {
+        if (effSuspFrac > 0) {
           disruptMult = Math.min(
             CROWD_DISRUPTION_MULTIPLIERS.MAX_COMBINED,
-            disruptMult * CROWD_DISRUPTION_MULTIPLIERS.ADJACENT_SUSPENDED
+            disruptMult * (1 + (CROWD_DISRUPTION_MULTIPLIERS.ADJACENT_SUSPENDED - 1) * effSuspFrac)
           );
         }
 
         let nextWaiting = state.waitingPassengers + profile.baseInflowPerSec * periodMult * disruptMult * validDt;
 
-        // 深夜帯は自然減衰を適用し、終電前後の滞留を穏やかに収束させる
+        // 深夜帯は指数減衰を適用し、大きなdtでも負値や跳躍なく滞留を収束させる
         if (period === 'LATE_NIGHT') {
-          nextWaiting -= nextWaiting * LATE_NIGHT_DECAY_RATE_PER_SEC * validDt;
+          nextWaiting *= Math.exp(-LATE_NIGHT_DECAY_RATE_PER_SEC * validDt);
         }
 
         const prevLevel = state.level;
@@ -552,7 +607,7 @@ export class CrowdManager {
       extraDwellSec = Math.round(6 + ratio * 12);
     }
 
-    const safeCarCount = Math.max(1, carCount);
+    const safeCarCount = Math.max(1, Number.isFinite(carCount) ? carCount : 10);
     const maxBoardCapacity = Math.round(
       safeCarCount * CROWD_BOARDING_PER_CAR * (isExtra ? EXTRA_TRAIN_BOARDING_MULTIPLIER : 1.0)
     );
@@ -574,7 +629,9 @@ export class CrowdManager {
 
     state.waitingPassengers = clamp(state.waitingPassengers - boardedPassengers, 0, state.capacity);
     state.crowdPct = roundPct((state.waitingPassengers / state.capacity) * 100);
-    state.lastServedSimTimeSec = simTimeSec;
+    if (Number.isFinite(simTimeSec)) {
+      state.lastServedSimTimeSec = simTimeSec;
+    }
 
     if (state.entryRestricted && state.crowdPct < CROWD_THRESHOLDS.RESTRICTION_CLEAR_PCT) {
       state.entryRestricted = false;
@@ -632,6 +689,9 @@ export class CrowdManager {
       state.entryRestricted = true;
       if (!prevRestricted) {
         this.entryRestrictionCount += 1;
+        if (!this.pendingRestrictedStationIds.includes(stationId)) {
+          this.pendingRestrictedStationIds.push(stationId);
+        }
       }
     }
     state.level = computeCrowdLevel(state.crowdPct, state.entryRestricted);

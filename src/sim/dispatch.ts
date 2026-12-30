@@ -21,10 +21,12 @@ import type {
   DirectionId,
   DispatchCommand,
   DispatchResult,
+  IncidentState,
   LineId,
   PlatformTrack,
   RadioCategory,
   ThroughServiceKey,
+  TimePeriod,
   TimetableStop,
   TrackNetwork,
   TrainState,
@@ -35,6 +37,7 @@ import { ROLLING_STOCK } from './data/rollingStock';
 import { STATIONS } from './data/stations';
 import { getSegmentBlocks } from './data/tracks';
 import {
+  platformSupportsLineDir,
   releaseAllRoutesForTrain,
   releaseRoute,
   requestRoute,
@@ -56,6 +59,8 @@ export interface DispatchContext {
   scopedStationHolds?: Record<string, boolean>;
   throughServices: Record<ThroughServiceKey, boolean>;
   simTimeSec: number;
+  period?: TimePeriod;
+  activeIncidents?: IncidentState[];
   addLog: (
     category: RadioCategory,
     lineId: LineId | null,
@@ -71,7 +76,12 @@ export interface DispatchContext {
     trainType?: TrainType,
   ) => { ok: boolean; train?: TrainState; message: string };
   executeTurnbackNow?: (train: TrainState) => void;
-  resolveSectionIncidents?: (lineId: LineId, fromStationId: string, toStationId: string) => void;
+  resolveSectionIncidents?: (
+    lineId: LineId,
+    fromStationId: string,
+    toStationId: string,
+    direction?: DirectionId,
+  ) => void;
 }
 
 /**
@@ -279,12 +289,75 @@ export function getSectionBlocksDirectional(
   return Array.from(collected.values());
 }
 
-function getStationIndexAhead(train: TrainState, stationId: string): number {
-  const start = Math.max(0, train.routeStationIndex);
+function getStationIndexAhead(
+  train: TrainState,
+  stationId: string,
+  allowCurrentStation: boolean = false,
+): number {
+  const baseIdx = Math.max(0, train.routeStationIndex);
+  // 既に発車済み（currentStationId === null）の場合は routeStationIndex を決して含めない
+  const start = train.currentStationId !== null && allowCurrentStation ? baseIdx : baseIdx + 1;
   for (let i = start; i < train.routeStations.length; i += 1) {
     if (train.routeStations[i] === stationId) return i;
   }
   return -1;
+}
+
+function hasActiveMedicalIncident(ctx: DispatchContext, train: TrainState): boolean {
+  if (!ctx.activeIncidents) return false;
+  return ctx.activeIncidents.some(
+    (inc) =>
+      inc.active &&
+      !inc.resolved &&
+      inc.type === 'MEDICAL_EMERGENCY' &&
+      (inc.trainId === train.id ||
+        (inc.stationId === train.currentStationId &&
+          (!inc.lineId || inc.lineId === train.lineId))),
+  );
+}
+
+function recomputePlatformHeld(
+  stationId: string,
+  network: TrackNetwork,
+  stationHeld: Record<string, boolean>,
+  scopedStationHolds?: Record<string, boolean>,
+): void {
+  const layout = network.stationLayouts[stationId];
+  if (!layout) return;
+  const wholeHeld = Boolean(stationHeld[stationId]);
+  for (const p of layout.platforms) {
+    if (wholeHeld) {
+      p.held = true;
+      continue;
+    }
+    if (!scopedStationHolds) {
+      p.held = false;
+      continue;
+    }
+    let heldByScope = false;
+    for (const lid of p.lineIds) {
+      for (const dir of p.directions) {
+        if (scopedStationHolds[`${stationId}:${lid}:${dir}`]) {
+          heldByScope = true;
+          break;
+        }
+      }
+      if (heldByScope) break;
+    }
+    p.held = heldByScope;
+  }
+}
+
+function resolveLastSegmentBlockForDispatch(
+  network: TrackNetwork,
+  curBlk: BlockSection | undefined,
+): BlockSection | undefined {
+  if (!curBlk || curBlk.id.startsWith('PLAT:')) return curBlk;
+  const segIds = network.corridorBlocks[curBlk.corridorId];
+  if (segIds && segIds.length > 0) {
+    return network.blocks[segIds[segIds.length - 1]] ?? curBlk;
+  }
+  return curBlk;
 }
 
 function canStationTurnbackLine(
@@ -312,19 +385,31 @@ function pickPreferredTurnbackPlatform(
 
   const candidates = layout.platforms.filter(
     (p) =>
-      p.lineIds.includes(train.lineId) &&
+      platformSupportsLineDir(p, train.lineId, train.direction, 'ENTRY') &&
       !p.faulted &&
       !p.held &&
       (p.occupiedByTrainId === null || p.occupiedByTrainId === train.id),
   );
-  if (candidates.length === 0) return null;
+  const pool =
+    candidates.length > 0
+      ? candidates
+      : layout.platforms.filter(
+          (p) =>
+            p.lineIds.includes(train.lineId) &&
+            p.isTurnback &&
+            !p.faulted &&
+            !p.held &&
+            (p.occupiedByTrainId === null || p.occupiedByTrainId === train.id),
+        );
+  if (pool.length === 0) return null;
 
-  candidates.sort((a, b) => {
+  pool.sort((a, b) => {
     const score = (p: PlatformTrack): number => {
       let s = 0;
       if (preferGroundTerminal && p.isGroundTerminal) s += 200;
       if (p.isTurnback) s += 100;
-      if (p.directions.includes(train.direction)) s += 40;
+      if (p.lineIds[0] === train.lineId) s += 60;
+      if (p.directions[0] === train.direction) s += 40;
       if (!p.isThroughTrack) s += 20;
       if (p.lockedRouteId === null) s += 15;
       return s;
@@ -332,7 +417,7 @@ function pickPreferredTurnbackPlatform(
     return score(b) - score(a);
   });
 
-  return candidates[0] ?? null;
+  return pool[0] ?? null;
 }
 
 function removeTrainOccupancyEverywhere(network: TrackNetwork, train: TrainState): void {
@@ -362,19 +447,35 @@ function applyCaution25ToResumedSection(
   direction?: DirectionId,
 ): TrainState[] {
   const blockSet = new Set(blocks.map((b) => b.id));
-  const endpoints = new Set<string>();
+  const fromStations = new Set<string>();
+  const toStations = new Set<string>();
+  const sectionLineIds = new Set<LineId>([lineId]);
   for (const b of blocks) {
-    endpoints.add(b.fromStationId);
-    endpoints.add(b.toStationId);
+    fromStations.add(b.fromStationId);
+    toStations.add(b.toStationId);
+    for (const lid of b.lineIds) sectionLineIds.add(lid);
   }
 
   const flaggedByDir = new Map<DirectionId, TrainState>();
 
   for (const train of Object.values(ctx.trainsById)) {
     if (!isActiveTrain(train)) continue;
+    if (train.state === 'FAULTED' || train.state === 'HELD') continue;
     if (direction && train.direction !== direction) continue;
+
+    // 既に対向・出口側ホームへ進入済みの列車は除外
+    if (
+      train.currentBlockId.startsWith('PLAT:') &&
+      toStations.has(train.currentBlockId.split(':')[1] ?? '') &&
+      !fromStations.has(train.currentBlockId.split(':')[1] ?? '')
+    ) {
+      continue;
+    }
+
     const curBlk = ctx.network.blocks[train.currentBlockId];
-    const sharesLine = train.lineId === lineId || Boolean(curBlk?.lineIds.includes(lineId));
+    const sharesLine =
+      sectionLineIds.has(train.lineId) ||
+      Boolean(curBlk && curBlk.lineIds.some((lid) => sectionLineIds.has(lid)));
     if (!sharesLine) continue;
 
     const insideSection = blockSet.has(train.currentBlockId);
@@ -383,8 +484,8 @@ function applyCaution25ToResumedSection(
     const headingIntoSection =
       (nextPairFrom !== undefined &&
         nextPairTo !== undefined &&
-        endpoints.has(nextPairFrom) &&
-        endpoints.has(nextPairTo)) ||
+        fromStations.has(nextPairFrom) &&
+        toStations.has(nextPairTo)) ||
       Boolean(curBlk && curBlk.nextBlockIds.some((nid) => blockSet.has(nid)));
 
     if (!insideSection && !headingIntoSection) continue;
@@ -392,11 +493,17 @@ function applyCaution25ToResumedSection(
     const existing = flaggedByDir.get(train.direction);
     if (!existing) {
       flaggedByDir.set(train.direction, train);
-    } else if (
-      (insideSection && !blockSet.has(existing.currentBlockId)) ||
-      (train.state === 'WAITING_SIGNAL' && existing.state !== 'WAITING_SIGNAL')
-    ) {
-      flaggedByDir.set(train.direction, train);
+    } else {
+      const existingInside = blockSet.has(existing.currentBlockId);
+      if (insideSection && !existingInside) {
+        flaggedByDir.set(train.direction, train);
+      } else if (
+        insideSection === existingInside &&
+        train.state === 'WAITING_SIGNAL' &&
+        existing.state !== 'WAITING_SIGNAL'
+      ) {
+        flaggedByDir.set(train.direction, train);
+      }
     }
   }
 
@@ -470,10 +577,13 @@ function handleSetThroughService(
           if (train.lineId !== 'JT' && train.lineId !== 'JJ') continue;
 
           if (train.direction === 'DOWN') {
-            const uenoIdx = getStationIndexAhead(train, 'ueno');
-            if (uenoIdx > train.routeStationIndex) {
+            const uenoIdx = getStationIndexAhead(train, 'ueno', true);
+            if (uenoIdx >= train.routeStationIndex && uenoIdx > 0) {
               train.shortTurnStationId = 'ueno';
               train.autoTurnback = true;
+              if (train.currentStationId === 'ueno' && train.state === 'STOPPED_STATION') {
+                train.turnbackPending = true;
+              }
               train.destinationName = '上野（直通中止）';
               const gndPlat = pickPreferredTurnbackPlatform(ctx.network, 'ueno', train, true);
               if (gndPlat && uenoIdx === train.routeStationIndex + 1) {
@@ -482,16 +592,20 @@ function handleSetThroughService(
               affected += 1;
             }
           } else if (train.direction === 'UP') {
-            const tokyoIdx = getStationIndexAhead(train, 'tokyo');
-            const shinagawaIdx = getStationIndexAhead(train, 'shinagawa');
-            const target = tokyoIdx > train.routeStationIndex
-              ? 'tokyo'
-              : shinagawaIdx > train.routeStationIndex
-                ? 'shinagawa'
-                : null;
+            const tokyoIdx = getStationIndexAhead(train, 'tokyo', true);
+            const shinagawaIdx = getStationIndexAhead(train, 'shinagawa', true);
+            const target =
+              tokyoIdx >= train.routeStationIndex && tokyoIdx > 0
+                ? 'tokyo'
+                : shinagawaIdx >= train.routeStationIndex && shinagawaIdx > 0
+                  ? 'shinagawa'
+                  : null;
             if (target) {
               train.shortTurnStationId = target;
               train.autoTurnback = true;
+              if (train.currentStationId === target && train.state === 'STOPPED_STATION') {
+                train.turnbackPending = true;
+              }
               train.destinationName = `${getStationName(target)}（直通中止）`;
               affected += 1;
             }
@@ -511,14 +625,18 @@ function handleSetThroughService(
           train.shortTurnStationId === 'shinagawa'
         ) {
           train.shortTurnStationId = null;
-          train.destinationName =
-            train.lineId === 'JJ'
-              ? train.direction === 'DOWN'
-                ? '品川'
-                : '取手'
-              : train.direction === 'DOWN'
-                ? '熱海'
-                : '宇都宮';
+          train.autoTurnback = false;
+          train.turnbackPending = false;
+          if (train.trainType !== 'LIMITED_EXPRESS') {
+            train.destinationName =
+              train.lineId === 'JJ'
+                ? train.direction === 'DOWN'
+                  ? '品川'
+                  : '取手'
+                : train.direction === 'DOWN'
+                  ? '熱海'
+                  : '宇都宮';
+          }
           affected += 1;
         }
       }
@@ -532,10 +650,13 @@ function handleSetThroughService(
         // 東京地下ホーム折返しへ系統分離
         for (const train of Object.values(ctx.trainsById)) {
           if (!isActiveTrain(train) || train.lineId !== 'JO') continue;
-          const tokyoIdx = getStationIndexAhead(train, 'tokyo');
-          if (tokyoIdx > train.routeStationIndex) {
+          const tokyoIdx = getStationIndexAhead(train, 'tokyo', true);
+          if (tokyoIdx >= train.routeStationIndex && tokyoIdx > 0) {
             train.shortTurnStationId = 'tokyo';
             train.autoTurnback = true;
+            if (train.currentStationId === 'tokyo' && train.state === 'STOPPED_STATION') {
+              train.turnbackPending = true;
+            }
             train.destinationName = '東京地下（直通中止）';
             const plat = pickPreferredTurnbackPlatform(ctx.network, 'tokyo', train, false);
             if (plat && tokyoIdx === train.routeStationIndex + 1) {
@@ -553,7 +674,11 @@ function handleSetThroughService(
         if (!isActiveTrain(train) || train.lineId !== 'JO' || train.state === 'TURNBACK') continue;
         if (train.shortTurnStationId === 'tokyo') {
           train.shortTurnStationId = null;
-          train.destinationName = train.direction === 'DOWN' ? '逗子' : '千葉';
+          train.autoTurnback = false;
+          train.turnbackPending = false;
+          if (train.trainType !== 'LIMITED_EXPRESS') {
+            train.destinationName = train.direction === 'DOWN' ? '逗子' : '千葉';
+          }
           affected += 1;
         }
       }
@@ -567,21 +692,24 @@ function handleSetThroughService(
         // 蛇窪・埼京共用区間負荷軽減のため池袋/大崎で打切り折返し
         for (const train of Object.values(ctx.trainsById)) {
           if (!isActiveTrain(train) || train.lineId !== 'JS') continue;
-          const ikeIdx = getStationIndexAhead(train, 'ikebukuro');
-          const osakiIdx = getStationIndexAhead(train, 'osaki');
+          const ikeIdx = getStationIndexAhead(train, 'ikebukuro', true);
+          const osakiIdx = getStationIndexAhead(train, 'osaki', true);
 
           let turnTarget: string | null = null;
           if (train.direction === 'DOWN') {
-            if (ikeIdx > train.routeStationIndex) turnTarget = 'ikebukuro';
-            else if (osakiIdx > train.routeStationIndex) turnTarget = 'osaki';
+            if (ikeIdx >= train.routeStationIndex && ikeIdx > 0) turnTarget = 'ikebukuro';
+            else if (osakiIdx >= train.routeStationIndex && osakiIdx > 0) turnTarget = 'osaki';
           } else {
-            if (osakiIdx > train.routeStationIndex) turnTarget = 'osaki';
-            else if (ikeIdx > train.routeStationIndex) turnTarget = 'ikebukuro';
+            if (osakiIdx >= train.routeStationIndex && osakiIdx > 0) turnTarget = 'osaki';
+            else if (ikeIdx >= train.routeStationIndex && ikeIdx > 0) turnTarget = 'ikebukuro';
           }
 
           if (turnTarget) {
             train.shortTurnStationId = turnTarget;
             train.autoTurnback = true;
+            if (train.currentStationId === turnTarget && train.state === 'STOPPED_STATION') {
+              train.turnbackPending = true;
+            }
             train.destinationName = `${getStationName(turnTarget)}（直通中止）`;
             affected += 1;
           }
@@ -595,7 +723,11 @@ function handleSetThroughService(
         if (!isActiveTrain(train) || train.lineId !== 'JS' || train.state === 'TURNBACK') continue;
         if (train.shortTurnStationId === 'ikebukuro' || train.shortTurnStationId === 'osaki') {
           train.shortTurnStationId = null;
-          train.destinationName = train.direction === 'DOWN' ? '小田原' : '宇都宮';
+          train.autoTurnback = false;
+          train.turnbackPending = false;
+          if (train.trainType !== 'LIMITED_EXPRESS') {
+            train.destinationName = train.direction === 'DOWN' ? '小田原' : '宇都宮';
+          }
           affected += 1;
         }
       }
@@ -612,11 +744,14 @@ function handleSetThroughService(
         if (westBlocked || eastBlocked) {
           for (const train of Object.values(ctx.trainsById)) {
             if (!isActiveTrain(train) || train.lineId !== 'JC') continue;
-            const ocIdx = getStationIndexAhead(train, 'ochanomizu');
-            if (ocIdx <= train.routeStationIndex) continue;
+            const ocIdx = getStationIndexAhead(train, 'ochanomizu', true);
+            if (ocIdx < train.routeStationIndex || ocIdx <= 0) continue;
             if ((westBlocked && train.direction === 'DOWN') || (eastBlocked && train.direction === 'UP')) {
               train.shortTurnStationId = 'ochanomizu';
               train.autoTurnback = true;
+              if (train.currentStationId === 'ochanomizu' && train.state === 'STOPPED_STATION') {
+                train.turnbackPending = true;
+              }
               train.destinationName = '御茶ノ水（緊急振替）';
               affected += 1;
             }
@@ -635,7 +770,11 @@ function handleSetThroughService(
         if (!isActiveTrain(train) || train.lineId !== 'JC' || train.state === 'TURNBACK') continue;
         if (train.shortTurnStationId === 'ochanomizu') {
           train.shortTurnStationId = null;
-          train.destinationName = train.direction === 'DOWN' ? '立川' : '東京';
+          train.autoTurnback = false;
+          train.turnbackPending = false;
+          if (train.trainType !== 'LIMITED_EXPRESS') {
+            train.destinationName = train.direction === 'DOWN' ? '立川' : '東京';
+          }
           affected += 1;
         }
       }
@@ -646,19 +785,23 @@ function handleSetThroughService(
 
     case 'KEIHIN_RAPID_SUSPEND': {
       // Polarity: active === true means RAPID IS SUSPENDED (convert JK RAPID -> LOCAL).
+      // 朝ラッシュ・夕ラッシュ・深夜は各駅停車ダイヤのため、再開時も DAYTIME のみ RAPID 復帰を許可する
+      const allowRapidRestore = !ctx.period || ctx.period === 'DAYTIME';
       for (const train of Object.values(ctx.trainsById)) {
         if (train.lineId !== 'JK' || !isActiveTrain(train)) continue;
         if (active && train.trainType === 'RAPID') {
           convertKeihinTrainType(train, true);
           affected += 1;
-        } else if (!active && train.trainType === 'LOCAL') {
+        } else if (!active && allowRapidRestore && train.trainType === 'LOCAL') {
           convertKeihinTrainType(train, false);
           affected += 1;
         }
       }
       const msg = active
         ? `京浜東北線の快速運転を中止しました（${affected} 編成を各駅停車へ種別変更し、6駅に臨時停車）。`
-        : `京浜東北線の快速運転中止を解除しました（${affected} 編成を快速パターンへ復帰）。`;
+        : allowRapidRestore
+          ? `京浜東北線の快速運転中止を解除しました（${affected} 編成を快速パターンへ復帰）。`
+          : '京浜東北線の快速運転中止設定を解除しました（現在は各駅停車時間帯のためダイヤ種別を維持）。';
       ctx.addLog('ATOS', 'JK', 'tokyo', null, msg);
       return succeed(ctx, active ? 'JK_RAPID_SUSPENDED' : 'JK_RAPID_RESUMED', msg, 'ATOS_CHIME');
     }
@@ -752,6 +895,17 @@ export function executeDispatchCommand(
         return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が存在しません。`);
       }
       if (cmd.lineId) {
+        const line = LINES[cmd.lineId];
+        if (!line) {
+          return reject(ctx, 'LINE_NOT_FOUND', `指定路線 (${cmd.lineId}) が存在しません。`);
+        }
+        if (cmd.direction && !line.directions.includes(cmd.direction)) {
+          return reject(
+            ctx,
+            'DIRECTION_INVALID',
+            `${getLineShortName(cmd.lineId)} に進行方向 (${cmd.direction}) は存在しません。`,
+          );
+        }
         const layout = ctx.network.stationLayouts[cmd.stationId];
         const matchingPlatforms = layout
           ? layout.platforms.filter(
@@ -760,17 +914,17 @@ export function executeDispatchCommand(
                 (!cmd.direction || p.directions.includes(cmd.direction)),
             )
           : [];
-        for (const p of matchingPlatforms) {
-          p.held = true;
-        }
         if (ctx.scopedStationHolds) {
           const targetDirs: DirectionId[] = cmd.direction
             ? [cmd.direction]
-            : LINES[cmd.lineId]
-              ? [...LINES[cmd.lineId].directions]
-              : [];
+            : [...line.directions];
           for (const dir of targetDirs) {
             ctx.scopedStationHolds[`${cmd.stationId}:${cmd.lineId}:${dir}`] = true;
+          }
+          recomputePlatformHeld(cmd.stationId, ctx.network, ctx.stationHeld, ctx.scopedStationHolds);
+        } else {
+          for (const p of matchingPlatforms) {
+            p.held = true;
           }
         }
         const stoppedCount = Object.values(ctx.trainsById).filter(
@@ -787,6 +941,7 @@ export function executeDispatchCommand(
       }
 
       ctx.stationHeld[cmd.stationId] = true;
+      recomputePlatformHeld(cmd.stationId, ctx.network, ctx.stationHeld, ctx.scopedStationHolds);
       const stoppedCount = Object.values(ctx.trainsById).filter(
         (t) => isActiveTrain(t) && t.currentStationId === cmd.stationId,
       ).length;
@@ -805,25 +960,49 @@ export function executeDispatchCommand(
       const caution25 = getOptionalCaution25(cmd) === true;
 
       if (cmd.lineId) {
-        const layout = ctx.network.stationLayouts[cmd.stationId];
-        const matchingPlatforms = layout
-          ? layout.platforms.filter(
-              (p) =>
-                p.lineIds.includes(cmd.lineId!) &&
-                (!cmd.direction || p.directions.includes(cmd.direction)),
-            )
-          : [];
-        for (const p of matchingPlatforms) {
-          p.held = false;
+        const line = LINES[cmd.lineId];
+        if (!line) {
+          return reject(ctx, 'LINE_NOT_FOUND', `指定路線 (${cmd.lineId}) が存在しません。`);
         }
+        if (cmd.direction && !line.directions.includes(cmd.direction)) {
+          return reject(
+            ctx,
+            'DIRECTION_INVALID',
+            `${getLineShortName(cmd.lineId)} に進行方向 (${cmd.direction}) は存在しません。`,
+          );
+        }
+        const layout = ctx.network.stationLayouts[cmd.stationId];
+
         if (ctx.scopedStationHolds) {
+          // 駅全体抑止が有効だった場合、解除対象外の路線・方向を個別スコープ抑止へ展開してから全体抑止を外す
+          if (ctx.stationHeld[cmd.stationId] && layout) {
+            for (const p of layout.platforms) {
+              for (const lid of p.lineIds) {
+                for (const dir of p.directions) {
+                  ctx.scopedStationHolds[`${cmd.stationId}:${lid}:${dir}`] = true;
+                }
+              }
+            }
+            ctx.stationHeld[cmd.stationId] = false;
+          }
+
           const targetDirs: DirectionId[] = cmd.direction
             ? [cmd.direction]
-            : LINES[cmd.lineId]
-              ? [...LINES[cmd.lineId].directions]
-              : [];
+            : [...line.directions];
           for (const dir of targetDirs) {
             delete ctx.scopedStationHolds[`${cmd.stationId}:${cmd.lineId}:${dir}`];
+          }
+          recomputePlatformHeld(cmd.stationId, ctx.network, ctx.stationHeld, ctx.scopedStationHolds);
+        } else {
+          const matchingPlatforms = layout
+            ? layout.platforms.filter(
+                (p) =>
+                  p.lineIds.includes(cmd.lineId!) &&
+                  (!cmd.direction || p.directions.includes(cmd.direction)),
+              )
+            : [];
+          for (const p of matchingPlatforms) {
+            p.held = false;
           }
         }
 
@@ -835,7 +1014,11 @@ export function executeDispatchCommand(
           if (train.holdStationId === cmd.stationId) {
             train.holdStationId = null;
           }
-          if (train.currentStationId === cmd.stationId) {
+          if (
+            train.currentStationId === cmd.stationId &&
+            train.state !== 'FAULTED' &&
+            train.state !== 'HELD'
+          ) {
             const key = `${train.lineId}:${train.direction}`;
             if (caution25 && !seenDirLine.has(key)) {
               train.cautionMode25 = true;
@@ -851,12 +1034,6 @@ export function executeDispatchCommand(
       }
 
       ctx.stationHeld[cmd.stationId] = false;
-      const layout = ctx.network.stationLayouts[cmd.stationId];
-      if (layout) {
-        for (const p of layout.platforms) {
-          p.held = false;
-        }
-      }
       if (ctx.scopedStationHolds) {
         const prefix = `${cmd.stationId}:`;
         for (const key of Object.keys(ctx.scopedStationHolds)) {
@@ -865,6 +1042,7 @@ export function executeDispatchCommand(
           }
         }
       }
+      recomputePlatformHeld(cmd.stationId, ctx.network, ctx.stationHeld, ctx.scopedStationHolds);
 
       const seenDirLine = new Set<string>();
       for (const train of Object.values(ctx.trainsById)) {
@@ -872,7 +1050,11 @@ export function executeDispatchCommand(
         if (train.holdStationId === cmd.stationId) {
           train.holdStationId = null;
         }
-        if (train.currentStationId === cmd.stationId) {
+        if (
+          train.currentStationId === cmd.stationId &&
+          train.state !== 'FAULTED' &&
+          train.state !== 'HELD'
+        ) {
           const key = `${train.lineId}:${train.direction}`;
           if (caution25 && !seenDirLine.has(key)) {
             train.cautionMode25 = true;
@@ -943,19 +1125,7 @@ export function executeDispatchCommand(
       for (const blk of blocks) {
         blk.suspended = false;
       }
-      if (!cmd.direction) {
-        ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
-      } else {
-        const bothDirBlocks = getSectionBlocksBothDirections(
-          ctx.network,
-          cmd.lineId,
-          cmd.fromStationId,
-          cmd.toStationId,
-        );
-        if (!bothDirBlocks.some((b) => b.suspended)) {
-          ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId);
-        }
-      }
+      ctx.resolveSectionIncidents?.(cmd.lineId, cmd.fromStationId, cmd.toStationId, cmd.direction);
 
       const explicitCaution = getOptionalCaution25(cmd);
       const shouldCaution = explicitCaution ?? wasSuspended;
@@ -1044,18 +1214,29 @@ export function executeDispatchCommand(
         );
       }
 
-      const idxAhead = getStationIndexAhead(train, cmd.turnStationId);
+      const idxAhead = getStationIndexAhead(train, cmd.turnStationId, true);
       if (idxAhead === -1) {
         return reject(
           ctx,
           'STATION_NOT_ON_ROUTE',
-          `${st.nameJa} 駅は ${train.trainNumber} の前方経路上にありません。`,
+          `${st.nameJa} 駅は ${train.trainNumber} の前方経路上（未発車区間）にありません。`,
           'BLOCK_REJECT',
         );
       }
 
+      // 非環状路線の始発駅（index 0）での打切りは折り返し不能で列車消滅となるため拒否
+      if (!LINES[train.lineId]?.isLoop && idxAhead === 0) {
+        return reject(
+          ctx,
+          'ORIGIN_TURNBACK',
+          `${st.nameJa} 駅は ${train.trainNumber} の始発駅のため折り返し打切りを設定できません。`,
+          'BLOCK_REJECT',
+        );
+      }
+
+      const shouldAuto = cmd.autoTurnback ?? true;
       train.shortTurnStationId = cmd.turnStationId;
-      train.autoTurnback = true;
+      train.autoTurnback = shouldAuto;
       train.destinationName = `${st.nameJa}（打切）`;
 
       const prefPlat = pickPreferredTurnbackPlatform(
@@ -1064,20 +1245,31 @@ export function executeDispatchCommand(
         train,
         cmd.turnStationId === 'ueno' && !ctx.throughServices.UENO_TOKYO,
       );
-      if (prefPlat && idxAhead === train.routeStationIndex + 1) {
-        train.assignedPlatformId = prefPlat.id;
-      }
-
-      if (train.currentStationId === cmd.turnStationId) {
-        if (train.state === 'TURNBACK' && ctx.executeTurnbackNow) {
-          ctx.executeTurnbackNow(train);
-        } else if (train.state === 'STOPPED_STATION') {
-          train.turnbackPending = true;
-          train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 10);
+      if (prefPlat) {
+        if (idxAhead >= 0 && idxAhead < train.stops.length) {
+          train.stops[idxAhead] = {
+            ...train.stops[idxAhead],
+            preferredPlatformId: prefPlat.id,
+          };
+        }
+        if (idxAhead === train.routeStationIndex + 1) {
+          train.assignedPlatformId = prefPlat.id;
         }
       }
 
-      const msg = `${train.trainNumber} を ${st.nameJa} 駅で途中打切り・折返し運転に設定しました。`;
+      if (train.currentStationId === cmd.turnStationId) {
+        if (train.state === 'TURNBACK' && shouldAuto && ctx.executeTurnbackNow) {
+          ctx.executeTurnbackNow(train);
+        } else if (train.state === 'STOPPED_STATION') {
+          train.turnbackPending = true;
+          if (!hasActiveMedicalIncident(ctx, train)) {
+            train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 10);
+          }
+        }
+      }
+
+      const modeNote = shouldAuto ? '（自動折返）' : '（到着後・手動折返待ち）';
+      const msg = `${train.trainNumber} を ${st.nameJa} 駅で途中打切り・折返し運転に設定しました${modeNote}。`;
       ctx.addLog('DISPATCH', train.lineId, cmd.turnStationId, train.trainNumber, msg);
       return succeed(ctx, 'SHORT_TURN_SET', msg, 'ROUTE_LOCK');
     }
@@ -1089,6 +1281,14 @@ export function executeDispatchCommand(
       const train = ctx.trainsById[cmd.trainId];
       if (!train || !isActiveTrain(train)) {
         return reject(ctx, 'TRAIN_NOT_FOUND', `対象列車 (${cmd.trainId}) は運行中ではありません。`);
+      }
+
+      if (STATIONS[cmd.stationId]?.isJunction) {
+        return reject(
+          ctx,
+          'JUNCTION_NOT_SUPPORTED',
+          `${getStationName(cmd.stationId)} は信号場のため旅客着発番線の変更はできません。`,
+        );
       }
 
       const layout = ctx.network.stationLayouts[cmd.stationId];
@@ -1105,15 +1305,18 @@ export function executeDispatchCommand(
         );
       }
 
-      if (train.currentStationId === cmd.stationId) {
+      if (
+        train.currentStationId === cmd.stationId ||
+        train.currentBlockId.startsWith(`PLAT:${cmd.stationId}:`)
+      ) {
         return reject(
           ctx,
           'ALREADY_AT_STATION',
-          `${train.trainNumber} は既に ${layout.nameJa} 駅へ停車中のため番線変更できません。`,
+          `${train.trainNumber} は既に ${layout.nameJa} 駅へ進入・停車中のため番線変更できません。`,
         );
       }
 
-      const idxAhead = getStationIndexAhead(train, cmd.stationId);
+      const idxAhead = getStationIndexAhead(train, cmd.stationId, false);
       if (idxAhead === -1) {
         return reject(
           ctx,
@@ -1130,7 +1333,10 @@ export function executeDispatchCommand(
         );
       }
 
-      if (!plat.directions.includes(train.direction) && !plat.isTurnback) {
+      if (
+        !platformSupportsLineDir(plat, train.lineId, train.direction, 'ENTRY') &&
+        !(plat.isTurnback && plat.lineIds.includes(train.lineId))
+      ) {
         return reject(
           ctx,
           'DIRECTION_INCOMPATIBLE',
@@ -1198,12 +1404,13 @@ export function executeDispatchCommand(
       }
 
       const curBlk = ctx.network.blocks[train.currentBlockId];
+      const lastSegBlk = resolveLastSegmentBlockForDispatch(ctx.network, curBlk);
       if (
-        curBlk &&
-        !curBlk.id.startsWith('PLAT:') &&
-        curBlk.toStationId === cmd.stationId &&
-        curBlk.nextBlockIds.length > 0 &&
-        !curBlk.nextBlockIds.includes(plat.blockId)
+        lastSegBlk &&
+        !lastSegBlk.id.startsWith('PLAT:') &&
+        lastSegBlk.toStationId === cmd.stationId &&
+        lastSegBlk.nextBlockIds.length > 0 &&
+        !lastSegBlk.nextBlockIds.includes(plat.blockId)
       ) {
         return reject(
           ctx,
@@ -1231,7 +1438,7 @@ export function executeDispatchCommand(
           preferredPlatformId: plat.id,
         };
       }
-      if (idxAhead === train.routeStationIndex + 1 || curBlk?.toStationId === cmd.stationId) {
+      if (idxAhead === train.routeStationIndex + 1 || lastSegBlk?.toStationId === cmd.stationId) {
         train.assignedPlatformId = plat.id;
       }
 
@@ -1253,7 +1460,7 @@ export function executeDispatchCommand(
       if (train.state === 'STOPPED_STATION') {
         if (cmd.enabled) {
           train.dwellRemainingSec = Math.max(train.dwellRemainingSec, 65);
-        } else {
+        } else if (!hasActiveMedicalIncident(ctx, train)) {
           train.dwellRemainingSec = Math.min(train.dwellRemainingSec, 15);
         }
       }
@@ -1304,6 +1511,10 @@ export function executeDispatchCommand(
       removeTrainOccupancyEverywhere(ctx.network, train);
       train.speedKmh = 0;
       train.targetSpeedKmh = 0;
+      train.atcLimitKmh = 0;
+      train.betweenStationStoppedSec = 0;
+      train.dwellRemainingSec = 0;
+      train.turnbackPending = false;
       train.heldByDispatcher = false;
       train.aspect = 'R';
       train.state = 'CANCELLED';
@@ -1338,6 +1549,24 @@ export function executeDispatchCommand(
         );
       }
 
+      const realTrain = cmd.trainId ? ctx.trainsById[cmd.trainId] : undefined;
+      if (realTrain) {
+        if (!isActiveTrain(realTrain)) {
+          return reject(
+            ctx,
+            'TRAIN_NOT_FOUND',
+            `対象列車 (${realTrain.trainNumber}) は既に運行終了または運休済みです。`,
+          );
+        }
+        if (!route.lineIds.includes(realTrain.lineId)) {
+          return reject(
+            ctx,
+            'LINE_INCOMPATIBLE',
+            `${realTrain.trainNumber}（${getLineShortName(realTrain.lineId)}）は進路「${route.label}」に非対応です。`,
+          );
+        }
+      }
+
       let requesterId = cmd.trainId ?? null;
       if (!requesterId) {
         const candidate = Object.values(ctx.trainsById).find(
@@ -1360,9 +1589,35 @@ export function executeDispatchCommand(
         );
       }
 
+      const logTrainNum = realTrain?.trainNumber ?? (cmd.trainId && !cmd.trainId.startsWith('MANUAL:') ? cmd.trainId : null);
       const msg = `${layout.nameJa} 進路「${route.label}」を手動鎖錠しました。`;
-      ctx.addLog('DISPATCH', route.lineIds[0] ?? null, cmd.stationId, cmd.trainId ?? null, msg);
+      ctx.addLog('DISPATCH', route.lineIds[0] ?? null, cmd.stationId, logTrainNum, msg);
       return succeed(ctx, 'ROUTE_LOCKED', msg, 'ROUTE_LOCK');
+    }
+
+    // ------------------------------------------------------------------------
+    // 14b. MANUAL_RELEASE_ROUTE (手動進路解錠)
+    // ------------------------------------------------------------------------
+    case 'MANUAL_RELEASE_ROUTE': {
+      const layout = ctx.network.stationLayouts[cmd.stationId];
+      if (!layout) {
+        return reject(ctx, 'STATION_NOT_FOUND', `指定駅 (${cmd.stationId}) が見つかりません。`);
+      }
+      const route = layout.routes.find((r) => r.id === cmd.routeId);
+      if (!route) {
+        return reject(
+          ctx,
+          'ROUTE_NOT_FOUND',
+          `${layout.nameJa} 駅に進路 (${cmd.routeId}) が存在しません。`,
+        );
+      }
+      if (!route.locked) {
+        return succeed(ctx, 'ROUTE_ALREADY_RELEASED', `${layout.nameJa} 進路「${route.label}」は既に解錠済みです。`);
+      }
+      releaseRoute(ctx.network, cmd.stationId, cmd.routeId);
+      const msg = `${layout.nameJa} 進路「${route.label}」を手動解錠しました。`;
+      ctx.addLog('DISPATCH', route.lineIds[0] ?? null, cmd.stationId, null, msg);
+      return succeed(ctx, 'ROUTE_RELEASED', msg, 'CLICK_OK');
     }
 
     // ------------------------------------------------------------------------
@@ -1395,3 +1650,45 @@ export function executeDispatchCommand(
     }
   }
 }
+
+// ============================================================================
+// 4. Shared Depot Spawn / Direction Helpers (used by missions.ts & UI)
+// ============================================================================
+
+/**
+ * 車両基地の臨時出区駅IDを解決する（基地併設駅が路線外の場合は接続主要駅へ寄せる）。
+ */
+export function resolveDepotSpawnStationId(
+  depotId: DepotId,
+  stationId: string,
+  lineId: LineId,
+): string | null {
+  const line = LINES[lineId];
+  if (!line) return null;
+  if (line.stations.includes(stationId)) return stationId;
+  if (depotId === 'depot-tamachi' && lineId === 'JT') return 'shinagawa';
+  if (depotId === 'depot-oku' && lineId === 'JS') return 'akabane';
+  return line.stations[0] ?? null;
+}
+
+/**
+ * 車両基地・路線に対して有効な出区方向リストを返す（非環状線の終端方向を除外）。
+ */
+export function getValidDirectionsForDepot(
+  depotId: DepotId,
+  stationId: string,
+  lineId: LineId,
+): DirectionId[] {
+  const line = LINES[lineId];
+  if (!line) return ['UP'];
+  if (line.isLoop) return [...line.directions];
+  const stId = resolveDepotSpawnStationId(depotId, stationId, lineId);
+  if (!stId) return [...line.directions];
+  const idx = line.stations.indexOf(stId);
+  if (idx === -1) return [...line.directions];
+  const dirs: DirectionId[] = [];
+  if (idx > 0) dirs.push('UP');
+  if (idx < line.stations.length - 1) dirs.push('DOWN');
+  return dirs.length > 0 ? dirs : [...line.directions];
+}
+
