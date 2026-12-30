@@ -19,22 +19,30 @@ const EVENT_CATEGORY: Record<AudioEvent, SoundCategory> = {
   ALARM_EMERGENCY: 'alarms',
   PROTECTION_RADIO: 'alarms',
   ALARM_WIND: 'alarms',
+  CROWD_WARNING: 'alarms',
   CLICK_OK: 'operations',
   ROUTE_LOCK: 'operations',
   BLOCK_REJECT: 'operations',
   ATOS_CHIME: 'atos',
   RADIO_BEEP: 'atos',
+  MISSION_ALERT: 'atos',
+  MISSION_CLEAR: 'atos',
+  MISSION_FAIL: 'alarms',
 };
 
 const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
   ALARM_EMERGENCY: 600,
   PROTECTION_RADIO: 900,
   ALARM_WIND: 800,
+  CROWD_WARNING: 1200,
   CLICK_OK: 40,
   ROUTE_LOCK: 70,
   BLOCK_REJECT: 180,
   ATOS_CHIME: 400,
   RADIO_BEEP: 200,
+  MISSION_ALERT: 500,
+  MISSION_CLEAR: 350,
+  MISSION_FAIL: 450,
 };
 
 function clamp01(value: number): number {
@@ -169,6 +177,18 @@ export class AtosSoundEngine {
       case 'RADIO_BEEP':
         this.playRadioBeep(ctx, this.masterGain, t0);
         break;
+      case 'MISSION_ALERT':
+        this.playMissionAlert(ctx, this.masterGain, t0);
+        break;
+      case 'MISSION_CLEAR':
+        this.playMissionClear(ctx, this.masterGain, t0);
+        break;
+      case 'MISSION_FAIL':
+        this.playMissionFail(ctx, this.masterGain, t0);
+        break;
+      case 'CROWD_WARNING':
+        this.playCrowdWarning(ctx, this.masterGain, t0);
+        break;
     }
   }
 
@@ -280,5 +300,35 @@ export class AtosSoundEngine {
     noise.stop(t0 + 0.07);
 
     this.scheduleTone(ctx, dest, 1480, 'sine', t0 + 0.018, 0.045, 0.065, 0.003, 0.015);
+  }
+
+  /** Crisp 2-pulse mission dispatch request chime (D5 - A5 - D6) */
+  private playMissionAlert(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 587.33, 'triangle', t0, 0.11, 0.16, 0.006, 0.04);
+    this.scheduleTone(ctx, dest, 880, 'sine', t0 + 0.11, 0.14, 0.17, 0.006, 0.05);
+    this.scheduleTone(ctx, dest, 1174.66, 'sine', t0 + 0.24, 0.24, 0.14, 0.008, 0.12);
+  }
+
+  /** Bright JR-style mission cleared chord arpeggio (F5 - A5 - C6 - F6) */
+  private playMissionClear(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    const notes = [698.46, 880, 1046.5, 1396.91];
+    notes.forEach((freq, idx) => {
+      this.scheduleTone(ctx, dest, freq, 'sine', t0 + idx * 0.075, 0.28, 0.14, 0.008, 0.14);
+    });
+  }
+
+  /** Descending muted alert for expired/failed mission request */
+  private playMissionFail(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 440, 'triangle', t0, 0.16, 0.16, 0.008, 0.05);
+    this.scheduleTone(ctx, dest, 349.23, 'sawtooth', t0 + 0.17, 0.26, 0.11, 0.008, 0.08);
+  }
+
+  /** Double amber pulse warning for platform crowding / entry restriction */
+  private playCrowdWarning(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    for (let i = 0; i < 2; i += 1) {
+      const base = t0 + i * 0.24;
+      this.scheduleTone(ctx, dest, 740, 'triangle', base, 0.11, 0.18, 0.006, 0.035);
+      this.scheduleTone(ctx, dest, 587.33, 'sine', base + 0.06, 0.12, 0.12, 0.006, 0.04);
+    }
   }
 }

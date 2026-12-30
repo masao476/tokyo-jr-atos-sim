@@ -18,6 +18,7 @@ import type {
   LineId,
   PlatformTrack,
   SignalAspect,
+  StationCrowdState,
   StationDepotLink,
   StationLayout,
   StationSignalDef,
@@ -38,6 +39,8 @@ export interface InterlockingViewProps {
   selectedTrainId: string | null;
   onSelectTrain: (trainId: string) => void;
   onDispatch: (cmd: DispatchCommand) => void;
+  stationCrowd?: StationCrowdState | null;
+  stationCrowds?: Record<string, StationCrowdState>;
 }
 
 type RouteFilterMode = 'ALL' | 'HOME' | 'STARTER' | 'SPECIAL';
@@ -101,6 +104,10 @@ const INTERLOCKING_STYLES = `
   0%, 100% { opacity: 0.95; }
   50% { opacity: 0.48; }
 }
+@keyframes atos-il-crowd-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
 .atos-il-track--faulted {
   animation: atos-il-pulse 0.85s ease-in-out infinite;
 }
@@ -109,6 +116,10 @@ const INTERLOCKING_STYLES = `
 }
 .atos-il-track--sigfail {
   animation: atos-il-dash-pulse 1.6s ease-in-out infinite;
+}
+.atos-il-crowd-fill--critical,
+.atos-il-hub-dot--crowd {
+  animation: atos-il-crowd-pulse 1.1s ease-in-out infinite;
 }
 .atos-il-hub-pill:hover {
   background-color: #1A2532 !important;
@@ -257,33 +268,98 @@ function formatDelayBadge(delaySec: number): string | null {
   return null;
 }
 
+type IlCrowdTone = 'normal' | 'busy' | 'critical';
+
+interface IlCrowdMeta {
+  pct: number;
+  barPct: number;
+  waitingStr: string;
+  tone: IlCrowdTone;
+  fillColor: string;
+  textColor: string;
+  bgColor: string;
+  borderColor: string;
+  entryRestricted: boolean;
+  tooltip: string;
+}
+
+function isHubCrowdAlert(crowd: StationCrowdState | null | undefined): boolean {
+  if (!crowd) return false;
+  return (
+    crowd.entryRestricted ||
+    crowd.level === 'CRITICAL' ||
+    crowd.level === 'RESTRICTED'
+  );
+}
+
+function getIlCrowdMeta(crowd: StationCrowdState): IlCrowdMeta {
+  const pct = Math.max(0, Math.round(crowd.crowdPct));
+  const barPct = Math.min(100, pct);
+  const waitingStr = Math.max(0, Math.round(crowd.waitingPassengers)).toLocaleString('ja-JP');
+  const capacityStr = Math.max(0, Math.round(crowd.capacity)).toLocaleString('ja-JP');
+  const peakPct = Math.max(0, Math.round(crowd.peakCrowdPct));
+  const isCritical = isHubCrowdAlert(crowd) || pct >= 80;
+  const isBusy = !isCritical && pct >= 55;
+
+  const tone: IlCrowdTone = isCritical ? 'critical' : isBusy ? 'busy' : 'normal';
+  const fillColor = isCritical ? '#EF4444' : isBusy ? '#F59E0B' : '#10B981';
+  const textColor = isCritical ? '#FCA5A5' : isBusy ? '#FCD34D' : '#6EE7B7';
+  const bgColor = isCritical ? '#230D10' : isBusy ? '#1E1608' : '#0A1A14';
+  const borderColor = isCritical ? '#991B1B' : isBusy ? '#92400E' : '#065F46';
+
+  const tooltip = [
+    `ホーム混雑 ${pct}%`,
+    `滞留 約${waitingStr}人 / 定員 ${capacityStr}人`,
+    `ピーク ${peakPct}%`,
+    crowd.entryRestricted ? '入場規制中' : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return {
+    pct,
+    barPct,
+    waitingStr,
+    tone,
+    fillColor,
+    textColor,
+    bgColor,
+    borderColor,
+    entryRestricted: crowd.entryRestricted,
+    tooltip,
+  };
+}
+
 function getHubIndicatorColor(
   hubId: string,
   layout: StationLayout | undefined,
   blocks: Record<string, BlockSection>,
   trains: TrainState[],
-): string | null {
+  hubCrowd?: StationCrowdState | null,
+): { color: string | null; crowdAlert: boolean } {
   let hasAlert = false;
   let hasWarn = false;
+  const crowdAlert = hubId !== 'hebikubo-jn' && isHubCrowdAlert(hubCrowd);
   for (const tr of trains) {
     if (tr.state === 'FINISHED' || tr.state === 'CANCELLED') continue;
     if (tr.currentStationId === hubId) {
-      if (tr.state === 'FAULTED') return '#EF4444';
+      if (tr.state === 'FAULTED') return { color: '#EF4444', crowdAlert };
       if (tr.heldByDispatcher || tr.state === 'HELD') hasWarn = true;
     }
   }
   if (layout) {
     for (const p of layout.platforms) {
-      if (p.faulted) return '#EF4444';
+      if (p.faulted) return { color: '#EF4444', crowdAlert };
       if (p.held) hasWarn = true;
       const blk = blocks[p.blockId];
       if (blk?.suspended) hasAlert = true;
       if (blk?.signalFailed) hasWarn = true;
     }
-    if (hasAlert) return '#DC2626';
+    if (hasAlert) return { color: '#DC2626', crowdAlert };
   }
-  if (hasWarn) return '#F59E0B';
-  return null;
+  if (crowdAlert) return { color: '#EF4444', crowdAlert: true };
+  if (hasWarn) return { color: '#F59E0B', crowdAlert: false };
+  return { color: null, crowdAlert: false };
 }
 
 export function InterlockingView({
@@ -297,6 +373,8 @@ export function InterlockingView({
   selectedTrainId,
   onSelectTrain,
   onDispatch,
+  stationCrowd = null,
+  stationCrowds,
 }: InterlockingViewProps): React.ReactElement {
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(null);
   const [routeFilter, setRouteFilter] = useState<RouteFilterMode>('ALL');
@@ -683,6 +761,14 @@ export function InterlockingView({
   const vbW = layout.viewBoxWidth || 1100;
   const vbH = layout.viewBoxHeight || 440;
   const isHebikubo = stationId === 'hebikubo-jn';
+  const isJunctionStation = isHebikubo || Boolean(station?.isJunction);
+  const resolvedStationCrowd: StationCrowdState | null = !isJunctionStation
+    ? stationCrowds?.[stationId] ??
+      (stationCrowd && (!stationCrowds || stationCrowd.stationId === stationId)
+        ? stationCrowd
+        : null)
+    : null;
+  const activeCrowdMeta = resolvedStationCrowd ? getIlCrowdMeta(resolvedStationCrowd) : null;
   const currentJunctionMode: JunctionPriorityMode = junctionPriority['hebikubo-jn'] ?? 'FIFO';
   const barH = computePlatformBarHeight(layout.platforms);
   const compactPlatforms = barH <= 15;
@@ -760,14 +846,33 @@ export function InterlockingView({
             if (!hub) return null;
             const isActive = hubId === stationId;
             const label = HUB_SHORT_NAMES[hubId] ?? hub.nameJa;
-            const dotColor = getHubIndicatorColor(hubId, stationLayouts[hubId], blocks, trains);
+            const hubCrowd =
+              hubId === 'hebikubo-jn'
+                ? null
+                : stationCrowds?.[hubId] ??
+                  (stationCrowd?.stationId === hubId ? stationCrowd : null);
+            const { color: dotColor, crowdAlert } = getHubIndicatorColor(
+              hubId,
+              stationLayouts[hubId],
+              blocks,
+              trains,
+              hubCrowd,
+            );
+            const crowdTitleSuffix =
+              hubCrowd && isHubCrowdAlert(hubCrowd)
+                ? ` — 混雑 ${Math.max(0, Math.round(hubCrowd.crowdPct))}%${
+                    hubCrowd.entryRestricted ? ' 入場規制中' : ''
+                  }`
+                : '';
             return (
               <button
                 key={hubId}
                 type="button"
-                className={`atos-il-hub-pill${isActive ? ' atos-il-hub-pill--active' : ''}`}
+                className={`atos-il-hub-pill${isActive ? ' atos-il-hub-pill--active' : ''}${
+                  crowdAlert ? ' atos-il-hub-pill--crowded' : ''
+                }`}
                 onClick={() => handleStationSwitch(hubId)}
-                title={`${hub.nameJa} (${hub.nameEn})`}
+                title={`${hub.nameJa} (${hub.nameEn})${crowdTitleSuffix}`}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
@@ -788,7 +893,7 @@ export function InterlockingView({
               >
                 {dotColor && (
                   <span
-                    className="atos-il-hub-dot"
+                    className={`atos-il-hub-dot${crowdAlert ? ' atos-il-hub-dot--crowd' : ''}`}
                     style={{
                       width: 6,
                       height: 6,
@@ -796,6 +901,7 @@ export function InterlockingView({
                       backgroundColor: dotColor,
                       display: 'inline-block',
                       flexShrink: 0,
+                      boxShadow: crowdAlert ? '0 0 0 1px rgba(239, 68, 68, 0.35)' : undefined,
                     }}
                   />
                 )}
@@ -1026,6 +1132,90 @@ export function InterlockingView({
                   </button>
                 );
               })}
+            </div>
+          )}
+
+          {activeCrowdMeta && (
+            <div
+              className={`atos-il-crowd-pill atos-il-crowd-pill--${activeCrowdMeta.tone}${
+                activeCrowdMeta.entryRestricted ? ' atos-il-crowd-pill--restricted' : ''
+              }`}
+              title={activeCrowdMeta.tooltip}
+              aria-label={`ホーム混雑 ${activeCrowdMeta.pct}% 滞留 約${activeCrowdMeta.waitingStr}人${
+                activeCrowdMeta.entryRestricted ? ' 入場規制中' : ''
+              }`}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                padding: '2px 7px',
+                backgroundColor: activeCrowdMeta.bgColor,
+                border: `1px solid ${activeCrowdMeta.borderColor}`,
+                borderRadius: 4,
+                fontSize: 10,
+                lineHeight: 1.2,
+                whiteSpace: 'nowrap',
+              }}
+            >
+              <span
+                className="atos-il-crowd-label"
+                style={{ color: '#94A3B8', fontWeight: 600 }}
+              >
+                ホーム混雑
+              </span>
+              <span
+                className="atos-il-crowd-bar"
+                aria-hidden="true"
+                style={{
+                  position: 'relative',
+                  width: 44,
+                  height: 5,
+                  borderRadius: 2,
+                  backgroundColor: '#0B1016',
+                  border: '1px solid #243040',
+                  overflow: 'hidden',
+                  flexShrink: 0,
+                }}
+              >
+                <span
+                  className={`atos-il-crowd-fill atos-il-crowd-fill--${activeCrowdMeta.tone}`}
+                  style={{
+                    display: 'block',
+                    width: `${activeCrowdMeta.barPct}%`,
+                    height: '100%',
+                    backgroundColor: activeCrowdMeta.fillColor,
+                    transition: 'width 260ms ease, background-color 200ms ease',
+                  }}
+                />
+              </span>
+              <span
+                className="atos-il-crowd-pct"
+                style={{
+                  color: activeCrowdMeta.textColor,
+                  fontWeight: 700,
+                  fontVariantNumeric: 'tabular-nums',
+                }}
+              >
+                {`混雑 ${activeCrowdMeta.pct}%`}
+              </span>
+              {activeCrowdMeta.entryRestricted && (
+                <span
+                  className="atos-il-crowd-badge"
+                  style={{
+                    display: 'inline-block',
+                    padding: '1px 4px',
+                    fontSize: 9,
+                    fontWeight: 800,
+                    color: '#FEE2E2',
+                    backgroundColor: '#7F1D1D',
+                    border: '1px solid #EF4444',
+                    borderRadius: 2,
+                    letterSpacing: '0.02em',
+                  }}
+                >
+                  入場規制
+                </span>
+              )}
             </div>
           )}
 

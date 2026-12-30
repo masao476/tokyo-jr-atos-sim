@@ -133,6 +133,8 @@ interface TooltipDescriptor {
   subtitle?: string;
   rows: Array<{ label: string; value: string; tone?: 'normal' | 'warn' | 'danger' | 'ok' }>;
   warning?: string;
+  missionWarning?: string;
+  missionStatus?: 'ACTIVE' | 'MANUAL_TRACKING';
 }
 
 function buildTooltipDescriptor(
@@ -205,6 +207,28 @@ function buildTooltipDescriptor(
     const inc = frame.incidents.find(
       (i) => i.active && !i.resolved && (i.stationId === st.id || i.toStationId === st.id),
     );
+    const activeMission = frame.activeMissions?.find(
+      (m) =>
+        m.stationId === st.id &&
+        (m.status === 'ACTIVE' || m.status === 'MANUAL_TRACKING'),
+    );
+    const crowd = frame.stationCrowds?.[st.id];
+    const crowdPct = Math.round(crowd?.crowdPct ?? 0);
+    const isRestricted = Boolean(crowd?.entryRestricted || crowd?.level === 'RESTRICTED');
+    const crowdLabel = isRestricted
+      ? '入場規制中'
+      : crowd?.level === 'CRITICAL' || crowdPct >= 80
+        ? '危険'
+        : crowd?.level === 'BUSY' || crowdPct >= 55
+          ? '混雑'
+          : '正常';
+    const crowdTone: 'normal' | 'warn' | 'danger' | 'ok' =
+      isRestricted || crowd?.level === 'CRITICAL' || crowdPct >= 80
+        ? 'danger'
+        : crowd?.level === 'BUSY' || crowdPct >= 55
+          ? 'warn'
+          : 'ok';
+
     const stoppedCount = frame.trains.filter(
       (t) =>
         t.state !== 'FINISHED' &&
@@ -212,31 +236,47 @@ function buildTooltipDescriptor(
         t.currentStationId === st.id,
     ).length;
 
+    const rows: TooltipDescriptor['rows'] = [
+      {
+        label: '所属路線',
+        value:
+          lineIds.length > 0
+            ? lineIds.map((l) => st.numbers[l] ?? l).join(' / ')
+            : 'JO / JS 平面交差',
+      },
+      {
+        label: '停車・在線',
+        value: `${stoppedCount}本`,
+      },
+    ];
+
+    if (!st.isJunction || (crowd && crowdPct > 0)) {
+      rows.push({
+        label: 'ホーム混雑度',
+        value: `${crowdPct}%（${crowdLabel}）`,
+        tone: crowdTone,
+      });
+    }
+
+    rows.push({
+      label: '駅抑止',
+      value: isHeld ? '抑止発令中' : '解除',
+      tone: isHeld ? 'danger' : 'ok',
+    });
+
     return {
       kind: 'STATION',
       lineColor: primaryColor,
       badge: st.isJunction ? '信号場' : st.ward,
       title: st.nameJa,
       subtitle: st.nameEn + (st.isMajorHub ? ' · 主要連動拠点' : ''),
-      rows: [
-        {
-          label: '所属路線',
-          value:
-            lineIds.length > 0
-              ? lineIds.map((l) => st.numbers[l] ?? l).join(' / ')
-              : 'JO / JS 平面交差',
-        },
-        {
-          label: '停車・在線',
-          value: `${stoppedCount}本`,
-        },
-        {
-          label: '駅抑止',
-          value: isHeld ? '抑止発令中' : '解除',
-          tone: isHeld ? 'danger' : 'ok',
-        },
-      ],
+      rows,
       warning: inc ? inc.title : undefined,
+      missionWarning: activeMission ? activeMission.title : undefined,
+      missionStatus:
+        activeMission?.status === 'ACTIVE' || activeMission?.status === 'MANUAL_TRACKING'
+          ? activeMission.status
+          : undefined,
     };
   }
 
@@ -380,8 +420,8 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
     if (!el) return;
     const vw = viewportRef.current.w;
     const vh = viewportRef.current.h;
-    const estW = 248;
-    const estH = 148;
+    const estW = 266;
+    const estH = 196;
     const left = sx + 16 + estW > vw - 8 ? Math.max(8, sx - estW - 14) : sx + 16;
     const top = sy + 14 + estH > vh - 8 ? Math.max(8, vh - estH - 8) : sy + 14;
     el.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0)`;
@@ -1080,6 +1120,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
               flexWrap: 'wrap',
               alignItems: 'center',
               gap: 10,
+              maxWidth: 'calc(100% - 20px)',
               padding: '5px 10px',
               borderRadius: 5,
               backgroundColor: 'rgba(11, 16, 22, 0.88)',
@@ -1108,6 +1149,62 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                 </span>
               ))}
             </span>
+            <span className="atos-map-legend-group" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <span style={{ color: '#CBD5E1', fontWeight: 700 }}>混雑度</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 4,
+                    borderRadius: 1,
+                    backgroundColor: '#10B981',
+                    display: 'inline-block',
+                  }}
+                />
+                <span style={{ fontSize: 9.5 }}>正常</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 4,
+                    borderRadius: 1,
+                    backgroundColor: '#F59E0B',
+                    display: 'inline-block',
+                  }}
+                />
+                <span style={{ fontSize: 9.5 }}>混雑</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                <span
+                  style={{
+                    width: 8,
+                    height: 4,
+                    borderRadius: 1,
+                    backgroundColor: '#EF4444',
+                    display: 'inline-block',
+                  }}
+                />
+                <span style={{ fontSize: 9.5 }}>危険</span>
+              </span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                <span
+                  style={{
+                    padding: '0 3px',
+                    borderRadius: 2,
+                    border: '1px solid #EF4444',
+                    backgroundColor: 'rgba(127, 29, 29, 0.85)',
+                    color: '#FECACA',
+                    fontSize: 8.5,
+                    lineHeight: '12px',
+                    fontWeight: 700,
+                    display: 'inline-block',
+                  }}
+                >
+                  規制
+                </span>
+              </span>
+            </span>
             <span className="atos-map-legend-item" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <span style={{ width: 8, height: 8, borderRadius: '50%', border: '2px solid #F59E0B', display: 'inline-block' }} />
               抑止
@@ -1122,7 +1219,11 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             </span>
             <span className="atos-map-legend-item" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <span style={{ width: 10, height: 10, borderRadius: '50%', border: '1.5px dashed #F59E0B', display: 'inline-block' }} />
-              強風
+              強風/要請
+            </span>
+            <span className="atos-map-legend-item" style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <span style={{ width: 10, height: 10, borderRadius: '50%', border: '1.5px dashed #38BDF8', display: 'inline-block' }} />
+              追跡
             </span>
           </div>
         )}
@@ -1135,7 +1236,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             position: 'absolute',
             top: 0,
             left: 0,
-            width: 244,
+            width: 262,
             padding: '8px 10px',
             borderRadius: 6,
             backgroundColor: 'rgba(13, 19, 27, 0.96)',
@@ -1227,6 +1328,26 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
                   </div>
                 ))}
               </div>
+              {tooltip.missionWarning && (
+                <div
+                  className="atos-map-tooltip-warning atos-map-tooltip-mission"
+                  style={{
+                    marginTop: 6,
+                    padding: '3px 6px',
+                    borderRadius: 3,
+                    backgroundColor:
+                      tooltip.missionStatus === 'MANUAL_TRACKING'
+                        ? 'rgba(8, 47, 73, 0.65)'
+                        : 'rgba(69, 26, 3, 0.65)',
+                    border: `1px solid ${tooltip.missionStatus === 'MANUAL_TRACKING' ? '#38BDF8' : '#F59E0B'}`,
+                    color: tooltip.missionStatus === 'MANUAL_TRACKING' ? '#BAE6FD' : '#FDE68A',
+                    fontSize: 10,
+                    fontWeight: 700,
+                  }}
+                >
+                  {tooltip.missionStatus === 'MANUAL_TRACKING' ? '追跡' : '要請'}: {tooltip.missionWarning}
+                </div>
+              )}
               {tooltip.warning && (
                 <div
                   className="atos-map-tooltip-warning"

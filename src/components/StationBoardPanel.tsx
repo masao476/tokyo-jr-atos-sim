@@ -11,6 +11,7 @@ import React, { useMemo } from 'react';
 import type {
   DepartureStatus,
   LineId,
+  StationCrowdState,
   StationDepartureEntry,
   TrainType,
 } from '../sim/types';
@@ -23,6 +24,7 @@ export interface StationBoardPanelProps {
   timestampStr: string;
   onSelectTrain?: (trainId: string) => void;
   onOpenInterlocking?: (stationId: string) => void;
+  stationCrowd?: StationCrowdState | null;
 }
 
 const BOARD_STYLES = `
@@ -30,14 +32,27 @@ const BOARD_STYLES = `
   0%, 49% { opacity: 1; }
   50%, 100% { opacity: 0.25; }
 }
+@keyframes atos-board-crowd-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
 .atos-board-status--approaching {
   animation: atos-board-blink 1.15s steps(1, end) infinite;
 }
 .atos-board-status--held {
   animation: atos-board-blink 0.9s steps(1, end) infinite;
 }
+.atos-board-crowd-fill--critical,
+.atos-board-restriction-dot {
+  animation: atos-board-crowd-pulse 1.05s ease-in-out infinite;
+}
 .atos-board-row:hover {
   background-color: #111923 !important;
+}
+.atos-board-delay,
+.atos-board-status {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 .atos-board-open-il:hover {
   background-color: #1B2A3B !important;
@@ -146,6 +161,64 @@ function getLineColor(lineId: LineId): string {
   return LINES[lineId]?.color ?? '#64748B';
 }
 
+type CrowdTone = 'normal' | 'busy' | 'critical';
+
+interface CrowdVisualMeta {
+  pct: number;
+  barPct: number;
+  waitingStr: string;
+  peakPct: number;
+  tone: CrowdTone;
+  fillColor: string;
+  textColor: string;
+  bgColor: string;
+  borderColor: string;
+  tooltip: string;
+}
+
+function getCrowdVisualMeta(crowd: StationCrowdState): CrowdVisualMeta {
+  const pct = Math.max(0, Math.round(crowd.crowdPct));
+  const barPct = Math.min(100, pct);
+  const waitingCount = Math.max(0, Math.round(crowd.waitingPassengers));
+  const waitingStr = waitingCount.toLocaleString('ja-JP');
+  const capacityStr = Math.max(0, Math.round(crowd.capacity)).toLocaleString('ja-JP');
+  const peakPct = Math.max(0, Math.round(crowd.peakCrowdPct));
+  const isCritical =
+    crowd.entryRestricted ||
+    crowd.level === 'CRITICAL' ||
+    crowd.level === 'RESTRICTED' ||
+    pct >= 80;
+  const isBusy = !isCritical && pct >= 55;
+
+  const tone: CrowdTone = isCritical ? 'critical' : isBusy ? 'busy' : 'normal';
+  const fillColor = isCritical ? '#EF4444' : isBusy ? '#F59E0B' : '#10B981';
+  const textColor = isCritical ? '#FCA5A5' : isBusy ? '#FCD34D' : '#6EE7B7';
+  const bgColor = isCritical ? '#230D10' : isBusy ? '#1E1608' : '#0A1A14';
+  const borderColor = isCritical ? '#991B1B' : isBusy ? '#92400E' : '#065F46';
+
+  const tooltip = [
+    `ホーム混雑 ${pct}%`,
+    `滞留 約${waitingStr}人 / 定員 ${capacityStr}人`,
+    `ピーク ${peakPct}%`,
+    crowd.entryRestricted ? '入場規制中' : '',
+  ]
+    .filter(Boolean)
+    .join(' | ');
+
+  return {
+    pct,
+    barPct,
+    waitingStr,
+    peakPct,
+    tone,
+    fillColor,
+    textColor,
+    bgColor,
+    borderColor,
+    tooltip,
+  };
+}
+
 interface PlatformGroup {
   platformLabel: string;
   entries: StationDepartureEntry[];
@@ -157,9 +230,12 @@ export function StationBoardPanel({
   timestampStr,
   onSelectTrain,
   onOpenInterlocking,
+  stationCrowd = null,
 }: StationBoardPanelProps): React.ReactElement {
   const station = STATIONS[stationId];
   const isJunction = Boolean(station?.isJunction || stationId === 'hebikubo-jn');
+  const crowdMeta = !isJunction && stationCrowd ? getCrowdVisualMeta(stationCrowd) : null;
+  const isEntryRestricted = Boolean(!isJunction && stationCrowd?.entryRestricted);
 
   const platformGroups = useMemo<PlatformGroup[]>(() => {
     const map = new Map<string, StationDepartureEntry[]>();
@@ -195,7 +271,7 @@ export function StationBoardPanel({
         color: '#E2E8F0',
         border: '1px solid #263140',
         borderRadius: 6,
-        padding: 10,
+        padding: 7,
         boxSizing: 'border-box',
         fontFamily:
           '"JetBrains Mono", "SFMono-Regular", Consolas, "BIZ UDGothic", "Meiryo", monospace',
@@ -213,9 +289,9 @@ export function StationBoardPanel({
           alignItems: 'center',
           justifyContent: 'space-between',
           gap: 8,
-          backgroundColor: '#080C11',
+          backgroundColor: '#0B1016',
           border: '1px solid #1E293B',
-          borderLeft: '4px solid #22C55E',
+          borderLeft: isEntryRestricted ? '4px solid #EF4444' : '4px solid #22C55E',
           borderRadius: 4,
           padding: '7px 10px',
         }}
@@ -283,6 +359,105 @@ export function StationBoardPanel({
             ATOS LED発車標
           </span>
         </div>
+
+        {crowdMeta && (
+          <div
+            className={`atos-board-crowd atos-board-crowd--${crowdMeta.tone}${
+              isEntryRestricted ? ' atos-board-crowd--restricted' : ''
+            }`}
+            title={crowdMeta.tooltip}
+            aria-label={`ホーム混雑 ${crowdMeta.pct}% 滞留 約${crowdMeta.waitingStr}人${
+              isEntryRestricted ? ' 入場規制中' : ''
+            }`}
+            style={{
+              display: 'inline-flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 6,
+              padding: '3px 7px',
+              backgroundColor: crowdMeta.bgColor,
+              border: `1px solid ${crowdMeta.borderColor}`,
+              borderRadius: 3,
+              lineHeight: 1.15,
+              maxWidth: '100%',
+              boxSizing: 'border-box',
+            }}
+          >
+            <span
+              className="atos-board-crowd-label"
+              style={{ fontSize: 9.5, fontWeight: 700, color: '#94A3B8', whiteSpace: 'nowrap' }}
+            >
+              ホーム混雑
+            </span>
+            <span
+              className="atos-board-crowd-bar"
+              aria-hidden="true"
+              style={{
+                position: 'relative',
+                width: 56,
+                height: 6,
+                borderRadius: 2,
+                backgroundColor: '#0F161F',
+                border: '1px solid #243040',
+                overflow: 'hidden',
+                flexShrink: 0,
+              }}
+            >
+              <span
+                className={`atos-board-crowd-fill atos-board-crowd-fill--${crowdMeta.tone}`}
+                style={{
+                  display: 'block',
+                  width: `${crowdMeta.barPct}%`,
+                  height: '100%',
+                  backgroundColor: crowdMeta.fillColor,
+                  transition: 'width 260ms ease, background-color 200ms ease',
+                }}
+              />
+            </span>
+            <span
+              className="atos-board-crowd-pct"
+              style={{
+                fontSize: 10.5,
+                fontWeight: 700,
+                color: crowdMeta.textColor,
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {`混雑 ${crowdMeta.pct}%`}
+            </span>
+            <span
+              className="atos-board-crowd-waiting"
+              style={{
+                fontSize: 9.5,
+                color: '#94A3B8',
+                fontVariantNumeric: 'tabular-nums',
+                whiteSpace: 'nowrap',
+              }}
+            >
+              {`滞留 約${crowdMeta.waitingStr}人`}
+            </span>
+            {isEntryRestricted && (
+              <span
+                className="atos-board-crowd-badge"
+                style={{
+                  display: 'inline-block',
+                  padding: '1px 5px',
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  color: '#FEE2E2',
+                  backgroundColor: '#7F1D1D',
+                  border: '1px solid #EF4444',
+                  borderRadius: 2,
+                  whiteSpace: 'nowrap',
+                  letterSpacing: '0.03em',
+                }}
+              >
+                入場規制中
+              </span>
+            )}
+          </div>
+        )}
 
         <div
           className="atos-board-header-right"
@@ -379,8 +554,8 @@ export function StationBoardPanel({
           className="atos-board-groups"
           style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
-            gap: 8,
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 260px), 1fr))',
+            gap: 6,
           }}
         >
           {platformGroups.map((group) => {
@@ -414,6 +589,7 @@ export function StationBoardPanel({
                 style={{
                   display: 'flex',
                   flexDirection: 'column',
+                  minWidth: 0,
                   backgroundColor: '#050709',
                   border: '1px solid #263140',
                   borderRadius: 4,
@@ -428,7 +604,8 @@ export function StationBoardPanel({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     gap: 6,
-                    padding: '4px 8px',
+                    minWidth: 0,
+                    padding: '4px 6px',
                     backgroundColor: '#111822',
                     borderBottom: '1px solid #243040',
                     borderLeft: `4px solid ${firstLineColor}`,
@@ -436,11 +613,19 @@ export function StationBoardPanel({
                 >
                   <span
                     className="atos-board-platform-label"
-                    style={{ fontSize: 12, fontWeight: 700, color: '#F1F5F9' }}
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: 700,
+                      color: '#F1F5F9',
+                      minWidth: 0,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
                   >
                     {group.platformLabel}
                   </span>
-                  <span style={{ fontSize: 9.5, color: '#64748B' }}>
+                  <span style={{ fontSize: 9, color: '#64748B', flexShrink: 0, whiteSpace: 'nowrap' }}>
                     種別 / 時刻 / 行先 / 両数 / 遅延
                   </span>
                 </div>
@@ -476,10 +661,12 @@ export function StationBoardPanel({
                         }
                         style={{
                           display: 'grid',
-                          gridTemplateColumns: '4px 44px 48px minmax(72px, 1fr) 36px 58px 48px',
+                          gridTemplateColumns:
+                            '3px 32px minmax(38px, max-content) minmax(0, 1fr) 26px minmax(42px, max-content) minmax(42px, max-content)',
                           alignItems: 'center',
-                          gap: 6,
-                          padding: '6px 8px 6px 4px',
+                          gap: 4,
+                          minWidth: 0,
+                          padding: '5px 5px 5px 3px',
                           backgroundColor: '#050709',
                           borderBottom:
                             idx < group.entries.length - 1 ? '1px solid #161F2A' : 'none',
@@ -491,8 +678,8 @@ export function StationBoardPanel({
                           className="atos-board-line-bar"
                           title={LINES[entry.lineId]?.nameJa ?? entry.lineId}
                           style={{
-                            width: 4,
-                            height: 22,
+                            width: 3,
+                            height: 20,
                             borderRadius: 1,
                             backgroundColor: lineColor,
                             display: 'inline-block',
@@ -505,14 +692,15 @@ export function StationBoardPanel({
                           style={{
                             display: 'inline-block',
                             textAlign: 'center',
-                            padding: '2px 3px',
-                            fontSize: 10.5,
+                            padding: '1px 2px',
+                            fontSize: 9.5,
                             fontWeight: 700,
                             lineHeight: 1.15,
                             backgroundColor: typeStyle.bg,
                             border: `1px solid ${typeStyle.border}`,
                             color: typeStyle.color,
                             borderRadius: 2,
+                            whiteSpace: 'nowrap',
                           }}
                         >
                           {typeStyle.label}
@@ -522,11 +710,12 @@ export function StationBoardPanel({
                         <span
                           className="atos-board-time"
                           style={{
-                            fontSize: 13.5,
+                            fontSize: 12,
                             fontWeight: 700,
                             color: isCancelled ? '#64748B' : '#4ADE80',
                             textDecoration: isCancelled ? 'line-through' : 'none',
-                            letterSpacing: '0.03em',
+                            letterSpacing: '0.01em',
+                            whiteSpace: 'nowrap',
                           }}
                         >
                           {entry.scheduledTimeStr}
@@ -539,13 +728,14 @@ export function StationBoardPanel({
                             display: 'flex',
                             flexDirection: 'column',
                             minWidth: 0,
+                            overflow: 'hidden',
                             lineHeight: 1.15,
                           }}
                         >
                           <span
                             className="atos-board-dest"
                             style={{
-                              fontSize: 13,
+                              fontSize: 12,
                               fontWeight: 700,
                               color: isCancelled ? '#64748B' : '#FB923C',
                               textDecoration: isCancelled ? 'line-through' : 'none',
@@ -556,7 +746,15 @@ export function StationBoardPanel({
                           >
                             {entry.destinationName}
                           </span>
-                          <span style={{ fontSize: 9, color: '#64748B' }}>
+                          <span
+                            style={{
+                              fontSize: 8.5,
+                              color: '#64748B',
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
                             {`${LINES[entry.lineId]?.shortName ?? entry.lineId} ${entry.trainNumber}`}
                           </span>
                         </div>
@@ -565,7 +763,7 @@ export function StationBoardPanel({
                         <span
                           className="atos-board-cars"
                           style={{
-                            fontSize: 10.5,
+                            fontSize: 9.5,
                             fontWeight: 600,
                             color: '#CBD5E1',
                             textAlign: 'right',
@@ -579,12 +777,13 @@ export function StationBoardPanel({
                         <span
                           className={`atos-board-delay${isDelayed ? ' atos-board-delay--late' : ''}`}
                           style={{
-                            fontSize: 10,
+                            fontSize: 9.5,
                             fontWeight: 700,
-                            padding: '1px 4px',
+                            padding: '1px 3px',
                             borderRadius: 2,
                             textAlign: 'center',
                             whiteSpace: 'nowrap',
+                            flexShrink: 0,
                             color: isCancelled
                               ? '#FCA5A5'
                               : isSevereDelay
@@ -619,10 +818,11 @@ export function StationBoardPanel({
                         <span
                           className={statusMeta.className}
                           style={{
-                            fontSize: 10,
+                            fontSize: 9.5,
                             fontWeight: 700,
                             color: statusMeta.color,
                             whiteSpace: 'nowrap',
+                            flexShrink: 0,
                             textAlign: 'right',
                           }}
                         >
@@ -673,6 +873,40 @@ export function StationBoardPanel({
               </div>
             );
           })}
+        </div>
+      )}
+
+      {isEntryRestricted && (
+        <div
+          className="atos-board-restriction-notice"
+          role="status"
+          aria-live="polite"
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+            padding: '5px 9px',
+            backgroundColor: '#1E0B0E',
+            border: '1px solid #7F1D1D',
+            borderLeft: '3px solid #EF4444',
+            borderRadius: 3,
+            fontSize: 10.5,
+            fontWeight: 600,
+            color: '#FECACA',
+          }}
+        >
+          <span
+            className="atos-board-restriction-dot"
+            aria-hidden="true"
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              backgroundColor: '#EF4444',
+              flexShrink: 0,
+            }}
+          />
+          <span>現在、ホーム混雑のため入場規制を実施しています</span>
         </div>
       )}
     </section>

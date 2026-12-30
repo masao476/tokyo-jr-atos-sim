@@ -274,3 +274,33 @@
 - **完全オフライン**：外部CDN・Google Fonts・外部画像・外部音声URLを一切含めない。
 - **高フレームレート分離**：Canvas描画は `LiveRenderFrame` を参照し、`SimulationSnapshot` によるReact再レンダー頻度を抑制する。
 - **テスト基盤**：Vitest（Node環境）で `src/__tests__/**/*.test.ts` を実行。
+
+---
+
+## 12. Upgrade v2 仕様追記
+
+### 12.1 指令要請ミッション（`DispatchMission`）
+- 輸送障害・ホーム混雑・平面交差競合・強風規制・遅延回復に応じて、現場（駅長・運転士・気象班など）から制限時間付きの指令要請ミッションが発生する。
+- 種別（`MissionKind`）：`INCIDENT_RESPONSE` / `CROWD_RELIEF` / `JUNCTION_CONFLICT` / `WEATHER_SAFETY` / `DELAY_RECOVERY`。
+- 緊急度（`MissionUrgency`）：`NORMAL` / `HIGH` / `CRITICAL`。
+- 指令員は提示された選択肢（`MissionChoice`：指令コマンド束を即座に実行し、スコア・信頼度・混雑緩和効果を反映）を選ぶか、手動対応モード（`isManualMode` + `manualMatchCommands`）で自ら該当コマンド（25 km/h 注意運転解除 `caution25` を含む）を実行して解決する。
+- 状態遷移：`ACTIVE` / `MANUAL_TRACKING` → `RESOLVED`（期限内達成）または `EXPIRED`（期限切れ）。発生・達成・失効時は専用サウンド（`MISSION_ALERT` / `MISSION_CLEAR` / `MISSION_FAIL`）およびマップ上スコアポップアップ（`ScorePopupEvent`）でフィードバックする。
+- 画面上には状況に応じた次手ガイド（`assistantAdvice`）を表示する。
+
+### 12.2 駅ホーム混雑ゲージ（`StationCrowdState`）
+- 各駅の滞留乗客数（`waitingPassengers`）、収容定員（`capacity`）、混雑率（`crowdPct`）、ピーク混雑率（`peakCrowdPct`）をリアルタイム計算する。
+- 混雑レベル（`CrowdLevel`）：`NORMAL` → `BUSY` → `CRITICAL` → `RESTRICTED`（入場規制発動、`entryRestricted: true`）。
+- 混雑警報時は `CROWD_WARNING` 音を鳴動し、Canvasマップおよび駅UIへ混雑ゲージを即時反映する。列車到着・臨時出区・ミッション対応により混雑が緩和される。
+
+### 12.3 信頼度・スコア・コンボ＆ゲームオーバー
+- 運行KPI（`KpiSnapshot`）に `scorePoints`、`combo`、`maxCombo`、`trustScore`、`missionsResolved`、`missionsExpired`、`crowdedStations`、`entryRestrictedStations` を追加。
+- 迅速なミッション解決・定時運行でスコアとコンボが上昇し、ミッション失効・入場規制・保安違反などで信頼度（`trustScore`）が低下する。
+- 信頼度が下限に達すると `gameOver: true` となり、シナリオ結果（`ScenarioResult`）は `failed: true` として記録される（あわせて `scorePoints`, `maxCombo`, `missionsResolved`, `missionsTotal`, `entryRestrictionCount`, `peakCrowdPct` を保持）。
+
+### 12.4 無線音声読み上げ（Web Speech API）
+- 外部音声URLやクラウドTTSを一切使用せず、ブラウザ標準の Web Speech API を用いたローカル日本語読み上げキュー（`SpeechQueueItem`）を実装する。
+- カテゴリ（`RadioCategory | 'MISSION'`）、優先度（`NORMAL` / `HIGH` / `EMERGENCY`）、話者ロール（`EMERGENCY` / `STATION` / `DRIVER` / `ATOS` / `DISPATCH`）に応じて緊急割込・抑揚・キュー管理を行う。
+
+### 12.5 将来のキャリアモード拡張フック
+- `ScenarioDef` に任意フィールドとして `recommendedSpeed`（推奨進行倍率）、`activeLineIds`（対象有効路線限定）、`careerStage`（キャリア進行ステージ番号）、`scriptedMissions`（シナリオ固有ミッション群）を備え、単一路線から段階的に23区全11路線へ拡大する将来キャリアモードへ後方互換のまま拡張可能とする。
+

@@ -564,13 +564,24 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
         {/* SCENARIO RESULT */}
         {mode === 'SCENARIO_RESULT' && scenarioResult && (
           <div className="atos-modal-body">
-            <div className="atos-result-hero">
-              <div className={`atos-grade-stamp grade-${scenarioResult.grade}`}>
-                {scenarioResult.grade}
+            {scenarioResult.failed && (
+              <div className="atos-result-failed-banner">
+                シフト業務失敗（信頼度 0）
+              </div>
+            )}
+            <div className={`atos-result-hero${scenarioResult.failed ? ' is-failed' : ''}`}>
+              <div
+                className={`atos-grade-stamp ${
+                  scenarioResult.failed ? 'grade-FAIL' : `grade-${scenarioResult.grade}`
+                }`}
+              >
+                {scenarioResult.failed ? '!' : scenarioResult.grade}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                 <div style={{ fontSize: 13.5, fontWeight: 800 }}>
-                  {resultScenario?.title ?? 'シナリオ完了'}
+                  {scenarioResult.failed
+                    ? 'シフト業務失敗 — 信頼度低下により運行終了'
+                    : resultScenario?.title ?? 'シナリオ完了'}
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--atos-text-secondary)', lineHeight: 1.5 }}>
                   {scenarioResult.summaryText}
@@ -580,7 +591,25 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
 
             <div className="atos-result-kpis">
               <div className="atos-result-kpi">
-                <span>総合スコア</span>
+                <span>指令スコア</span>
+                <span style={{ color: 'var(--atos-info-soft)' }}>
+                  {scenarioResult.scorePoints.toLocaleString('ja-JP')}
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>最大コンボ</span>
+                <span style={{ color: scenarioResult.maxCombo >= 2 ? 'var(--atos-warn-soft)' : undefined }}>
+                  ×{scenarioResult.maxCombo}
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>要請対応</span>
+                <span>
+                  {scenarioResult.missionsResolved} / {scenarioResult.missionsTotal}
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>総合評価点</span>
                 <span>{scenarioResult.score}</span>
               </div>
               <div className="atos-result-kpi">
@@ -590,6 +619,34 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               <div className="atos-result-kpi">
                 <span>平均遅延</span>
                 <span>{scenarioResult.avgDelayMin.toFixed(1)}分</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>最大ホーム混雑度</span>
+                <span
+                  style={{
+                    color:
+                      scenarioResult.peakCrowdPct >= 90
+                        ? 'var(--atos-danger-soft)'
+                        : scenarioResult.peakCrowdPct >= 65
+                          ? 'var(--atos-warn-soft)'
+                          : 'var(--atos-ok-soft)',
+                  }}
+                >
+                  {Math.round(scenarioResult.peakCrowdPct)}%
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>入場規制回数</span>
+                <span
+                  style={{
+                    color:
+                      scenarioResult.entryRestrictionCount > 0
+                        ? 'var(--atos-danger-soft)'
+                        : 'var(--atos-ok-soft)',
+                  }}
+                >
+                  {scenarioResult.entryRestrictionCount}回
+                </span>
               </div>
               <div className="atos-result-kpi">
                 <span>完了列車</span>
@@ -608,10 +665,6 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               <div className="atos-result-kpi">
                 <span>解決障害</span>
                 <span>{scenarioResult.incidentsResolved}件</span>
-              </div>
-              <div className="atos-result-kpi">
-                <span>評価</span>
-                <span>{scenarioResult.grade} ランク</span>
               </div>
             </div>
 

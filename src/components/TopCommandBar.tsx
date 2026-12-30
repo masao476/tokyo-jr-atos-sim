@@ -1,7 +1,8 @@
 /**
  * TOKYO ATOS-23 — Top Command Bar (src/components/TopCommandBar.tsx)
  * Sleek ~54px JR East control-room header bar with digital clock, playback speeds,
- * weather chip, KPI readouts, audio popover, modal triggers, and conditional alert ticker.
+ * weather chip, score/combo/trust/crowd KPI readouts, audio & voice popover,
+ * modal triggers, and conditional clickable alert ticker.
  */
 
 import React, { useEffect, useRef, useState } from 'react';
@@ -18,6 +19,13 @@ import type {
 
 export const SPEED_STEPS = [0.5, 1, 2, 5, 10, 20] as const;
 
+export interface VoiceSettingsView {
+  enabled: boolean;
+  volume: number;
+  rate: number;
+  supported: boolean;
+}
+
 export interface TopCommandBarProps {
   mode: 'SCENARIO' | 'FREE';
   scenario: ScenarioDef | null;
@@ -29,12 +37,17 @@ export interface TopCommandBarProps {
   activeAlertText: string | null;
   incidents: IncidentState[];
   soundSettings: SoundSettings;
+  voiceSettings?: VoiceSettingsView;
   onTogglePause: () => void;
   onSetSpeed: (mult: number) => void;
   onSetLighting: (override: LightingOverride) => void;
   onToggleMute: () => void;
   onSetVolume: (volume: number) => void;
   onToggleSoundCategory: (category: SoundCategory, enabled: boolean) => void;
+  onToggleVoiceEnabled?: (enabled: boolean) => void;
+  onSetVoiceRate?: (rate: number) => void;
+  onTestVoice?: () => void;
+  onFocusCrowdedStation?: () => void;
   onOpenScenarioModal: () => void;
   onOpenManualIncident: () => void;
   onOpenTutorial: () => void;
@@ -74,12 +87,17 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   activeAlertText,
   incidents,
   soundSettings,
+  voiceSettings,
   onTogglePause,
   onSetSpeed,
   onSetLighting,
   onToggleMute,
   onSetVolume,
   onToggleSoundCategory,
+  onToggleVoiceEnabled,
+  onSetVoiceRate,
+  onTestVoice,
+  onFocusCrowdedStation,
   onOpenScenarioModal,
   onOpenManualIncident,
   onOpenTutorial,
@@ -123,9 +141,9 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         : '';
 
   const lampClass =
-    topIncident?.severity === 'CRITICAL' || kpi.faultedTrains > 0
+    topIncident?.severity === 'CRITICAL' || kpi.faultedTrains > 0 || kpi.entryRestrictedStations > 0
       ? 'is-danger'
-      : activeIncidents.length > 0 || kpi.delayedTrains >= 8
+      : activeIncidents.length > 0 || kpi.delayedTrains >= 8 || kpi.crowdedStations > 0
         ? 'is-warn'
         : '';
 
@@ -133,8 +151,18 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
     kpi.onTimeRatePct >= 85 ? 'is-ok' : kpi.onTimeRatePct >= 65 ? 'is-warn' : 'is-danger';
   const delayTone =
     kpi.avgDelayMin < 2.0 ? 'is-ok' : kpi.avgDelayMin < 5.0 ? 'is-warn' : 'is-danger';
-  const relTone =
-    kpi.reliabilityScore >= 80 ? 'is-ok' : kpi.reliabilityScore >= 60 ? 'is-warn' : 'is-danger';
+
+  const trustValue = Math.max(0, Math.min(100, Math.round(kpi.trustScore)));
+  const trustColor = trustValue >= 60 ? '#10B981' : trustValue >= 30 ? '#F59E0B' : '#EF4444';
+  const trustTone = trustValue >= 60 ? 'is-ok' : trustValue >= 30 ? 'is-warn' : 'is-danger';
+
+  const crowdedTotal = kpi.crowdedStations + kpi.entryRestrictedStations;
+  const crowdChipTone =
+    kpi.entryRestrictedStations > 0
+      ? 'is-danger'
+      : kpi.crowdedStations > 0
+        ? 'is-warn'
+        : '';
 
   const scenarioShortTitle = scenario
     ? scenario.title.replace(/^【[^】]+】/, '')
@@ -159,9 +187,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             <span className={`atos-scenario-diff ${mode === 'FREE' ? 'is-free' : ''}`}>
               {mode === 'SCENARIO' ? scenario?.difficulty ?? '業務' : 'フリー'}
             </span>
-            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {scenarioShortTitle}
-            </span>
+            <span className="atos-scenario-title-clip">{scenarioShortTitle}</span>
           </button>
         </div>
 
@@ -188,7 +214,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             ))}
           </div>
 
-          <div className="atos-topbar-divider" />
+          <div className="atos-topbar-divider atos-hide-narrow" />
 
           <div className="atos-seg-group" role="group" aria-label="再生速度制御">
             <button
@@ -197,7 +223,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
               onClick={onTogglePause}
               title="一時停止 / 再開 (Space)"
             >
-              {paused ? '▶ 再開' : '❚❚ 停止'}
+              <span className="atos-play-label-full">{paused ? '▶ 再開' : '❚❚ 停止'}</span>
+              <span className="atos-play-label-short">{paused ? '▶' : '❚❚'}</span>
             </button>
             {SPEED_STEPS.map((spd, idx) => (
               <button
@@ -232,15 +259,15 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             <strong style={{ fontFamily: 'var(--atos-font-sans)' }}>
               {WEATHER_LABELS[weather.condition]}
             </strong>
-            <span>{Math.round(weather.windSpeedMs * 10) / 10}m/s</span>
-            <span>{Math.round(weather.precipitationMmH)}mm/h</span>
+            <span>{Math.round(weather.windSpeedMs)}m/s</span>
+            <span className="atos-hide-narrow">{Math.round(weather.precipitationMmH)}mm/h</span>
           </div>
 
           <div className="atos-kpi-strip">
             <div className="atos-kpi-item" title="定時運行率（遅延2分未満）">
               <span className="atos-kpi-label">定時率</span>
               <span className={`atos-kpi-value ${onTimeTone}`}>
-                {kpi.onTimeRatePct.toFixed(1)}%
+                {kpi.onTimeRatePct.toFixed(0)}%
               </span>
             </div>
             <div className="atos-kpi-item" title="全列車平均遅延">
@@ -249,15 +276,41 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                 {kpi.avgDelayMin.toFixed(1)}分
               </span>
             </div>
-            <div className="atos-kpi-item" title="現在稼働中の編成数">
-              <span className="atos-kpi-label">運行本数</span>
+            <div className="atos-kpi-item atos-hide-compact-kpi" title="現在稼働中の編成数">
+              <span className="atos-kpi-label">本数</span>
               <span className="atos-kpi-value">{kpi.activeTrains}</span>
             </div>
-            <div className="atos-kpi-item" title="総合信頼度スコア">
-              <span className="atos-kpi-label">信頼度</span>
-              <span className={`atos-kpi-value ${relTone}`}>{kpi.reliabilityScore}</span>
+            <div className="atos-kpi-item atos-kpi-score" title={`指令スコア / 最大コンボ ×${kpi.maxCombo}`}>
+              <span className="atos-kpi-label">スコア</span>
+              <span className="atos-kpi-value atos-score-combo-line">
+                <span>{kpi.scorePoints.toLocaleString('ja-JP')}</span>
+                {kpi.combo >= 2 && (
+                  <span className="atos-combo-badge tabular">x{kpi.combo}</span>
+                )}
+              </span>
+            </div>
+            <div className="atos-kpi-item atos-kpi-trust" title="信頼度（0でシフト失敗）">
+              <span className="atos-kpi-label">
+                信頼度 <strong className={`tabular ${trustTone}`}>{trustValue}</strong>
+              </span>
+              <span className="atos-trust-track" aria-hidden="true">
+                <span
+                  className="atos-trust-fill"
+                  style={{ width: `${trustValue}%`, backgroundColor: trustColor }}
+                />
+              </span>
             </div>
           </div>
+
+          <button
+            type="button"
+            className={`atos-crowd-chip tabular ${crowdChipTone}`}
+            onClick={() => onFocusCrowdedStation?.()}
+            title={`混雑駅 ${kpi.crowdedStations} / 入場規制 ${kpi.entryRestrictedStations}（クリックで最混雑駅へ移動）`}
+          >
+            <span>混雑駅</span>
+            <strong>{crowdedTotal}</strong>
+          </button>
         </div>
 
         {/* Right Actions */}
@@ -276,7 +329,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                 type="button"
                 className={`atos-seg-btn ${soundOpen ? 'is-active' : ''}`}
                 onClick={() => setSoundOpen((prev) => !prev)}
-                title="音量・音響カテゴリ設定"
+                title="音量・音響・無線読み上げ設定"
                 aria-expanded={soundOpen}
               >
                 ▾
@@ -284,7 +337,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             </div>
 
             {soundOpen && (
-              <div className="atos-sound-popover" role="dialog" aria-label="音響設定">
+              <div className="atos-sound-popover" role="dialog" aria-label="音響・無線読み上げ設定">
                 <div className="atos-sound-row">
                   <span style={{ fontWeight: 700 }}>主音量</span>
                   <span className="tabular">{Math.round(soundSettings.volume * 100)}%</span>
@@ -298,7 +351,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                   onChange={(e) => onSetVolume(Number(e.target.value) / 100)}
                   aria-label="主音量"
                 />
-                <div style={{ borderTop: '1px solid var(--atos-border)', paddingTop: 6, display: 'flex', flexDirection: 'column', gap: 5 }}>
+
+                <div className="atos-sound-section">
                   {(
                     [
                       ['alarms', '警報・防護無線'],
@@ -316,6 +370,50 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                     </label>
                   ))}
                 </div>
+
+                {voiceSettings && (
+                  <div className="atos-sound-section">
+                    <label className="atos-sound-row" style={{ cursor: voiceSettings.supported ? 'pointer' : 'default' }}>
+                      <span style={{ fontWeight: 700 }}>無線音声読み上げ</span>
+                      <input
+                        type="checkbox"
+                        checked={voiceSettings.enabled}
+                        disabled={!voiceSettings.supported}
+                        onChange={(e) => onToggleVoiceEnabled?.(e.target.checked)}
+                      />
+                    </label>
+
+                    {!voiceSettings.supported ? (
+                      <div className="atos-voice-unsupported">
+                        非対応ブラウザ（Web Speech API利用不可）
+                      </div>
+                    ) : (
+                      <>
+                        <div className="atos-sound-row">
+                          <span>読み上げ速度</span>
+                          <span className="tabular">{voiceSettings.rate.toFixed(1)}x</span>
+                        </div>
+                        <input
+                          type="range"
+                          className="atos-sound-slider"
+                          min={0.8}
+                          max={1.4}
+                          step={0.1}
+                          value={voiceSettings.rate}
+                          onChange={(e) => onSetVoiceRate?.(Number(e.target.value))}
+                          aria-label="読み上げ速度"
+                        />
+                        <button
+                          type="button"
+                          className="atos-btn atos-btn--xs atos-btn--active"
+                          onClick={() => onTestVoice?.()}
+                        >
+                          音声テスト
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -326,7 +424,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onOpenManualIncident}
             title="手動で輸送障害・気象変更を投入"
           >
-            障害投入
+            <span className="atos-btn-label-full">障害投入</span>
+            <span className="atos-btn-label-short">障害</span>
           </button>
 
           <button
@@ -335,7 +434,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onOpenScenarioModal}
             title="承認済みシナリオ・フリーモード切替"
           >
-            シナリオ切替
+            <span className="atos-btn-label-full">シナリオ切替</span>
+            <span className="atos-btn-label-short">切替</span>
           </button>
 
           <button
@@ -344,7 +444,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onOpenTutorial}
             title="操作ガイド・キーボードショートカット (?)"
           >
-            ガイド ?
+            ?
           </button>
         </div>
       </header>

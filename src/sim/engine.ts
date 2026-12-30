@@ -36,8 +36,10 @@ import type {
   ScenarioGrade,
   ScenarioResult,
   ScheduledTrain,
+  ScorePopupEvent,
   SectionKeyEntry,
   SimulationSnapshot,
+  SpeechQueueItem,
   StationDepartureEntry,
   ThroughServiceKey,
   TimePeriod,
@@ -53,12 +55,14 @@ import { getScenarioById, SCENARIOS } from './data/scenarios';
 import { STATIONS } from './data/stations';
 import { buildTrackNetwork, getSegmentBlocks } from './data/tracks';
 import { generateTimetable } from './data/timetables';
+import { CrowdManager, CROWD_THRESHOLDS } from './crowding';
 import {
   DEFAULT_THROUGH_SERVICES,
   executeDispatchCommand,
 } from './dispatch';
 import { IncidentManager } from './incidents';
 import { releaseAllRoutesForTrain, selectBestPlatformForTrain } from './interlocking';
+import { MissionManager, type MissionResolveResult } from './missions';
 import {
   occupyBlockExclusive,
   recomputeTrainCoordinates,
@@ -78,6 +82,9 @@ const MAX_REAL_DELTA_SEC = 0.25;
 const MAX_SUBSTEPS_PER_TICK = 40;
 const MAX_RADIO_LOGS = 250;
 const MAX_AUDIO_QUEUE = 32;
+const MAX_SPEECH_QUEUE = 6;
+const MAX_SCORE_POPUPS = 24;
+const DEFAULT_POPUP_DURATION_REAL_SEC = 3.2;
 const ON_TIME_THRESHOLD_SEC = 120;
 const DELAYED_KPI_THRESHOLD_SEC = 60;
 const FREE_MODE_HORIZON_SEC = 14400; // 4 hours of rolling timetable
@@ -293,8 +300,14 @@ export class AtosSimulationEngine {
   private stationHeld: Record<string, boolean> = {};
   private throughServices: Record<ThroughServiceKey, boolean> = { ...DEFAULT_THROUGH_SERVICES };
   private incidentManager: IncidentManager;
+  private crowdManager = new CrowdManager();
+  private missionManager = new MissionManager();
   private radioLogs: RadioLogEntry[] = [];
   private audioQueue: AudioEvent[] = [];
+  private speechQueue: SpeechQueueItem[] = [];
+  private scorePopups: ScorePopupEvent[] = [];
+  private popupRemainingRealSec = new Map<string, number>();
+  private prevActiveIncidentIds = new Set<string>();
 
   private mode: 'SCENARIO' | 'FREE' = 'SCENARIO';
   private period: TimePeriod = 'MORNING_RUSH';
@@ -312,9 +325,17 @@ export class AtosSimulationEngine {
   private cancelledTrains = 0;
   private safetyViolations = 0;
 
+  private scorePoints = 0;
+  private combo = 0;
+  private maxCombo = 0;
+  private trustScore = 85;
+  private gameOver = false;
+
   private logSeq = 1;
   private extraSeq = 1;
   private turnbackSeq = 1;
+  private speechSeq = 1;
+  private popupSeq = 1;
   private freeModeEndSec = 0;
 
   constructor() {
@@ -334,16 +355,17 @@ export class AtosSimulationEngine {
   }
 
   // --------------------------------------------------------------------------
-  // Logging & Audio Queue Helpers
+  // Logging, Audio, Speech & Popup Queue Helpers
   // --------------------------------------------------------------------------
 
-  private addLog = (
+  private appendLog(
     category: RadioCategory,
     lineId: LineId | null,
     stationId: string | null,
     trainNumber: string | null,
     text: string,
-  ): void => {
+    speak: boolean,
+  ): void {
     const entry: RadioLogEntry = {
       id: `log-${this.logSeq}`,
       simTimeSec: this.simTimeSec,
@@ -359,6 +381,35 @@ export class AtosSimulationEngine {
     if (this.radioLogs.length > MAX_RADIO_LOGS) {
       this.radioLogs.splice(0, this.radioLogs.length - MAX_RADIO_LOGS);
     }
+
+    if (speak && category !== 'DISPATCH') {
+      const priority: SpeechQueueItem['priority'] =
+        category === 'EMERGENCY' ? 'EMERGENCY' : category === 'WEATHER' ? 'HIGH' : 'NORMAL';
+      const speakerRole: SpeechQueueItem['speakerRole'] =
+        category === 'EMERGENCY'
+          ? 'EMERGENCY'
+          : category === 'STATION'
+            ? 'STATION'
+            : category === 'DRIVER'
+              ? 'DRIVER'
+              : 'ATOS';
+      this.pushSpeech({
+        category,
+        priority,
+        speakerRole,
+        text,
+      });
+    }
+  }
+
+  private addLog = (
+    category: RadioCategory,
+    lineId: LineId | null,
+    stationId: string | null,
+    trainNumber: string | null,
+    text: string,
+  ): void => {
+    this.appendLog(category, lineId, stationId, trainNumber, text, true);
   };
 
   private emitAudio = (cue: AudioEvent): void => {
@@ -368,13 +419,75 @@ export class AtosSimulationEngine {
     }
   };
 
+  private pushSpeech(
+    item: Omit<SpeechQueueItem, 'id' | 'simTimeSec'> & { id?: string; simTimeSec?: number },
+  ): void {
+    const entry: SpeechQueueItem = {
+      id: item.id ?? `speech-eng-${this.speechSeq++}`,
+      category: item.category,
+      priority: item.priority,
+      speakerRole: item.speakerRole,
+      text: item.text,
+      simTimeSec: item.simTimeSec ?? this.simTimeSec,
+    };
+    this.speechQueue.push(entry);
+    if (this.speechQueue.length > MAX_SPEECH_QUEUE) {
+      this.speechQueue.splice(0, this.speechQueue.length - MAX_SPEECH_QUEUE);
+    }
+  }
+
+  private pushPopup(
+    popup: Omit<ScorePopupEvent, 'id' | 'createdAtSimSec'> & { id?: string; createdAtSimSec?: number },
+  ): void {
+    const entry: ScorePopupEvent = {
+      id: popup.id ?? `popup-eng-${this.popupSeq++}`,
+      x: popup.x,
+      y: popup.y,
+      text: popup.text,
+      tone: popup.tone,
+      createdAtSimSec: popup.createdAtSimSec ?? this.simTimeSec,
+      durationRealSec: Math.max(0.5, popup.durationRealSec || DEFAULT_POPUP_DURATION_REAL_SEC),
+    };
+    this.scorePopups.push(entry);
+    this.popupRemainingRealSec.set(entry.id, entry.durationRealSec);
+    while (this.scorePopups.length > MAX_SCORE_POPUPS) {
+      const dropped = this.scorePopups.shift();
+      if (dropped) {
+        this.popupRemainingRealSec.delete(dropped.id);
+      }
+    }
+  }
+
+  private applyMissionOutcome(
+    res: MissionResolveResult,
+    lineId: LineId | null,
+    stationId: string | null,
+  ): void {
+    for (const relief of res.crowdReliefs) {
+      this.crowdManager.applyCrowdRelief(relief.stationId, relief.pct);
+    }
+    this.scorePoints += res.scoreDelta;
+    this.trustScore = Math.max(0, Math.min(100, this.trustScore + res.trustDelta));
+    this.combo = res.comboAfter;
+    this.maxCombo = Math.max(this.maxCombo, this.combo);
+
+    for (const p of res.popups) {
+      this.pushPopup(p);
+    }
+    this.emitAudio(res.audioCue);
+    if (res.speechItem) {
+      this.pushSpeech(res.speechItem);
+    }
+    this.appendLog('DISPATCH', lineId, stationId, null, res.message, false);
+  }
+
   private rebuildTrainsCache(): void {
     this.trainsListCache = Object.values(this.trainsById).filter(
       (t) => t.state !== 'FINISHED' && t.state !== 'CANCELLED',
     );
   }
 
-  private resetCommonState(startTimeSec: number, period: TimePeriod): void {
+  private resetCommonState(startTimeSec: number, period: TimePeriod, isScenario: boolean): void {
     this.network = buildTrackNetwork();
     this.trainsById = {};
     this.trainsListCache = [];
@@ -384,6 +497,10 @@ export class AtosSimulationEngine {
     this.throughServices = { ...DEFAULT_THROUGH_SERVICES };
     this.radioLogs = [];
     this.audioQueue = [];
+    this.speechQueue = [];
+    this.scorePopups = [];
+    this.popupRemainingRealSec.clear();
+    this.prevActiveIncidentIds.clear();
     this.simTimeSec = startTimeSec;
     this.period = period;
     this.paused = false;
@@ -394,9 +511,16 @@ export class AtosSimulationEngine {
     this.completedDelaySumSec = 0;
     this.cancelledTrains = 0;
     this.safetyViolations = 0;
+    this.scorePoints = 0;
+    this.combo = 0;
+    this.maxCombo = 0;
+    this.trustScore = isScenario ? 85 : 100;
+    this.gameOver = false;
     this.logSeq = 1;
     this.extraSeq = 1;
     this.turnbackSeq = 1;
+    this.speechSeq = 1;
+    this.popupSeq = 1;
   }
 
   // --------------------------------------------------------------------------
@@ -409,8 +533,11 @@ export class AtosSimulationEngine {
 
     this.mode = 'SCENARIO';
     this.scenario = sc;
-    this.resetCommonState(sc.startTimeSec, sc.period);
+    this.resetCommonState(sc.startTimeSec, sc.period, true);
+    this.speedMultiplier = Math.max(0.5, Math.min(20, sc.recommendedSpeed ?? 1));
     this.incidentManager.initForScenario(sc);
+    this.crowdManager.init(sc.period, sc.startTimeSec);
+    this.missionManager.init(sc, sc.startTimeSec);
 
     const timetable = generateTimetable(sc.period, sc.startTimeSec, sc.durationSec + 900);
     this.scheduledQueue = timetable;
@@ -437,8 +564,10 @@ export class AtosSimulationEngine {
     const startSec = PERIOD_START_SEC[config.period] ?? 28800;
     this.mode = 'FREE';
     this.scenario = null;
-    this.resetCommonState(startSec, config.period);
+    this.resetCommonState(startSec, config.period, false);
     this.incidentManager.initForFreeMode(config, startSec);
+    this.crowdManager.init(config.period, startSec);
+    this.missionManager.init(null, startSec);
 
     if (config.windSpeedMs >= 20 || config.weather === 'HIGH_WIND' || config.weather === 'STORM') {
       this.incidentManager.setWeatherCondition(
@@ -512,6 +641,11 @@ export class AtosSimulationEngine {
       this.simTimeSec,
       { addLog: this.addLog, emitAudio: this.emitAudio },
     );
+    this.prevActiveIncidentIds.add(inc.id);
+    if (inc.stationId) {
+      const spike = inc.severity === 'CRITICAL' ? 22 : inc.severity === 'HIGH' ? 16 : 10;
+      this.crowdManager.applyCrowdSpike(inc.stationId, spike);
+    }
     evaluateAllBlockSignals(
       this.network,
       this.trainsById,
@@ -531,10 +665,10 @@ export class AtosSimulationEngine {
   }
 
   // --------------------------------------------------------------------------
-  // Dispatch Bridge
+  // Dispatch & Mission Resolution Bridge
   // --------------------------------------------------------------------------
 
-  dispatch(cmd: DispatchCommand): DispatchResult {
+  private dispatchInternal(cmd: DispatchCommand): DispatchResult {
     const result = executeDispatchCommand(cmd, {
       network: this.network,
       trainsById: this.trainsById,
@@ -570,6 +704,87 @@ export class AtosSimulationEngine {
       this.incidentManager.getActiveIncidents(),
     );
     return result;
+  }
+
+  dispatch(cmd: DispatchCommand): DispatchResult {
+    const result = this.dispatchInternal(cmd);
+    if (!result.ok) {
+      return result;
+    }
+
+    if (cmd.type === 'HOLD_STATION') {
+      const st = STATIONS[cmd.stationId];
+      if (st) {
+        this.pushPopup({
+          x: st.x,
+          y: st.y - 22,
+          text: '駅抑止設定',
+          tone: 'WARN',
+          durationRealSec: 2.2,
+        });
+      }
+    }
+
+    const mRes = this.missionManager.onManualDispatch(cmd, result, this.simTimeSec, this.combo);
+    if (mRes) {
+      this.applyMissionOutcome(mRes, 'lineId' in cmd ? cmd.lineId : null, 'stationId' in cmd ? cmd.stationId : null);
+      return {
+        ok: true,
+        code: mRes.code,
+        message: `${result.message} / ${mRes.message}`,
+        soundCue: mRes.audioCue,
+      };
+    }
+
+    return result;
+  }
+
+  resolveMissionChoice(missionId: string, choiceId: string): DispatchResult {
+    const mission = this.missionManager.getMissions().find((m) => m.id === missionId);
+    const mRes = this.missionManager.resolveChoice(
+      missionId,
+      choiceId,
+      this.simTimeSec,
+      this.combo,
+      (cmd) => this.dispatchInternal(cmd),
+      this.network,
+    );
+
+    if (!mRes.ok) {
+      this.emitAudio(mRes.audioCue);
+      return {
+        ok: false,
+        code: mRes.code,
+        message: mRes.message,
+        soundCue: mRes.audioCue,
+      };
+    }
+
+    if (mRes.code === 'MANUAL_MODE_STARTED') {
+      this.emitAudio(mRes.audioCue);
+      this.appendLog(
+        'DISPATCH',
+        mission?.lineId ?? null,
+        mission?.stationId ?? null,
+        null,
+        mRes.message,
+        false,
+      );
+      return {
+        ok: true,
+        code: mRes.code,
+        message: mRes.message,
+        soundCue: mRes.audioCue,
+      };
+    }
+
+    this.applyMissionOutcome(mRes, mission?.lineId ?? null, mission?.stationId ?? null);
+    return {
+      ok: true,
+      code: mRes.code,
+      message: mRes.message,
+      soundCue: mRes.audioCue,
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -1089,10 +1304,27 @@ export class AtosSimulationEngine {
   // --------------------------------------------------------------------------
 
   tick(realDeltaSec: number): void {
-    if (this.paused || this.scenarioCompleted) return;
     if (!Number.isFinite(realDeltaSec) || realDeltaSec <= 0) return;
 
     const clampedReal = Math.min(realDeltaSec, MAX_REAL_DELTA_SEC);
+
+    // マップ上スコアポップアップは実時間でフェードアウトさせる
+    if (this.scorePopups.length > 0) {
+      const alive: ScorePopupEvent[] = [];
+      for (const popup of this.scorePopups) {
+        const nextRem = (this.popupRemainingRealSec.get(popup.id) ?? 0) - clampedReal;
+        if (nextRem > 0) {
+          this.popupRemainingRealSec.set(popup.id, nextRem);
+          alive.push(popup);
+        } else {
+          this.popupRemainingRealSec.delete(popup.id);
+        }
+      }
+      this.scorePopups = alive;
+    }
+
+    if (this.paused || this.scenarioCompleted || this.gameOver) return;
+
     const simDelta = clampedReal * this.speedMultiplier;
     const rawSubsteps = Math.ceil(simDelta / FIXED_SUBSTEP_SEC);
     const substeps = Math.max(1, Math.min(MAX_SUBSTEPS_PER_TICK, rawSubsteps));
@@ -1115,18 +1347,51 @@ export class AtosSimulationEngine {
       this.drainDueSpawns();
       this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
 
+      const activeIncidents = this.incidentManager.getActiveIncidents();
+      const currentActiveIds = new Set<string>();
+      for (const inc of activeIncidents) {
+        currentActiveIds.add(inc.id);
+        if (!this.prevActiveIncidentIds.has(inc.id) && inc.stationId) {
+          const spike = inc.severity === 'CRITICAL' ? 22 : inc.severity === 'HIGH' ? 16 : 10;
+          this.crowdManager.applyCrowdSpike(inc.stationId, spike);
+        }
+      }
+      this.prevActiveIncidentIds = currentActiveIds;
+
       evaluateAllBlockSignals(
         this.network,
         this.trainsById,
         this.stationHeld,
-        this.incidentManager.getActiveIncidents(),
+        activeIncidents,
       );
 
       let listDirty = false;
       const pendingTurnbacks: TrainState[] = [];
 
       const onPhysicsEvent = (evt: PhysicsEvent): void => {
-        if (evt.type === 'FINISHED') {
+        if (evt.type === 'ARRIVED_STATION') {
+          const train = this.trainsById[evt.trainId];
+          if (train) {
+            const crowdEvt = this.crowdManager.onTrainArrive(
+              evt.stationId,
+              train.carCount,
+              train.isExtra,
+              this.simTimeSec,
+            );
+            train.dwellRemainingSec += crowdEvt.extraDwellSec;
+            if (crowdEvt.bonusScore > 0) {
+              this.scorePoints += crowdEvt.bonusScore;
+              const st = STATIONS[evt.stationId];
+              this.pushPopup({
+                x: st ? st.x : train.mapX,
+                y: (st ? st.y : train.mapY) - 24,
+                text: `+${crowdEvt.bonusScore} ${train.isExtra ? '臨時増発緩和' : '混雑解消'}`,
+                tone: 'GOOD',
+                durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+              });
+            }
+          }
+        } else if (evt.type === 'FINISHED') {
           this.completedTrains += 1;
           if (evt.delaySec < ON_TIME_THRESHOLD_SEC) {
             this.completedOnTimeTrains += 1;
@@ -1170,6 +1435,134 @@ export class AtosSimulationEngine {
         this.rebuildTrainsCache();
       }
 
+      // 駅ホーム混雑シミュレーション
+      const crowdRes = this.crowdManager.step(
+        dt,
+        this.simTimeSec,
+        this.period,
+        this.network,
+        this.stationHeld,
+        activeIncidents,
+      );
+      for (const sid of crowdRes.newlyCriticalStationIds) {
+        const st = STATIONS[sid];
+        const stName = st ? `${st.nameJa}駅` : sid;
+        this.emitAudio('CROWD_WARNING');
+        this.appendLog(
+          'STATION',
+          null,
+          sid,
+          null,
+          `【混雑注意】${stName}ホーム混雑率が80%を超えました。遅延回復・臨時特発を検討してください。`,
+          false,
+        );
+        if (st) {
+          this.pushPopup({
+            x: st.x,
+            y: st.y - 26,
+            text: '混雑注意',
+            tone: 'WARN',
+            durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+          });
+        }
+      }
+      for (const sid of crowdRes.newlyRestrictedStationIds) {
+        const st = STATIONS[sid];
+        const stName = st ? `${st.nameJa}駅` : sid;
+        this.emitAudio('CROWD_WARNING');
+        this.appendLog(
+          'EMERGENCY',
+          null,
+          sid,
+          null,
+          `【入場規制】${stName}ホームが混雑上限に達したため入場規制を実施します！`,
+          false,
+        );
+        this.pushSpeech({
+          category: 'EMERGENCY',
+          priority: 'EMERGENCY',
+          speakerRole: 'EMERGENCY',
+          text: `注意。${stName}、ホーム混雑のため入場規制を実施します。`,
+        });
+        if (st) {
+          this.pushPopup({
+            x: st.x,
+            y: st.y - 26,
+            text: '入場規制',
+            tone: 'BAD',
+            durationRealSec: DEFAULT_POPUP_DURATION_REAL_SEC,
+          });
+        }
+      }
+      if (crowdRes.trustDrainDelta > 0) {
+        this.trustScore = Math.max(0, this.trustScore - crowdRes.trustDrainDelta);
+      }
+
+      // 指令要請ミッション進行・期限判定
+      const missionRes = this.missionManager.step(
+        dt,
+        this.simTimeSec,
+        this.crowdManager,
+        this.trainsById,
+        activeIncidents,
+        this.network,
+      );
+      for (const cue of missionRes.audioEvents) {
+        this.emitAudio(cue);
+      }
+      for (const sp of missionRes.speechItems) {
+        this.pushSpeech(sp);
+      }
+      for (const p of missionRes.popups) {
+        this.pushPopup(p);
+      }
+      for (const lg of missionRes.logs) {
+        this.appendLog(lg.category, lg.lineId, lg.stationId, null, lg.text, false);
+      }
+      if (missionRes.expiredMissions.length > 0) {
+        this.combo = 0;
+      }
+      if (missionRes.trustDelta !== 0) {
+        this.trustScore = Math.max(0, Math.min(100, this.trustScore + missionRes.trustDelta));
+      }
+      if (missionRes.scoreDelta !== 0) {
+        this.scorePoints += missionRes.scoreDelta;
+      }
+
+      // 健全運行時の緩やかな信頼度回復
+      if (
+        crowdRes.crowdedCount === 0 &&
+        crowdRes.restrictedCount === 0 &&
+        activeIncidents.length === 0 &&
+        this.missionManager.getActiveMissions().length === 0
+      ) {
+        this.trustScore = Math.min(100, this.trustScore + 0.02 * dt);
+      }
+
+      // ゲームオーバー判定（シナリオモードで信頼度 0% 到達）
+      if (this.mode === 'SCENARIO' && this.trustScore <= 0) {
+        this.trustScore = 0;
+        this.gameOver = true;
+        this.scenarioCompleted = true;
+        this.scenarioResult = this.buildScenarioResult(true);
+        this.emitAudio('MISSION_FAIL');
+        this.appendLog(
+          'EMERGENCY',
+          this.scenario?.focusLineIds[0] ?? null,
+          this.scenario?.focusStationId ?? null,
+          null,
+          '【業務中断】指令信頼度が 0% に到達したため、総合指令業務は打ち切りとなりました。',
+          false,
+        );
+        this.pushSpeech({
+          category: 'EMERGENCY',
+          priority: 'EMERGENCY',
+          speakerRole: 'EMERGENCY',
+          text: '指令信頼度がゼロに達しました。シナリオ失敗です。',
+        });
+        break;
+      }
+
       if (
         this.mode === 'SCENARIO' &&
         this.scenario &&
@@ -1210,14 +1603,28 @@ export class AtosSimulationEngine {
     const avgDelayMin =
       totalEvaluated > 0 ? Math.round((totalDelaySec / totalEvaluated / 60) * 10) / 10 : 0;
 
-    const resolved = this.incidentManager.getResolvedCount();
+    const missionStats = this.missionManager.getStats();
+    const roundedTrust = Math.round(this.trustScore);
+
+    let crowdedStations = 0;
+    let entryRestrictedStations = 0;
+    for (const cs of Object.values(this.crowdManager.getStates())) {
+      if (cs.crowdPct >= CROWD_THRESHOLDS.BUSY_PCT || cs.level !== 'NORMAL') {
+        crowdedStations += 1;
+      }
+      if (cs.entryRestricted || cs.level === 'RESTRICTED') {
+        entryRestrictedStations += 1;
+      }
+    }
+
     const rawScore =
-      onTimeRatePct * 0.55 +
-      Math.max(0, 100 - avgDelayMin * 7) * 0.35 +
-      10 -
+      onTimeRatePct * 0.42 +
+      Math.max(0, 100 - avgDelayMin * 7) * 0.25 +
+      roundedTrust * 0.33 -
       this.safetyViolations * 25 -
-      Math.min(15, this.cancelledTrains * 2) +
-      Math.min(5, resolved * 1.5);
+      Math.min(15, this.cancelledTrains * 2) -
+      missionStats.expired * 8 +
+      Math.min(8, missionStats.resolved * 2);
     const reliabilityScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
     return {
@@ -1232,6 +1639,14 @@ export class AtosSimulationEngine {
       safetyViolations: this.safetyViolations,
       reliabilityScore,
       activeIncidents: this.incidentManager.getActiveIncidents().length,
+      scorePoints: this.scorePoints,
+      combo: this.combo,
+      maxCombo: this.maxCombo,
+      trustScore: roundedTrust,
+      missionsResolved: missionStats.resolved,
+      missionsExpired: missionStats.expired,
+      crowdedStations,
+      entryRestrictedStations,
     };
   }
 
@@ -1283,40 +1698,40 @@ export class AtosSimulationEngine {
     });
   }
 
-  private completeScenario(): void {
-    if (!this.scenario || this.scenarioCompleted) return;
-    this.scenarioCompleted = true;
-
+  private buildScenarioResult(failed: boolean): ScenarioResult {
     const kpi = this.computeKpi();
     const incidentsResolved = this.incidentManager.getResolvedCount();
-    const grades: readonly ScenarioGrade[] = ['S', 'A', 'B', 'C', 'D'];
-    let grade: ScenarioGrade = 'D';
+    const missionStats = this.missionManager.getStats();
 
-    for (const g of grades) {
-      const th = this.scenario.gradeThresholds[g];
-      if (
-        kpi.reliabilityScore >= th.minScore &&
-        kpi.onTimeRatePct >= th.minOnTimePct &&
-        kpi.avgDelayMin <= th.maxAvgDelayMin
-      ) {
-        grade = g;
-        break;
+    let grade: ScenarioGrade = 'D';
+    if (!failed && this.scenario) {
+      const grades: readonly ScenarioGrade[] = ['S', 'A', 'B', 'C', 'D'];
+      for (const g of grades) {
+        const th = this.scenario.gradeThresholds[g];
+        if (
+          kpi.reliabilityScore >= th.minScore &&
+          kpi.onTimeRatePct >= th.minOnTimePct &&
+          kpi.avgDelayMin <= th.maxAvgDelayMin
+        ) {
+          grade = g;
+          break;
+        }
       }
-    }
-    if (kpi.safetyViolations > 0 && (grade === 'S' || grade === 'A' || grade === 'B')) {
-      grade = 'C';
+      if (kpi.safetyViolations > 0 && (grade === 'S' || grade === 'A' || grade === 'B')) {
+        grade = 'C';
+      }
     }
 
     const gradeComment: Record<ScenarioGrade, string> = {
-      S: '模範的な総合指令判断です。首都圏の過密ダイヤを高精度で維持しました。',
-      A: '優れた指令さばきで障害波及を最小限に抑え込みました。',
-      B: '安定した運行管理で完走しました。さらに早い折り返し判断で S 評価が狙えます。',
-      C: '一部で遅延が拡大しましたが、復旧まで運行を維持できました。',
-      D: '輸送障害の波及が大きく大幅な遅延・保安違反が発生しました。再挑戦をお勧めします。',
+      S: '模範的な総合指令判断です。首都圏の過密ダイヤと顧客信頼を高精度で維持しました。',
+      A: '優れた指令さばきで障害波及と混雑悪化を最小限に抑え込みました。',
+      B: '安定した運行管理で完走しました。さらに早い要請対応と折り返し判断で S 評価が狙えます。',
+      C: '一部で遅延や要請失効が発生しましたが、復旧まで運行を維持できました。',
+      D: '輸送障害の波及が大きく大幅な遅延・信頼度低下が発生しました。再挑戦をお勧めします。',
     };
 
-    this.scenarioResult = {
-      scenarioId: this.scenario.id,
+    return {
+      scenarioId: this.scenario?.id ?? 'unknown',
       grade,
       score: kpi.reliabilityScore,
       onTimeRatePct: kpi.onTimeRatePct,
@@ -1325,27 +1740,51 @@ export class AtosSimulationEngine {
       cancelledTrains: kpi.cancelledTrains,
       safetyViolations: kpi.safetyViolations,
       incidentsResolved,
-      summaryText: gradeComment[grade],
+      summaryText: failed
+        ? '指令信頼度が 0% に到達し、総合指令業務が打ち切られました。指令要請への迅速な対応と混雑緩和を行って再挑戦してください。'
+        : gradeComment[grade],
+      failed,
+      scorePoints: this.scorePoints,
+      maxCombo: this.maxCombo,
+      missionsResolved: missionStats.resolved,
+      missionsTotal: missionStats.totalTriggered,
+      entryRestrictionCount: this.crowdManager.getEntryRestrictionCount(),
+      peakCrowdPct: this.crowdManager.getPeakCrowdPct(),
     };
+  }
+
+  private completeScenario(): void {
+    if (!this.scenario || this.scenarioCompleted) return;
+    this.scenarioCompleted = true;
+
+    const result = this.buildScenarioResult(false);
+    this.scenarioResult = result;
 
     this.addLog(
       'ATOS',
       this.scenario.focusLineIds[0] ?? null,
       this.scenario.focusStationId,
       null,
-      `【シナリオ完了】評価 ${grade}（スコア ${kpi.reliabilityScore} / 定時率 ${kpi.onTimeRatePct}% / 平均遅延 ${kpi.avgDelayMin}分）`,
+      `【シナリオ完了】評価 ${result.grade}（スコア ${result.score} / 定時率 ${result.onTimeRatePct}% / 平均遅延 ${result.avgDelayMin}分 / 信頼度 ${Math.round(this.trustScore)}%）`,
     );
     this.emitAudio('ATOS_CHIME');
   }
 
   // --------------------------------------------------------------------------
-  // Audio Drain, Live Render Frame & UI Snapshot
+  // Audio / Speech Drain, Live Render Frame & UI Snapshot
   // --------------------------------------------------------------------------
 
   drainAudioEvents(): AudioEvent[] {
     if (this.audioQueue.length === 0) return [];
     const drained = this.audioQueue;
     this.audioQueue = [];
+    return drained;
+  }
+
+  drainSpeechQueue(): SpeechQueueItem[] {
+    if (this.speechQueue.length === 0) return [];
+    const drained = this.speechQueue;
+    this.speechQueue = [];
     return drained;
   }
 
@@ -1359,11 +1798,15 @@ export class AtosSimulationEngine {
       incidents: this.incidentManager.getIncidents(),
       throughServices: this.throughServices,
       stationHeld: this.stationHeld,
+      stationCrowds: this.crowdManager.getStates(),
+      scorePopups: this.scorePopups,
+      activeMissions: this.missionManager.getActiveMissions(),
     };
   }
 
   getSnapshot(): SimulationSnapshot {
     const activeIncidents = this.incidentManager.getActiveIncidents();
+    const kpi = this.computeKpi();
     let activeAlertText: string | null = null;
     if (activeIncidents.length > 0) {
       const rank: Record<IncidentState['severity'], number> = {
@@ -1396,7 +1839,7 @@ export class AtosSimulationEngine {
       paused: this.paused,
       speedMultiplier: this.speedMultiplier,
       weather: this.incidentManager.getWeather(),
-      kpi: this.computeKpi(),
+      kpi,
       lineSummaries: this.computeLineSummaries(),
       trains: this.trainsListCache,
       incidents: this.incidentManager.getIncidents(),
@@ -1408,7 +1851,20 @@ export class AtosSimulationEngine {
       blocks: this.network.blocks,
       radioLogs: this.radioLogs,
       activeAlertText,
+      stationCrowds: { ...this.crowdManager.getStates() },
+      missions: this.missionManager.getMissions().map((m) => ({ ...m })),
+      scorePopups: this.scorePopups.map((p) => ({ ...p })),
+      assistantAdvice: this.missionManager.computeAssistantAdvice(
+        this.crowdManager,
+        activeIncidents,
+        kpi,
+      ),
+      gameOver: this.gameOver,
     };
+  }
+
+  getPeriod(): TimePeriod {
+    return this.period;
   }
 
   getSectionKeys(): SectionKeyEntry[] {

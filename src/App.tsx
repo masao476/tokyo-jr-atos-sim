@@ -1,13 +1,17 @@
 /**
  * TOKYO ATOS-23 — Main Control Room Shell (src/App.tsx)
  *
- * Hosts singleton AtosSimulationEngine & AtosSoundEngine instances via useRef,
- * runs a 60fps RAF loop driving simulation physics + audio draining, feeds live
+ * Hosts singleton AtosSimulationEngine, AtosSoundEngine & AtosRadioVoice instances via useRef,
+ * runs a 60fps RAF loop driving simulation physics + audio/speech draining, feeds live
  * frames directly to NetworkMapView Canvas without React per-frame churn, and
  * syncs UI snapshots at ~6Hz (+ immediate sync on every user action).
  */
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AtosRadioVoice,
+  type RadioVoiceSettings,
+} from './audio/radioVoice';
 import {
   AtosSoundEngine,
   type SoundCategory,
@@ -19,6 +23,7 @@ import {
   type IncidentModalMode,
 } from './components/IncidentControlModal';
 import { InterlockingView } from './components/InterlockingView';
+import { MissionOverlay } from './components/MissionOverlay';
 import { NetworkMapView } from './components/NetworkMapView';
 import { RadioLogPanel } from './components/RadioLogPanel';
 import { StationBoardPanel } from './components/StationBoardPanel';
@@ -36,8 +41,11 @@ import type {
   LightingOverride,
   LineId,
   ManualIncidentInput,
+  RadioCategory,
+  RadioLogEntry,
   SelectionState,
   SimulationSnapshot,
+  SpeechQueueItem,
   TrainState,
   WeatherCondition,
 } from './sim/types';
@@ -47,9 +55,27 @@ type RightBottomTab = 'RADIO' | 'BOARD';
 
 const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
 
+function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speakerRole'] {
+  switch (category) {
+    case 'EMERGENCY':
+      return 'EMERGENCY';
+    case 'STATION':
+      return 'STATION';
+    case 'DRIVER':
+      return 'DRIVER';
+    case 'DISPATCH':
+      return 'DISPATCH';
+    case 'ATOS':
+    case 'WEATHER':
+    default:
+      return 'ATOS';
+  }
+}
+
 export function App(): React.ReactElement {
   const engineRef = useRef<AtosSimulationEngine | null>(null);
   const soundRef = useRef<AtosSoundEngine | null>(null);
+  const voiceRef = useRef<AtosRadioVoice | null>(null);
 
   if (!engineRef.current) {
     engineRef.current = new AtosSimulationEngine();
@@ -57,12 +83,20 @@ export function App(): React.ReactElement {
   if (!soundRef.current) {
     soundRef.current = new AtosSoundEngine();
   }
+  if (!voiceRef.current) {
+    voiceRef.current = new AtosRadioVoice();
+    voiceRef.current.setVolume(soundRef.current.getSettings().volume);
+    voiceRef.current.setSpeedMultiplier(engineRef.current.getSnapshot().speedMultiplier);
+  }
 
   const [snapshot, setSnapshot] = useState<SimulationSnapshot>(() =>
     engineRef.current!.getSnapshot(),
   );
   const [soundSettings, setSoundSettings] = useState<SoundSettings>(() =>
     soundRef.current!.getSettings(),
+  );
+  const [voiceSettings, setVoiceSettings] = useState<RadioVoiceSettings>(() =>
+    voiceRef.current!.getSettings(),
   );
 
   const [centerMode, setCenterMode] = useState<CenterViewMode>('NETWORK');
@@ -74,6 +108,8 @@ export function App(): React.ReactElement {
   const [rightBottomTab, setRightBottomTab] = useState<RightBottomTab>('RADIO');
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
+  const [assistantEnabled, setAssistantEnabled] = useState(true);
+  const [missionCollapsed, setMissionCollapsed] = useState(false);
 
   const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
@@ -91,6 +127,16 @@ export function App(): React.ReactElement {
   const resultShownRef = useRef(false);
 
   const sectionKeys = useMemo(() => engineRef.current!.getSectionKeys(), []);
+
+  // Keep radioVoice synced with mute, master volume, and speed multiplier
+  useEffect(() => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    voice.setSpeedMultiplier(snapshot.speedMultiplier);
+    if (soundSettings.muted) {
+      voice.cancelAll();
+    }
+  }, [snapshot.speedMultiplier, soundSettings.muted]);
 
   const syncSnapshot = useCallback(() => {
     const engine = engineRef.current;
@@ -122,10 +168,23 @@ export function App(): React.ReactElement {
   const drainAndPlayAudio = useCallback(() => {
     const engine = engineRef.current;
     const sound = soundRef.current;
+    const voice = voiceRef.current;
     if (!engine || !sound) return;
+
     const cues = engine.drainAudioEvents();
     for (const cue of cues) {
       sound.play(cue);
+    }
+
+    if (voice) {
+      const speechItems = engine.drainSpeechQueue();
+      if (!sound.getSettings().muted) {
+        for (const item of speechItems) {
+          voice.enqueue(item, () => {
+            sound.play('RADIO_BEEP');
+          });
+        }
+      }
     }
   }, []);
 
@@ -144,16 +203,17 @@ export function App(): React.ReactElement {
     };
   }, []);
 
-  // Cleanup toast timer
+  // Cleanup toast timer & cancel speech on unmount
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      voiceRef.current?.cancelAll();
     };
   }, []);
 
-  // Main 60fps RAF loop driving physics engine + audio + ~6Hz snapshot sync
+  // Main 60fps RAF loop driving physics engine + audio/speech + ~6Hz snapshot sync
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
@@ -209,6 +269,20 @@ export function App(): React.ReactElement {
     [drainAndPlayAudio, showToast, syncSnapshot],
   );
 
+  // Mission choice handler
+  const handleResolveMissionChoice = useCallback(
+    (missionId: string, choiceId: string) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      soundRef.current?.unlock();
+      const res = engine.resolveMissionChoice(missionId, choiceId);
+      drainAndPlayAudio();
+      syncSnapshot();
+      showToast(res);
+    },
+    [drainAndPlayAudio, showToast, syncSnapshot],
+  );
+
   const handleTogglePause = useCallback(() => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -222,6 +296,7 @@ export function App(): React.ReactElement {
       if (!engine) return;
       engine.setSpeedMultiplier(mult);
       engine.setPaused(false);
+      voiceRef.current?.setSpeedMultiplier(mult);
       syncSnapshot();
     },
     [syncSnapshot],
@@ -237,19 +312,35 @@ export function App(): React.ReactElement {
 
   const handleToggleMute = useCallback(() => {
     const sound = soundRef.current;
+    const voice = voiceRef.current;
     if (!sound) return;
     sound.unlock();
     const cur = sound.getSettings();
-    sound.setMuted(!cur.muted);
+    const nextMuted = !cur.muted;
+    sound.setMuted(nextMuted);
     setSoundSettings(sound.getSettings());
+    if (voice) {
+      if (nextMuted) {
+        voice.cancelAll();
+        voice.setVolume(0);
+      } else {
+        voice.setVolume(cur.volume);
+      }
+      setVoiceSettings(voice.getSettings());
+    }
   }, []);
 
   const handleSetVolume = useCallback((vol: number) => {
     const sound = soundRef.current;
+    const voice = voiceRef.current;
     if (!sound) return;
     sound.unlock();
     sound.setVolume(vol);
     setSoundSettings(sound.getSettings());
+    if (voice) {
+      voice.setVolume(sound.getSettings().muted ? 0 : vol);
+      setVoiceSettings(voice.getSettings());
+    }
   }, []);
 
   const handleToggleSoundCategory = useCallback((category: SoundCategory, enabled: boolean) => {
@@ -258,6 +349,46 @@ export function App(): React.ReactElement {
     sound.setCategoryEnabled(category, enabled);
     setSoundSettings(sound.getSettings());
   }, []);
+
+  const handleToggleVoiceEnabled = useCallback((enabled: boolean) => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    soundRef.current?.unlock();
+    voice.setEnabled(enabled);
+    if (!enabled) voice.cancelAll();
+    setVoiceSettings(voice.getSettings());
+  }, []);
+
+  const handleSetVoiceRate = useCallback((rate: number) => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    voice.setRate(rate);
+    setVoiceSettings(voice.getSettings());
+  }, []);
+
+  const handleSpeakText = useCallback(
+    (text: string, role: SpeechQueueItem['speakerRole'] = 'ATOS') => {
+      const sound = soundRef.current;
+      const voice = voiceRef.current;
+      if (!voice || !sound) return;
+      sound.unlock();
+      voice.speakNow(text, role, () => {
+        sound.play('RADIO_BEEP');
+      });
+    },
+    [],
+  );
+
+  const handleTestVoice = useCallback(() => {
+    handleSpeakText('ATOS総合指令です。列車無線音声チェック、感度良好です。', 'ATOS');
+  }, [handleSpeakText]);
+
+  const handleSpeakLog = useCallback(
+    (entry: RadioLogEntry) => {
+      handleSpeakText(entry.text, categoryToSpeakerRole(entry.category));
+    },
+    [handleSpeakText],
+  );
 
   // Coordinated selection handling across Map / List / Interlocking / Board
   const handleSelect = useCallback(
@@ -308,6 +439,20 @@ export function App(): React.ReactElement {
     [triggerFocus],
   );
 
+  const handleFocusCrowdedStation = useCallback(() => {
+    const crowds = Object.values(engineRef.current?.getSnapshot().stationCrowds ?? {});
+    if (crowds.length === 0) return;
+    let worst = crowds[0];
+    for (const c of crowds) {
+      if (c.crowdPct > worst.crowdPct) {
+        worst = c;
+      }
+    }
+    handleFocusStation(worst.stationId);
+    setRightCollapsed(false);
+    setRightBottomTab('BOARD');
+  }, [handleFocusStation]);
+
   const handleFocusTrainNumber = useCallback(
     (trainNumber: string) => {
       const tr = engineRef.current
@@ -357,6 +502,7 @@ export function App(): React.ReactElement {
       const engine = engineRef.current;
       if (!engine) return;
       soundRef.current?.unlock();
+      voiceRef.current?.cancelAll();
       resultShownRef.current = false;
       engine.loadScenario(scenarioId);
       const next = engine.getSnapshot();
@@ -376,6 +522,7 @@ export function App(): React.ReactElement {
     const engine = engineRef.current;
     if (!engine) return;
     soundRef.current?.unlock();
+    voiceRef.current?.cancelAll();
     resultShownRef.current = false;
     engine.loadFreeMode(config);
     setSnapshot(engine.getSnapshot());
@@ -525,6 +672,8 @@ export function App(): React.ReactElement {
   const mapViewMode: 'NETWORK' | 'LINE_STRIP' =
     centerMode === 'LINE_STRIP' ? 'LINE_STRIP' : 'NETWORK';
 
+  const selectedStationCrowd = snapshot.stationCrowds[selectedStationId] ?? null;
+
   return (
     <div className="atos-app-shell">
       <TopCommandBar
@@ -538,12 +687,17 @@ export function App(): React.ReactElement {
         activeAlertText={snapshot.activeAlertText}
         incidents={snapshot.incidents}
         soundSettings={soundSettings}
+        voiceSettings={voiceSettings}
         onTogglePause={handleTogglePause}
         onSetSpeed={handleSetSpeed}
         onSetLighting={handleSetLighting}
         onToggleMute={handleToggleMute}
         onSetVolume={handleSetVolume}
         onToggleSoundCategory={handleToggleSoundCategory}
+        onToggleVoiceEnabled={handleToggleVoiceEnabled}
+        onSetVoiceRate={handleSetVoiceRate}
+        onTestVoice={handleTestVoice}
+        onFocusCrowdedStation={handleFocusCrowdedStation}
         onOpenScenarioModal={() => setModalMode('SCENARIO_SELECT')}
         onOpenManualIncident={() => setModalMode('MANUAL_INCIDENT')}
         onOpenTutorial={() => setTutorialOpen(true)}
@@ -639,6 +793,7 @@ export function App(): React.ReactElement {
                   selection={selection}
                   onSelect={handleSelect}
                   focusTarget={focusTarget}
+                  hideModeToggle
                 />
               </div>
             )}
@@ -656,6 +811,8 @@ export function App(): React.ReactElement {
                   selectedTrainId={selectedTrainId}
                   onSelectTrain={handleSelectTrainById}
                   onDispatch={handleDispatch}
+                  stationCrowd={selectedStationCrowd}
+                  stationCrowds={snapshot.stationCrowds}
                 />
               </div>
             )}
@@ -675,6 +832,7 @@ export function App(): React.ReactElement {
                     selection={selection}
                     onSelect={handleSelect}
                     focusTarget={focusTarget}
+                    hideModeToggle
                   />
                 </div>
                 <div className="atos-split-bottom">
@@ -689,10 +847,27 @@ export function App(): React.ReactElement {
                     selectedTrainId={selectedTrainId}
                     onSelectTrain={handleSelectTrainById}
                     onDispatch={handleDispatch}
+                    stationCrowd={selectedStationCrowd}
+                    stationCrowds={snapshot.stationCrowds}
                   />
                 </div>
               </div>
             )}
+
+            {/* Mission Request Overlay & Assistant Navigator */}
+            <MissionOverlay
+              missions={snapshot.missions}
+              assistantAdvice={snapshot.assistantAdvice}
+              assistantEnabled={assistantEnabled}
+              onToggleAssistant={(enabled) => setAssistantEnabled(enabled)}
+              onSelectChoice={handleResolveMissionChoice}
+              onFocusStation={handleFocusStation}
+              onSpeakText={handleSpeakText}
+              voiceEnabled={voiceSettings.enabled && !soundSettings.muted}
+              collapsed={centerMode === 'INTERLOCKING' ? true : missionCollapsed}
+              hideNavBar={centerMode === 'INTERLOCKING'}
+              onToggleCollapsed={() => setMissionCollapsed((prev) => !prev)}
+            />
           </div>
         </div>
 
@@ -757,6 +932,7 @@ export function App(): React.ReactElement {
                     logs={snapshot.radioLogs}
                     onFocusStation={handleFocusStation}
                     onFocusTrainNumber={handleFocusTrainNumber}
+                    onSpeakLog={handleSpeakLog}
                   />
                 ) : (
                   <div className="atos-right-board-scroll">
@@ -766,6 +942,7 @@ export function App(): React.ReactElement {
                       timestampStr={snapshot.timestampStr}
                       onSelectTrain={handleSelectTrainById}
                       onOpenInterlocking={handleOpenInterlocking}
+                      stationCrowd={selectedStationCrowd}
                     />
                   </div>
                 )}

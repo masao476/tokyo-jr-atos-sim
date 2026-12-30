@@ -12,6 +12,7 @@ export interface RadioLogPanelProps {
   logs: RadioLogEntry[];
   onFocusStation: (stationId: string) => void;
   onFocusTrainNumber: (trainNumber: string) => void;
+  onSpeakLog?: (entry: RadioLogEntry) => void;
 }
 
 type LogFilter = 'ALL' | RadioCategory;
@@ -39,6 +40,7 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
   logs,
   onFocusStation,
   onFocusTrainNumber,
+  onSpeakLog,
 }) => {
   const [filter, setFilter] = useState<LogFilter>('ALL');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -143,6 +145,17 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
                       title={`列車 ${entry.trainNumber} を選択`}
                     >
                       {entry.trainNumber}
+                    </button>
+                  )}
+                  {onSpeakLog && (
+                    <button
+                      type="button"
+                      className="atos-log-speak-btn"
+                      onClick={() => onSpeakLog(entry)}
+                      title="この報告を音声で読み上げ"
+                      aria-label="音声読み上げ"
+                    >
+                      🔊
                     </button>
                   )}
                 </div>

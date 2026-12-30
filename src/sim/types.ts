@@ -154,7 +154,11 @@ export type AudioEvent =
   | 'ROUTE_LOCK'
   | 'BLOCK_REJECT'
   | 'ATOS_CHIME'
-  | 'RADIO_BEEP';
+  | 'RADIO_BEEP'
+  | 'MISSION_ALERT'
+  | 'MISSION_CLEAR'
+  | 'MISSION_FAIL'
+  | 'CROWD_WARNING';
 
 /** 無線・運行ログカテゴリ */
 export type RadioCategory =
@@ -177,6 +181,20 @@ export type DepartureStatus =
   | 'DELAYED'
   | 'ON_TIME'
   | 'CANCELLED';
+
+/** 駅ホーム混雑レベル */
+export type CrowdLevel = 'NORMAL' | 'BUSY' | 'CRITICAL' | 'RESTRICTED';
+
+/** 指令要請ミッション種別 */
+export type MissionKind =
+  | 'INCIDENT_RESPONSE'
+  | 'CROWD_RELIEF'
+  | 'JUNCTION_CONFLICT'
+  | 'WEATHER_SAFETY'
+  | 'DELAY_RECOVERY';
+
+/** 指令要請ミッション緊急度 */
+export type MissionUrgency = 'NORMAL' | 'HIGH' | 'CRITICAL';
 
 // ============================================================================
 // 2. Static Railway Infrastructure & Rolling Stock Definitions
@@ -580,9 +598,9 @@ export interface WeatherState {
 /** 指令コマンド（主要9種＋手動連動制御・優先制御） */
 export type DispatchCommand =
   | { type: 'HOLD_TRAIN'; trainId: string }
-  | { type: 'RESUME_TRAIN'; trainId: string }
+  | { type: 'RESUME_TRAIN'; trainId: string; caution25?: boolean }
   | { type: 'HOLD_STATION'; stationId: string }
-  | { type: 'RESUME_STATION'; stationId: string }
+  | { type: 'RESUME_STATION'; stationId: string; caution25?: boolean }
   | {
       type: 'SUSPEND_SECTION';
       lineId: LineId;
@@ -595,6 +613,7 @@ export type DispatchCommand =
       lineId: LineId;
       fromStationId: string;
       toStationId: string;
+      caution25?: boolean;
     }
   | {
       type: 'SET_TSR';
@@ -676,6 +695,95 @@ export interface StationDepartureEntry {
 }
 
 // ============================================================================
+// 6.5 Upgrade v2: Crowd Gauges, Dispatch Missions, Popups & Speech Queue
+// ============================================================================
+
+/** 駅ホーム混雑状況 */
+export interface StationCrowdState {
+  stationId: string;
+  waitingPassengers: number;
+  capacity: number;
+  crowdPct: number;
+  level: CrowdLevel;
+  entryRestricted: boolean;
+  lastServedSimTimeSec: number;
+  peakCrowdPct: number;
+}
+
+/** 指令要請ミッション選択肢 */
+export interface MissionChoice {
+  id: string;
+  label: string;
+  tag: string;
+  description: string;
+  isManualMode?: boolean;
+  commands: DispatchCommand[];
+  rewardScore: number;
+  trustDelta: number;
+  crowdReliefPct?: number;
+}
+
+/** シナリオ内スクリプトミッション定義 */
+export interface ScriptedMissionDef {
+  triggerOffsetSec: number;
+  kind: MissionKind;
+  urgency: MissionUrgency;
+  title: string;
+  requester: string;
+  situationSummary: string;
+  speechText: string;
+  assistantHint: string;
+  lineId: LineId | null;
+  stationId: string;
+  timeLimitSec: number;
+  choices: MissionChoice[];
+  manualMatchCommands?: Array<DispatchCommand['type']>;
+}
+
+/** 実行中・履歴の指令要請ミッション */
+export interface DispatchMission {
+  id: string;
+  kind: MissionKind;
+  urgency: MissionUrgency;
+  title: string;
+  requester: string;
+  situationSummary: string;
+  speechText: string;
+  assistantHint: string;
+  lineId: LineId | null;
+  stationId: string;
+  createdAtSec: number;
+  timeLimitSec: number;
+  remainingSec: number;
+  status: 'ACTIVE' | 'MANUAL_TRACKING' | 'RESOLVED' | 'EXPIRED';
+  selectedChoiceId: string | null;
+  choices: MissionChoice[];
+  manualMatchCommands?: Array<DispatchCommand['type']>;
+  outcomeText?: string;
+}
+
+/** マップ上スコア・信頼度ポップアップ表示イベント */
+export interface ScorePopupEvent {
+  id: string;
+  x: number;
+  y: number;
+  text: string;
+  tone: 'GOOD' | 'WARN' | 'BAD';
+  createdAtSimSec: number;
+  durationRealSec: number;
+}
+
+/** Web Speech API 無線音声読み上げキュー項目 */
+export interface SpeechQueueItem {
+  id: string;
+  category: RadioCategory | 'MISSION';
+  priority: 'NORMAL' | 'HIGH' | 'EMERGENCY';
+  speakerRole: 'EMERGENCY' | 'STATION' | 'DRIVER' | 'ATOS' | 'DISPATCH';
+  text: string;
+  simTimeSec: number;
+}
+
+// ============================================================================
 // 7. Scenarios, KPIs, Render Frame & UI Snapshots
 // ============================================================================
 
@@ -725,6 +833,14 @@ export interface ScenarioDef {
   focusStationId: string;
   objectives: string[];
   gradeThresholds: Record<ScenarioGrade, ScenarioGradeThreshold>;
+  /** 推奨進行倍率（Upgrade v2） */
+  recommendedSpeed?: number;
+  /** 対象有効路線リスト（将来のキャリアモード拡張フック） */
+  activeLineIds?: LineId[];
+  /** キャリアステージ番号（将来のキャリアモード拡張フック） */
+  careerStage?: number;
+  /** シナリオ内スクリプト指令要請ミッション（Upgrade v2） */
+  scriptedMissions?: ScriptedMissionDef[];
 }
 
 /** シナリオ終了時リザルト */
@@ -739,6 +855,13 @@ export interface ScenarioResult {
   safetyViolations: number;
   incidentsResolved: number;
   summaryText: string;
+  failed: boolean;
+  scorePoints: number;
+  maxCombo: number;
+  missionsResolved: number;
+  missionsTotal: number;
+  entryRestrictionCount: number;
+  peakCrowdPct: number;
 }
 
 /** 運行KPI集計スナップショット */
@@ -754,6 +877,14 @@ export interface KpiSnapshot {
   safetyViolations: number;
   reliabilityScore: number;
   activeIncidents: number;
+  scorePoints: number;
+  combo: number;
+  maxCombo: number;
+  trustScore: number;
+  missionsResolved: number;
+  missionsExpired: number;
+  crowdedStations: number;
+  entryRestrictedStations: number;
 }
 
 /** 路線別サマリー */
@@ -777,6 +908,9 @@ export interface LiveRenderFrame {
   incidents: IncidentState[];
   throughServices: Record<ThroughServiceKey, boolean>;
   stationHeld: Record<string, boolean>;
+  stationCrowds: Record<string, StationCrowdState>;
+  scorePopups: ScorePopupEvent[];
+  activeMissions: DispatchMission[];
 }
 
 /** スナップショット内車両基地ビュー */
@@ -812,6 +946,11 @@ export interface SimulationSnapshot {
   blocks: Record<string, BlockSection>;
   radioLogs: RadioLogEntry[];
   activeAlertText: string | null;
+  stationCrowds: Record<string, StationCrowdState>;
+  missions: DispatchMission[];
+  scorePopups: ScorePopupEvent[];
+  assistantAdvice: string | null;
+  gameOver: boolean;
 }
 
 /** フリーモード初期設定 */

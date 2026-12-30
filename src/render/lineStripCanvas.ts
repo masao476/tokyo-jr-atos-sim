@@ -14,6 +14,7 @@ import { STATIONS } from '../sim/data/stations';
 import type {
   BlockSection,
   DirectionId,
+  DispatchMission,
   LineId,
   LiveRenderFrame,
   SelectionState,
@@ -306,6 +307,23 @@ export function renderLineStripMonitor(
   const heldCount = lineTrains.filter((t) => t.state === 'HELD' || t.heldByDispatcher).length;
   const faultCount = lineTrains.filter((t) => t.state === 'FAULTED').length;
 
+  // Active missions targeting stations on this monitor
+  const missionByStation = new Map<string, DispatchMission>();
+  if (frame.activeMissions) {
+    for (const m of frame.activeMissions) {
+      if (m.status !== 'ACTIVE' && m.status !== 'MANUAL_TRACKING') continue;
+      if (!m.stationId) continue;
+      const prev = missionByStation.get(m.stationId);
+      const rank = (x: DispatchMission) =>
+        (x.status === 'ACTIVE' ? 10 : 0) +
+        (x.urgency === 'CRITICAL' ? 3 : x.urgency === 'HIGH' ? 2 : 1);
+      if (!prev || rank(m) > rank(prev)) {
+        missionByStation.set(m.stationId, m);
+      }
+    }
+  }
+  const crowds = frame.stationCrowds;
+
   // Incident stations on this line
   const incidentStationIds = new Set<string>();
   for (const inc of frame.incidents) {
@@ -344,17 +362,23 @@ export function renderLineStripMonitor(
     const isHeld = Boolean(stationHeld[stId]);
     const isSelected = selection.kind === 'STATION' && selection.stationId === stId;
     const isHovered = hovered?.kind === 'STATION' && hovered.stationId === stId;
+    const mission = missionByStation.get(stId);
+    const isMissionActive = mission?.status === 'ACTIVE';
 
     // Subtle column guide connecting upper & lower platform slots
     ctx.fillStyle = isHeld
       ? 'rgba(239, 68, 68, 0.08)'
       : isSelected
         ? 'rgba(56, 189, 248, 0.10)'
-        : isHovered
-          ? 'rgba(248, 250, 252, 0.05)'
-          : st?.isMajorHub
-            ? 'rgba(148, 163, 184, 0.05)'
-            : 'rgba(148, 163, 184, 0.02)';
+        : isMissionActive
+          ? `rgba(245, 158, 11, ${(0.05 + pulse * 0.05).toFixed(3)})`
+          : mission
+            ? 'rgba(56, 189, 248, 0.05)'
+            : isHovered
+              ? 'rgba(248, 250, 252, 0.05)'
+              : st?.isMajorHub
+                ? 'rgba(148, 163, 184, 0.05)'
+                : 'rgba(148, 163, 184, 0.02)';
     ctx.fillRect(x - 16, upperRailY - 12, 32, lowerRailY - upperRailY + 24);
 
     // Subtle vertical divider line
@@ -362,8 +386,12 @@ export function renderLineStripMonitor(
       ? 'rgba(239, 68, 68, 0.45)'
       : isSelected
         ? 'rgba(56, 189, 248, 0.55)'
-        : '#1E2A38';
-    ctx.lineWidth = isSelected || isHeld ? 1.5 : 1;
+        : isMissionActive
+          ? `rgba(245, 158, 11, ${(0.42 + pulse * 0.35).toFixed(3)})`
+          : mission
+            ? 'rgba(56, 189, 248, 0.4)'
+            : '#1E2A38';
+    ctx.lineWidth = isSelected || isHeld || mission ? 1.5 : 1;
     ctx.beginPath();
     ctx.moveTo(x, upperRailY - 10);
     ctx.lineTo(x, lowerRailY + 10);
@@ -573,14 +601,27 @@ export function renderLineStripMonitor(
     const isSelected = selection.kind === 'STATION' && selection.stationId === stId;
     const isHovered = hovered?.kind === 'STATION' && hovered.stationId === stId;
     const hasIncident = incidentStationIds.has(stId);
+    const mission = missionByStation.get(stId);
+    const isMissionActive = mission?.status === 'ACTIVE';
+    const crowd = crowds?.[stId];
+    const crowdPct = clamp(crowd?.crowdPct ?? 0, 0, 100);
+    const isRestricted = Boolean(crowd?.entryRestricted);
+    const showCrowdGauge =
+      (st.isMajorHub && !st.isJunction) || crowdPct >= 30 || isRestricted;
 
     // Platform track-circuit bars on upper & lower rails
     for (const railY of [upperRailY, lowerRailY]) {
       drawRoundedRect(ctx, x - 14, railY - 7, 28, 14, 3);
       ctx.fillStyle = isHeld ? '#450A0A' : '#182230';
       ctx.fill();
-      ctx.strokeStyle = isHeld ? '#EF4444' : isSelected ? '#38BDF8' : '#475569';
-      ctx.lineWidth = isHeld || isSelected ? 1.8 : 1.2;
+      ctx.strokeStyle = isHeld
+        ? '#EF4444'
+        : isSelected
+          ? '#38BDF8'
+          : isMissionActive
+            ? '#F59E0B'
+            : '#475569';
+      ctx.lineWidth = isHeld || isSelected || isMissionActive ? 1.8 : 1.2;
       ctx.stroke();
     }
 
@@ -592,11 +633,21 @@ export function renderLineStripMonitor(
 
     stationBoxes.push({
       x1: px,
-      y1: py,
+      y1: mission ? py - 16 : py,
       x2: px + plaqueW,
-      y2: py + plaqueH,
+      y2: showCrowdGauge ? py + plaqueH + 13 : py + plaqueH,
       result: { kind: 'STATION', stationId: stId },
     });
+
+    // Mission alert pulsing collar around station plaque
+    if (mission) {
+      drawRoundedRect(ctx, px - 2.5, py - 2.5, plaqueW + 5, plaqueH + 5, 6.5);
+      ctx.strokeStyle = isMissionActive
+        ? `rgba(245, 158, 11, ${(0.45 + pulse * 0.5).toFixed(3)})`
+        : `rgba(56, 189, 248, ${(0.42 + pulse * 0.35).toFixed(3)})`;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+    }
 
     drawRoundedRect(ctx, px, py, plaqueW, plaqueH, 5);
     ctx.fillStyle = isHeld ? 'rgba(69, 10, 10, 0.72)' : '#131C27';
@@ -607,11 +658,24 @@ export function renderLineStripMonitor(
         ? '#F8FAFC'
         : isHeld
           ? '#EF4444'
-          : st.isMajorHub
-            ? '#94A3B8'
-            : '#283546';
-    ctx.lineWidth = isSelected || isHeld ? 1.8 : st.isMajorHub ? 1.4 : 1;
+          : isMissionActive
+            ? '#F59E0B'
+            : mission
+              ? '#38BDF8'
+              : st.isMajorHub
+                ? '#94A3B8'
+                : '#283546';
+    ctx.lineWidth = isSelected || isHeld || mission ? 1.8 : st.isMajorHub ? 1.4 : 1;
     ctx.stroke();
+
+    // Crisp amber mission badge (`要請`) right above the station plaque
+    if (mission) {
+      const mLabel = isMissionActive ? '要請' : '追跡';
+      const mBg = isMissionActive ? '#451A03' : '#082F49';
+      const mBorder = isMissionActive ? '#F59E0B' : '#38BDF8';
+      const mFg = isMissionActive ? '#FDE68A' : '#BAE6FD';
+      drawStatusTag(ctx, x, py - 9, mLabel, mBg, mBorder, mFg);
+    }
 
     // Station numbering badge (JY01 etc.)
     const code = st.numbers[lineId] ?? (st.isJunction ? '信号場' : '');
@@ -650,6 +714,61 @@ export function renderLineStripMonitor(
       ctx.fillStyle = '#64748B';
       ctx.font = '500 9px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
       ctx.fillText('折返可', x, py + 52);
+    }
+
+    // Slim platform crowding gauge bar below station plaque (`crowdPct >= 30%` or major hub)
+    if (showCrowdGauge) {
+      const isCrit = isRestricted || crowdPct >= 80;
+      const fillColor = isCrit ? '#EF4444' : crowdPct >= 55 ? '#F59E0B' : '#10B981';
+      const gh = 5;
+      const gy = py + plaqueH + 5;
+      const tagW = isRestricted ? 24 : 0;
+      const tagGap = isRestricted ? 3 : 0;
+      const gw = isRestricted ? Math.min(plaqueW - tagW - tagGap - 4, 42) : Math.min(plaqueW - 10, 58);
+      const totalW = gw + tagGap + tagW;
+      const gx = x - totalW * 0.5;
+
+      // Dark matte frame with hairline border
+      drawRoundedRect(ctx, gx, gy, gw, gh, 2);
+      ctx.fillStyle = '#090E14';
+      ctx.fill();
+
+      const innerMaxW = Math.max(0, gw - 2);
+      const fillW = crowdPct > 0 ? Math.max(1.5, innerMaxW * (crowdPct / 100)) : 0;
+      if (fillW > 0) {
+        ctx.save();
+        if (isCrit) {
+          ctx.globalAlpha = 0.7 + pulse * 0.3;
+        }
+        drawRoundedRect(ctx, gx + 1, gy + 1, fillW, gh - 2, 1);
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      drawRoundedRect(ctx, gx, gy, gw, gh, 2);
+      ctx.strokeStyle = isCrit
+        ? `rgba(239, 68, 68, ${(0.55 + pulse * 0.45).toFixed(3)})`
+        : '#334155';
+      ctx.lineWidth = isCrit ? 1.15 : 0.9;
+      ctx.stroke();
+
+      if (isRestricted) {
+        const bx = gx + gw + tagGap;
+        const bh = 11;
+        const by = gy + gh * 0.5 - bh * 0.5;
+        drawRoundedRect(ctx, bx, by, tagW, bh, 2);
+        ctx.fillStyle = '#450A0A';
+        ctx.fill();
+        ctx.strokeStyle = `rgba(239, 68, 68, ${(0.62 + pulse * 0.38).toFixed(3)})`;
+        ctx.lineWidth = 0.9;
+        ctx.stroke();
+        ctx.fillStyle = '#FECACA';
+        ctx.font = '700 8px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('規制', bx + tagW * 0.5, by + bh * 0.5 + 0.4);
+      }
     }
   }
 

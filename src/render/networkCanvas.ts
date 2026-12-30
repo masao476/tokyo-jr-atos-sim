@@ -20,12 +20,15 @@ import { BOUNDARY_PORTALS, DEPOT_LIST, STATIONS } from '../sim/data/stations';
 import type {
   BlockSection,
   DirectionId,
+  DispatchMission,
   IncidentState,
   LineId,
   LiveRenderFrame,
+  ScorePopupEvent,
   SectionKeyEntry,
   SelectionState,
   SignalAspect,
+  StationCrowdState,
   StationDef,
   TimeOfDayPhase,
   TrainState,
@@ -105,6 +108,16 @@ const COLORS = {
   wind: '#F59E0B',
   rainFill: 'rgba(66, 138, 206, 0.16)',
   rainCore: 'rgba(92, 166, 232, 0.24)',
+  crowdFrameBg: '#090E14',
+  crowdFrameBorder: '#334155',
+  crowdNormal: '#10B981',
+  crowdBusy: '#F59E0B',
+  crowdCritical: '#EF4444',
+  missionAmber: '#F59E0B',
+  missionCyan: '#38BDF8',
+  popupGood: '#34D399',
+  popupWarn: '#FBBF24',
+  popupBad: '#F87171',
 } as const;
 
 export const ASPECT_COLORS: Record<SignalAspect, string> = {
@@ -1005,6 +1018,46 @@ function lineUsesStation(lineId: LineId, stationId: string): boolean {
   return LINES[lineId].stations.includes(stationId);
 }
 
+/** Real-time popup start timestamps (ms via `performance.now()`) independent of sim speed. */
+const POPUP_START_MS = new Map<string, number>();
+
+function getMissionPriorityRank(m: DispatchMission): number {
+  const statusRank = m.status === 'ACTIVE' ? 10 : 0;
+  const urgencyRank = m.urgency === 'CRITICAL' ? 3 : m.urgency === 'HIGH' ? 2 : 1;
+  return statusRank + urgencyRank;
+}
+
+function collectActiveMissionsByStation(
+  missions: DispatchMission[] | undefined,
+): Map<string, DispatchMission> {
+  const byStation = new Map<string, DispatchMission>();
+  if (!missions) return byStation;
+  for (const m of missions) {
+    if (m.status !== 'ACTIVE' && m.status !== 'MANUAL_TRACKING') continue;
+    if (!m.stationId || !STATIONS[m.stationId]) continue;
+    const prev = byStation.get(m.stationId);
+    if (!prev || getMissionPriorityRank(m) > getMissionPriorityRank(prev)) {
+      byStation.set(m.stationId, m);
+    }
+  }
+  return byStation;
+}
+
+function shouldShowCrowdGauge(
+  st: StationDef,
+  crowd: StationCrowdState | undefined,
+): boolean {
+  if (crowd && (crowd.entryRestricted || crowd.crowdPct >= 40)) return true;
+  if (st.isMajorHub && !st.isJunction) return true;
+  return false;
+}
+
+function getCrowdBarColor(crowdPct: number, entryRestricted: boolean): string {
+  if (entryRestricted || crowdPct >= 80) return COLORS.crowdCritical;
+  if (crowdPct >= 55) return COLORS.crowdBusy;
+  return COLORS.crowdNormal;
+}
+
 // ============================================================================
 // 8. Hit Testing (Screen-space accurate, shares corridor geometry)
 // ============================================================================
@@ -1673,15 +1726,101 @@ function renderBoundaryPortals(
   ctx.restore();
 }
 
+function renderMissionTargetRings(
+  ctx: CanvasRenderingContext2D,
+  activeMissionByStation: Map<string, DispatchMission>,
+  selectedLineId: LineId | 'ALL',
+  cam: CameraState,
+  animTimeSec: number,
+): void {
+  if (activeMissionByStation.size === 0) return;
+
+  const invScale = clamp(1 / Math.max(0.55, cam.zoom), 0.72, 1.32);
+
+  ctx.save();
+  for (const [stId, mission] of activeMissionByStation.entries()) {
+    const st = STATIONS[stId];
+    if (!st) continue;
+    const isLineMatch =
+      selectedLineId === 'ALL' ||
+      mission.lineId === selectedLineId ||
+      lineUsesStation(selectedLineId, stId);
+    const isActive = mission.status === 'ACTIVE';
+    const isCrit = mission.urgency === 'CRITICAL';
+    const rgb = isActive ? '245, 158, 11' : '56, 189, 248';
+    const strokeSolid = isActive ? COLORS.missionAmber : COLORS.missionCyan;
+    const speed = isCrit ? 1.05 : isActive ? 0.78 : 0.55;
+    const baseR = (st.isMajorHub ? 17 : 13) * clamp(invScale * 0.85, 0.8, 1.2);
+    const sweepSpan = 26 * clamp(invScale * 0.85, 0.8, 1.25);
+
+    ctx.save();
+    ctx.globalAlpha = isLineMatch ? 1.0 : 0.42;
+
+    // Two staggered expanding tactical radar waves
+    for (let k = 0; k < 2; k += 1) {
+      const phase = (animTimeSec * speed + k * 0.5) % 1;
+      const waveR = baseR + phase * sweepSpan;
+      const waveAlpha = (1 - phase) * (isCrit ? 0.85 : 0.72);
+      ctx.beginPath();
+      ctx.arc(st.x, st.y, waveR, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${rgb}, ${waveAlpha.toFixed(3)})`;
+      ctx.lineWidth = (isCrit ? 2.4 : 1.9) * clamp(invScale * 0.85, 0.75, 1.2);
+      ctx.stroke();
+    }
+
+    // Subtle matte fill behind collar so ring pops over dark geography without neon glow
+    ctx.beginPath();
+    ctx.arc(st.x, st.y, baseR + 4, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${rgb}, 0.08)`;
+    ctx.fill();
+
+    // Slowly rotating dashed tactical collar
+    const collarR = baseR + 5;
+    ctx.save();
+    ctx.translate(st.x, st.y);
+    ctx.rotate(animTimeSec * (isActive ? 0.55 : -0.35));
+    ctx.setLineDash([7 * clamp(invScale * 0.8, 0.75, 1.2), 5 * clamp(invScale * 0.8, 0.75, 1.2)]);
+    ctx.beginPath();
+    ctx.arc(0, 0, collarR, 0, Math.PI * 2);
+    ctx.strokeStyle = strokeSolid;
+    ctx.lineWidth = 1.8 * clamp(invScale * 0.8, 0.75, 1.15);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Four crisp cardinal reticle ticks (N/E/S/W)
+    const tickIn = collarR + 1.5;
+    const tickOut = collarR + 6.5 * clamp(invScale * 0.85, 0.75, 1.15);
+    ctx.strokeStyle = strokeSolid;
+    ctx.lineWidth = 1.8 * clamp(invScale * 0.8, 0.75, 1.15);
+    ctx.beginPath();
+    ctx.moveTo(st.x, st.y - tickOut);
+    ctx.lineTo(st.x, st.y - tickIn);
+    ctx.moveTo(st.x, st.y + tickOut);
+    ctx.lineTo(st.x, st.y + tickIn);
+    ctx.moveTo(st.x - tickOut, st.y);
+    ctx.lineTo(st.x - tickIn, st.y);
+    ctx.moveTo(st.x + tickOut, st.y);
+    ctx.lineTo(st.x + tickIn, st.y);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 function renderStationsAndLabels(
   ctx: CanvasRenderingContext2D,
   frame: LiveRenderFrame,
   options: NetworkRenderOptions,
   cam: CameraState,
   animTimeSec: number,
+  activeMissionByStation: Map<string, DispatchMission>,
 ): void {
   const { selectedLineId, selection, hovered } = options;
   const pulse = 0.5 + 0.5 * Math.sin(animTimeSec * 5.0);
+  const crowdPulse = 0.5 + 0.5 * Math.sin(animTimeSec * 6.4);
+  const crowds = frame.stationCrowds;
 
   // Track active incident stations so their labels always stay visible
   const incidentStationIds = new Set<string>();
@@ -1690,6 +1829,12 @@ function renderStationsAndLabels(
     if (inc.stationId) incidentStationIds.add(inc.stationId);
     if (inc.toStationId) incidentStationIds.add(inc.toStationId);
   }
+
+  // Gauge scale keeps bar sleek (~34x5px at zoom 1.0) and legible at overview zoom
+  const gaugeScale = clamp(1 / Math.pow(Math.max(0.4, cam.zoom), 0.55), 0.74, 1.45);
+  const gaugeW = 34 * gaugeScale;
+  const gaugeH = 5 * gaugeScale;
+  const gaugeRenderedStations = new Set<string>();
 
   // Pass 1: Station nodes & rings
   const stationsList = Object.values(STATIONS);
@@ -1701,9 +1846,13 @@ function renderStationsAndLabels(
     const isSelected = selection.kind === 'STATION' && selection.stationId === st.id;
     const isHovered = hovered?.kind === 'STATION' && hovered.stationId === st.id;
     const isHeld = Boolean(frame.stationHeld[st.id]);
+    const crowd = crowds?.[st.id];
+    const isRestricted = Boolean(crowd?.entryRestricted);
+    const hasMission = activeMissionByStation.has(st.id);
 
     ctx.save();
-    ctx.globalAlpha = isLineMatch || isSelected || isHovered || isHeld ? 1.0 : 0.25;
+    ctx.globalAlpha =
+      isLineMatch || isSelected || isHovered || isHeld || isRestricted || hasMission ? 1.0 : 0.25;
 
     // Held-station pulsing red outer ring
     if (isHeld) {
@@ -1779,6 +1928,11 @@ function renderStationsAndLabels(
     if (isHeld) {
       drawTinyBadge(ctx, st.x, st.y - (st.isMajorHub ? 20 : 15), '抑止', '#450A0A', '#EF4444', '#FCA5A5');
     }
+
+    // Track which stations render a platform crowding gauge for label clearance
+    if (shouldShowCrowdGauge(st, crowd)) {
+      gaugeRenderedStations.add(st.id);
+    }
     ctx.restore();
   }
 
@@ -1789,11 +1943,13 @@ function renderStationsAndLabels(
       if (selection.kind === 'STATION' && selection.stationId === s.id) return 0;
       if (hovered?.kind === 'STATION' && hovered.stationId === s.id) return 1;
       if (frame.stationHeld[s.id]) return 2;
-      if (incidentStationIds.has(s.id)) return 3;
-      if (s.isMajorHub) return 4;
-      if (selectedLineId !== 'ALL' && lineUsesStation(selectedLineId, s.id)) return 5;
-      if (ALWAYS_PRIORITY_STATIONS.has(s.id)) return 6;
-      return 7;
+      if (crowds?.[s.id]?.entryRestricted) return 3;
+      if (activeMissionByStation.has(s.id)) return 4;
+      if (incidentStationIds.has(s.id)) return 5;
+      if (s.isMajorHub) return 6;
+      if (selectedLineId !== 'ALL' && lineUsesStation(selectedLineId, s.id)) return 7;
+      if (ALWAYS_PRIORITY_STATIONS.has(s.id)) return 8;
+      return 9;
     };
     return score(a) - score(b);
   });
@@ -1801,10 +1957,14 @@ function renderStationsAndLabels(
   ctx.save();
   for (const st of labelCandidates) {
     const isLineMatch = selectedLineId === 'ALL' || lineUsesStation(selectedLineId, st.id);
+    const isRestricted = Boolean(crowds?.[st.id]?.entryRestricted);
+    const hasMission = activeMissionByStation.has(st.id);
     const isForced =
       (selection.kind === 'STATION' && selection.stationId === st.id) ||
       (hovered?.kind === 'STATION' && hovered.stationId === st.id) ||
       Boolean(frame.stationHeld[st.id]) ||
+      isRestricted ||
+      hasMission ||
       incidentStationIds.has(st.id);
 
     // LOD rules
@@ -1831,6 +1991,9 @@ function renderStationsAndLabels(
 
     const dir = STATION_LABEL_DIR[st.id] ?? 'R';
     const gap = st.isMajorHub ? 13 : 9;
+    const hasGauge = gaugeRenderedStations.has(st.id);
+    const bottomGaugeExtra =
+      hasGauge && (dir === 'B' || dir === 'BL' || dir === 'BR') ? gaugeH + 6 : 0;
     // Extra clearance east of east spine for parallel JT/JJ/JO lines
     const eastExtra =
       ['ueno', 'tokyo', 'shimbashi', 'shinagawa'].includes(st.id) && dir === 'R' ? 18 : 0;
@@ -1860,7 +2023,7 @@ function renderStationsAndLabels(
         baseline = 'bottom';
         break;
       case 'B':
-        ty = st.y + gap;
+        ty = st.y + gap + bottomGaugeExtra;
         align = 'center';
         baseline = 'top';
         break;
@@ -1878,13 +2041,13 @@ function renderStationsAndLabels(
         break;
       case 'BL':
         tx = st.x - gap * 0.78;
-        ty = st.y + gap * 0.72;
+        ty = st.y + gap * 0.72 + bottomGaugeExtra;
         align = 'right';
         baseline = 'top';
         break;
       case 'BR':
         tx = st.x + gap * 0.78;
-        ty = st.y + gap * 0.72;
+        ty = st.y + gap * 0.72 + bottomGaugeExtra;
         align = 'left';
         baseline = 'top';
         break;
@@ -1928,6 +2091,86 @@ function renderStationsAndLabels(
     ctx.fillText(labelText, tx, ty);
   }
   ctx.restore();
+
+  // Pass 3: Sleek miniature platform crowding gauges + compact `入場規制` badges
+  if (gaugeRenderedStations.size > 0) {
+    const borderW = Math.max(0.85, 1.0 * clamp(gaugeScale * 0.8, 0.8, 1.2));
+    ctx.save();
+    for (const st of stationsList) {
+      if (!gaugeRenderedStations.has(st.id)) continue;
+      const crowd = crowds?.[st.id];
+      const crowdPct = clamp(crowd?.crowdPct ?? 0, 0, 100);
+      const isRestricted = Boolean(crowd?.entryRestricted);
+      const isCritical = isRestricted || crowdPct >= 80;
+      const isLineMatch = selectedLineId === 'ALL' || lineUsesStation(selectedLineId, st.id);
+      const isSelected = selection.kind === 'STATION' && selection.stationId === st.id;
+      const isHovered = hovered?.kind === 'STATION' && hovered.stationId === st.id;
+      const hasMission = activeMissionByStation.has(st.id);
+
+      const gx = st.x - gaugeW * 0.5;
+      const gy = st.y + (st.isMajorHub ? 13 : 9);
+      const fillColor = getCrowdBarColor(crowdPct, isRestricted);
+
+      ctx.save();
+      ctx.globalAlpha =
+        isLineMatch || isSelected || isHovered || isRestricted || hasMission ? 0.96 : 0.25;
+
+      // Dark matte frame with hairline border
+      drawRoundedRect(ctx, gx, gy, gaugeW, gaugeH, 1.8 * gaugeScale);
+      ctx.fillStyle = COLORS.crowdFrameBg;
+      ctx.fill();
+
+      // Inner proportional fill
+      const pad = borderW;
+      const innerMaxW = Math.max(0, gaugeW - pad * 2);
+      const fillW = crowdPct > 0 ? Math.max(1.5, innerMaxW * (crowdPct / 100)) : 0;
+      if (fillW > 0) {
+        ctx.save();
+        if (isCritical) {
+          ctx.globalAlpha *= 0.72 + crowdPulse * 0.28;
+        }
+        drawRoundedRect(ctx, gx + pad, gy + pad, fillW, Math.max(1, gaugeH - pad * 2), 1.1 * gaugeScale);
+        ctx.fillStyle = fillColor;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // Crisp border (pulses crimson at >=80% or entryRestricted)
+      drawRoundedRect(ctx, gx, gy, gaugeW, gaugeH, 1.8 * gaugeScale);
+      ctx.strokeStyle = isCritical
+        ? `rgba(239, 68, 68, ${(0.58 + crowdPulse * 0.42).toFixed(3)})`
+        : COLORS.crowdFrameBorder;
+      ctx.lineWidth = isCritical ? borderW * 1.3 : borderW;
+      ctx.stroke();
+
+      // Entry restriction badge right beside the gauge
+      if (isRestricted) {
+        ctx.save();
+        const badgeFontPx = clamp(9.2 * gaugeScale, 7.8, 12);
+        ctx.font = `700 ${badgeFontPx.toFixed(1)}px "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif`;
+        const text = '入場規制';
+        const tw = ctx.measureText(text).width;
+        const bw = tw + 7 * gaugeScale;
+        const bh = Math.max(13 * gaugeScale, gaugeH + 6);
+        const bx = gx + gaugeW + 3.5 * gaugeScale;
+        const by = gy + gaugeH * 0.5 - bh * 0.5;
+        drawRoundedRect(ctx, bx, by, bw, bh, 2.5 * gaugeScale);
+        ctx.fillStyle = 'rgba(69, 10, 10, 0.95)';
+        ctx.fill();
+        ctx.strokeStyle = `rgba(239, 68, 68, ${(0.65 + crowdPulse * 0.35).toFixed(3)})`;
+        ctx.lineWidth = Math.max(1, 1.1 * gaugeScale * 0.85);
+        ctx.stroke();
+        ctx.fillStyle = '#FECACA';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(text, bx + bw * 0.5, by + bh * 0.5 + 0.3);
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+    ctx.restore();
+  }
 }
 
 function renderTrains(
@@ -2241,6 +2484,156 @@ function renderIncidents(
   }
 }
 
+function renderMissionBadges(
+  ctx: CanvasRenderingContext2D,
+  frame: LiveRenderFrame,
+  activeMissionByStation: Map<string, DispatchMission>,
+  selectedLineId: LineId | 'ALL',
+  animTimeSec: number,
+): void {
+  if (activeMissionByStation.size === 0) return;
+
+  const pulse = 0.5 + 0.5 * Math.sin(animTimeSec * 5.2);
+  const incidentStationIds = new Set<string>();
+  for (const inc of frame.incidents) {
+    if (!inc.active || inc.resolved) continue;
+    if (inc.stationId && !inc.toStationId && !inc.trainId) {
+      incidentStationIds.add(inc.stationId);
+    }
+  }
+
+  ctx.save();
+  for (const [stId, mission] of activeMissionByStation.entries()) {
+    const st = STATIONS[stId];
+    if (!st) continue;
+    const isLineMatch =
+      selectedLineId === 'ALL' ||
+      mission.lineId === selectedLineId ||
+      lineUsesStation(selectedLineId, stId);
+    const isActive = mission.status === 'ACTIVE';
+    const isHeld = Boolean(frame.stationHeld[stId]);
+    const hasStationInc = incidentStationIds.has(stId);
+
+    // Stack neatly above `抑止` and incident badges to prevent label overlap
+    let yOffset = st.isMajorHub ? 22 : 17;
+    if (isHeld) yOffset += 16;
+    if (hasStationInc) yOffset += 17;
+
+    const label = isActive ? '要請' : '追跡';
+    const bg = isActive ? 'rgba(58, 34, 6, 0.96)' : 'rgba(8, 38, 56, 0.96)';
+    const border = isActive
+      ? `rgba(245, 158, 11, ${(0.7 + pulse * 0.3).toFixed(3)})`
+      : COLORS.missionCyan;
+    const fg = isActive ? '#FDE68A' : '#BAE6FD';
+
+    ctx.globalAlpha = isLineMatch ? 1.0 : 0.55;
+    drawTinyBadge(ctx, st.x, st.y - yOffset, label, bg, border, fg);
+  }
+  ctx.restore();
+}
+
+function renderScorePopups(
+  ctx: CanvasRenderingContext2D,
+  viewW: number,
+  viewH: number,
+  cam: CameraState,
+  popups: ScorePopupEvent[] | undefined,
+): void {
+  if (!popups || popups.length === 0) {
+    if (POPUP_START_MS.size > 0) POPUP_START_MS.clear();
+    return;
+  }
+
+  const nowMs = performance.now();
+  const activeIds = new Set<string>();
+  const stackByCoord = new Map<string, number>();
+
+  ctx.save();
+  ctx.font = '700 12px "Hiragino Sans", "Noto Sans JP", ui-monospace, Consolas, monospace';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+
+  for (const popup of popups) {
+    activeIds.add(popup.id);
+    let startMs = POPUP_START_MS.get(popup.id);
+    if (startMs === undefined) {
+      startMs = nowMs;
+      POPUP_START_MS.set(popup.id, startMs);
+    }
+
+    const durationSec = Math.max(0.5, popup.durationRealSec || 2.2);
+    const elapsedSec = (nowMs - startMs) * 0.001;
+    if (elapsedSec < 0 || elapsedSec >= durationSec) continue;
+
+    const t = clamp(elapsedSec / durationSec, 0, 1);
+    const easeOut = 1 - Math.pow(1 - t, 3);
+    const fadeIn = clamp(t / 0.08, 0.35, 1);
+    const fadeOut = t > 0.62 ? clamp((1 - t) / 0.38, 0, 1) : 1;
+    const alpha = fadeIn * fadeOut;
+    if (alpha <= 0.01) continue;
+
+    const coordKey = `${Math.round(popup.x / 12)}:${Math.round(popup.y / 12)}`;
+    const stackIdx = stackByCoord.get(coordKey) ?? 0;
+    stackByCoord.set(coordKey, stackIdx + 1);
+
+    const sp = worldToScreen(popup.x, popup.y, cam, viewW, viewH);
+    const cx = sp.x;
+    const cy = sp.y - 22 - easeOut * 44 - stackIdx * 24;
+    if (cx < -160 || cx > viewW + 160 || cy < -60 || cy > viewH + 60) continue;
+
+    const palette =
+      popup.tone === 'GOOD'
+        ? { bg: 'rgba(9, 20, 17, 0.94)', border: '#10B981', accent: '#10B981', fg: COLORS.popupGood }
+        : popup.tone === 'WARN'
+          ? { bg: 'rgba(26, 18, 7, 0.94)', border: '#F59E0B', accent: '#F59E0B', fg: COLORS.popupWarn }
+          : { bg: 'rgba(30, 10, 13, 0.94)', border: '#EF4444', accent: '#EF4444', fg: COLORS.popupBad };
+
+    const tw = ctx.measureText(popup.text).width;
+    const pw = tw + 18;
+    const ph = 22;
+    const popScale = t < 0.1 ? 0.9 + (t / 0.1) * 0.1 : 1.0;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(cx, cy);
+    ctx.scale(popScale, popScale);
+
+    // Subtle crisp drop backing for readability over bright tracks
+    drawRoundedRect(ctx, -pw * 0.5, -ph * 0.5 + 1.5, pw, ph, 5);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.52)';
+    ctx.fill();
+
+    // Matte dark pill backing
+    drawRoundedRect(ctx, -pw * 0.5, -ph * 0.5, pw, ph, 5);
+    ctx.fillStyle = palette.bg;
+    ctx.fill();
+    ctx.strokeStyle = palette.border;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // Left semantic accent stripe
+    ctx.fillStyle = palette.accent;
+    ctx.fillRect(-pw * 0.5 + 2.5, -ph * 0.5 + 4, 2.5, ph - 8);
+
+    // Legible popup text with thin dark stroke halo
+    const tx = -pw * 0.5 + 10;
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 2.6;
+    ctx.strokeStyle = '#090E14';
+    ctx.strokeText(popup.text, tx, 0.5);
+    ctx.fillStyle = palette.fg;
+    ctx.fillText(popup.text, tx, 0.5);
+
+    ctx.restore();
+  }
+
+  // Prune timestamps for popups that have left the frame buffer
+  for (const id of POPUP_START_MS.keys()) {
+    if (!activeIds.has(id)) POPUP_START_MS.delete(id);
+  }
+  ctx.restore();
+}
+
 // ============================================================================
 // 10. Main Network Map Render Entrypoint
 // ============================================================================
@@ -2255,6 +2648,7 @@ export function renderNetworkMap(
 ): void {
   if (viewW <= 0 || viewH <= 0) return;
   const animTimeSec = options.animTimeSec ?? frame.simTimeSec;
+  const activeMissionByStation = collectActiveMissionsByStation(frame.activeMissions);
 
   ctx.save();
   // Clear viewport background
@@ -2282,21 +2676,28 @@ export function renderNetworkMap(
   // 5. Boundary portal labels
   renderBoundaryPortals(ctx, options.selectedLineId, cam);
 
-  // 6. Stations (77 passenger + hebikubo-jn junction) & zoom-aware labels
-  renderStationsAndLabels(ctx, frame, options, cam, animTimeSec);
+  // 6. Active mission tactical radar rings (under station icons for crisp hub rings)
+  renderMissionTargetRings(ctx, activeMissionByStation, options.selectedLineId, cam, animTimeSec);
 
-  // 7. Live train capsules
+  // 7. Stations (77 passenger + hebikubo-jn junction), labels & platform crowding gauges
+  renderStationsAndLabels(ctx, frame, options, cam, animTimeSec, activeMissionByStation);
+
+  // 8. Live train capsules
   renderTrains(ctx, frame, options, cam, animTimeSec);
 
-  // 8. Active incident markers
+  // 9. Active incident markers & stacked mission badges
   renderIncidents(ctx, frame, options.selectedLineId, animTimeSec);
+  renderMissionBadges(ctx, frame, activeMissionByStation, options.selectedLineId, animTimeSec);
 
   ctx.restore();
 
-  // 9. Subtle Day / Dawn / Dusk / Night ambient lighting tint overlay (screen-space)
+  // 10. Subtle Day / Dawn / Dusk / Night ambient lighting tint overlay (screen-space)
   const tint = TIME_TINTS[frame.timeOfDayPhase];
   if (tint) {
     ctx.fillStyle = tint;
     ctx.fillRect(0, 0, viewW, viewH);
   }
+
+  // 11. Real-time floating score/impact popups (screen-space for pixel-sharp legibility)
+  renderScorePopups(ctx, viewW, viewH, cam, frame.scorePopups);
 }

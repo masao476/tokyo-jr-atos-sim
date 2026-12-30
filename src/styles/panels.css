@@ -1535,11 +1535,6 @@
    Without modifying their component files.
    ========================================================================== */
 
-/* Hide duplicate map mode buttons under unified center view tabs */
-.atos-center-stage .atos-map-mode-toggle {
-  display: none !important;
-}
-
 .atos-map-toolbar {
   font-family: var(--atos-font-sans);
   flex-wrap: wrap !important;
@@ -1603,15 +1598,230 @@
   font-size: 9px !important;
 }
 
+.atos-right-board-scroll .atos-board-panel {
+  padding: 7px !important;
+}
+
 .atos-right-board-scroll .atos-board-row {
-  grid-template-columns: 4px 36px 40px minmax(64px, 1fr) 28px 48px 34px !important;
-  gap: 4px !important;
-  padding: 5px 6px 5px 4px !important;
+  grid-template-columns: 3px 34px 40px minmax(52px, 1fr) 26px 46px 46px !important;
+  gap: 3px !important;
+  padding: 5px 5px 5px 3px !important;
+}
+
+.atos-right-board-scroll .atos-board-time {
+  font-size: 12px !important;
+}
+
+.atos-right-board-scroll .atos-board-type,
+.atos-right-board-scroll .atos-board-cars,
+.atos-right-board-scroll .atos-board-delay,
+.atos-right-board-scroll .atos-board-status {
+  font-size: 9.5px !important;
+  white-space: nowrap;
 }
 
 .atos-stage-scroll .atos-il-panel,
 .atos-split-bottom .atos-il-panel {
   min-width: 720px;
+}
+
+/* ==========================================================================
+   10. Upgrade v2 Styles: Score/Combo/Trust/Crowd, Voice Controls, Log Speak,
+       Failed Shift Result & MissionOverlay / Assistant Navigator Bar
+   ========================================================================== */
+
+.atos-scenario-title-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.atos-play-label-short,
+.atos-btn-label-short {
+  display: none;
+}
+
+.atos-kpi-score {
+  min-width: 68px;
+}
+
+.atos-score-combo-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--atos-info-soft);
+}
+
+.atos-combo-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  border-radius: 2px;
+  font-size: 9.5px;
+  font-weight: 900;
+  background-color: var(--atos-warn-bg);
+  border: 1px solid var(--atos-warn-border);
+  color: var(--atos-warn-soft);
+  line-height: 1.25;
+}
+
+.atos-kpi-trust {
+  min-width: 66px;
+  gap: 2px;
+}
+
+.atos-trust-track {
+  display: block;
+  width: 100%;
+  height: 4px;
+  border-radius: 2px;
+  background-color: #1d2938;
+  overflow: hidden;
+}
+
+.atos-trust-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  transition: width 180ms ease, background-color 180ms ease;
+}
+
+.atos-crowd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border-radius: var(--atos-radius-sm);
+  border: 1px solid var(--atos-border);
+  background-color: var(--atos-bg-panel-alt);
+  color: var(--atos-text-secondary);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.atos-crowd-chip strong {
+  font-family: var(--atos-font-mono);
+  font-weight: 800;
+  color: var(--atos-text-primary);
+}
+
+.atos-crowd-chip:hover {
+  background-color: var(--atos-bg-elevated);
+  border-color: var(--atos-border-strong);
+}
+
+.atos-crowd-chip.is-warn {
+  background-color: var(--atos-warn-bg);
+  border-color: var(--atos-warn-border);
+  color: var(--atos-warn-soft);
+}
+
+.atos-crowd-chip.is-warn strong {
+  color: var(--atos-warn-soft);
+}
+
+.atos-crowd-chip.is-danger {
+  background-color: var(--atos-danger-bg);
+  border-color: var(--atos-danger-border);
+  color: var(--atos-danger-soft);
+  animation: atos-pulse 1.1s ease-in-out infinite;
+}
+
+.atos-crowd-chip.is-danger strong {
+  color: #fecaca;
+}
+
+.atos-sound-section {
+  border-top: 1px solid var(--atos-border);
+  padding-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.atos-voice-unsupported {
+  font-size: 10px;
+  color: var(--atos-warn-soft);
+  background-color: var(--atos-warn-bg);
+  border: 1px solid var(--atos-warn-border);
+  border-radius: var(--atos-radius-xs);
+  padding: 3px 6px;
+}
+
+.atos-log-speak-btn {
+  margin-left: auto;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--atos-text-secondary);
+  padding: 0 3px;
+  border-radius: 2px;
+  font-size: 10.5px;
+  line-height: 1.2;
+}
+
+.atos-log-speak-btn:hover {
+  background-color: var(--atos-bg-elevated);
+  border-color: var(--atos-border);
+  color: var(--atos-text-primary);
+}
+
+/* Scenario Result Failed State */
+.atos-result-failed-banner {
+  padding: 8px 12px;
+  border-radius: var(--atos-radius-sm);
+  background-color: #3a1216;
+  border: 1px solid var(--atos-danger);
+  color: #fee2e2;
+  font-size: 14px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+
+.atos-result-hero.is-failed {
+  border-color: var(--atos-danger-border);
+  background-color: #1f0e11;
+}
+
+.atos-grade-stamp.grade-FAIL {
+  color: #fecaca;
+  border-color: var(--atos-danger);
+  background-color: #3d1216;
+}
+
+/* MissionOverlay & Assistant Navigator Bar (harmonized with component inline layout) */
+.atos-mission-overlay {
+  font-family: var(--atos-font-sans);
+}
+
+.atos-mission-dock {
+  font-family: var(--atos-font-sans);
+}
+
+.atos-mission-card {
+  backdrop-filter: blur(4px);
+}
+
+.atos-mission-list {
+  scrollbar-width: thin;
+}
+
+.atos-mission-choice-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+  border-color: var(--atos-info) !important;
+}
+
+.atos-mission-icon-btn:hover,
+.atos-mission-focus-btn:hover,
+.atos-mission-speak-btn:hover,
+.atos-mission-toggle-btn:hover,
+.atos-mission-collapsed-pill:hover,
+.atos-nav-bar-toggle:hover {
+  filter: brightness(1.15);
+}
+
+.atos-nav-bar {
+  font-family: var(--atos-font-sans);
 }
 
 @keyframes atos-pulse {
@@ -1624,52 +1834,86 @@
 }
 
 /* Compact TopCommandBar fit for 1280px–1460px screens */
-@media (max-width: 1460px) {
+@media (max-width: 1480px) {
   .atos-topbar {
-    gap: 6px;
-    padding: 0 7px;
+    gap: 5px;
+    padding: 0 6px;
   }
   .atos-topbar-section,
   .atos-topbar-brand-group {
-    gap: 5px;
-  }
-  .atos-scenario-badge {
-    max-width: 168px;
-    padding: 2px 6px;
-  }
-  .atos-clock-box {
-    padding: 2px 6px;
     gap: 4px;
   }
+  .atos-hide-narrow {
+    display: none;
+  }
+  .atos-play-label-full,
+  .atos-btn-label-full {
+    display: none;
+  }
+  .atos-play-label-short,
+  .atos-btn-label-short {
+    display: inline;
+  }
+  .atos-scenario-badge {
+    max-width: 132px;
+    padding: 2px 5px;
+    font-size: 10px;
+  }
+  .atos-brand-title {
+    font-size: 12.5px;
+  }
+  .atos-clock-box {
+    padding: 2px 5px;
+    gap: 3px;
+  }
   .atos-clock-time {
-    font-size: 13.5px;
+    font-size: 12.5px;
   }
   .atos-seg-btn {
-    padding: 3px 5px;
+    padding: 3px 4px;
     font-size: 9.5px;
   }
   .atos-weather-chip {
-    padding: 2px 6px;
-    gap: 4px;
-    font-size: 10px;
+    padding: 2px 5px;
+    gap: 3px;
+    font-size: 9.5px;
   }
   .atos-kpi-strip {
-    gap: 4px;
+    gap: 3px;
   }
   .atos-kpi-item {
-    min-width: 48px;
-    padding: 2px 5px;
+    min-width: 44px;
+    padding: 1px 4px;
+  }
+  .atos-kpi-score {
+    min-width: 58px;
+  }
+  .atos-kpi-trust {
+    min-width: 56px;
   }
   .atos-kpi-value {
-    font-size: 11px;
+    font-size: 10.5px;
+  }
+  .atos-crowd-chip {
+    padding: 2px 5px;
+    font-size: 9.5px;
   }
   .atos-btn--sm {
-    padding: 3px 6px;
-    font-size: 10px;
+    padding: 3px 5px;
+    font-size: 9.5px;
   }
 }
 
-@media (max-width: 1220px) {
+@media (max-width: 1320px) {
+  .atos-hide-compact-kpi {
+    display: none;
+  }
+  .atos-scenario-badge {
+    max-width: 112px;
+  }
+}
+
+@media (max-width: 1160px) {
   .atos-topbar {
     flex-wrap: wrap;
     height: auto;
@@ -1678,6 +1922,10 @@
   }
   .atos-scenario-badge {
     max-width: 150px;
+  }
+  .atos-nav-bar,
+  .atos-nav-bar-wrap {
+    max-width: calc(100% - 20px);
   }
 }
 
