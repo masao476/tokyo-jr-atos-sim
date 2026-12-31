@@ -2396,3 +2396,282 @@
 }
 
 
+
+/* ==========================================================================
+   Phase 1: 3-Stage Safety Guard, Direct Map Minibar, TermTip, Priority Radio
+   ========================================================================== */
+
+.atos-seg-btn.is-danger-active {
+  background-color: #450a0a;
+  border-color: #ef4444;
+  color: #fecaca;
+}
+
+.atos-safety-btn {
+  position: relative;
+  overflow: hidden;
+}
+
+.atos-safety-btn.is-locked {
+  background-color: #162230 !important;
+  border: 1px solid #38bdf8 !important;
+  color: #bae6fd !important;
+  cursor: not-allowed !important;
+}
+
+.atos-safety-btn.is-cover {
+  background: repeating-linear-gradient(
+    -45deg,
+    #3f2a08,
+    #3f2a08 6px,
+    #241705 6px,
+    #241705 12px
+  ) !important;
+  border: 1px solid #f59e0b !important;
+  color: #fde68a !important;
+  user-select: none;
+  touch-action: none;
+}
+
+.atos-safety-btn.is-expert {
+  background-color: #5a0d11 !important;
+  border: 1px solid #ef4444 !important;
+  color: #fee2e2 !important;
+  font-weight: 800;
+}
+
+.atos-safety-cover-bar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  background-color: rgba(239, 68, 68, 0.55);
+  pointer-events: none;
+  transition: width 35ms linear;
+}
+
+.atos-safety-label {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+}
+
+/* Direct Map Mini Action Bar (top-left, clear of legend & mission overlay) */
+.atos-map-minibar {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 6;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  max-width: min(520px, calc(100% - 20px));
+  padding: 5px 8px;
+  border-radius: 5px;
+  background-color: rgba(11, 16, 22, 0.94);
+  border: 1px solid #2c3e52;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.48);
+  font-size: 11px;
+  color: #e2e8f0;
+}
+
+.atos-map-minibar-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 700;
+  padding-right: 4px;
+  border-right: 1px solid #243242;
+  white-space: nowrap;
+}
+
+.atos-map-minibar-btn {
+  padding: 2px 7px;
+  font-size: 10.5px;
+  font-weight: 700;
+  border-radius: 3px;
+  border: 1px solid #33465c;
+  background-color: #141e29;
+  color: #dbe7f3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.atos-map-minibar-btn:hover:not(:disabled) {
+  background-color: #1b2a3b;
+  border-color: #5b7896;
+}
+
+.atos-map-minibar-btn.is-warn {
+  background-color: #2f2008;
+  border-color: #d97706;
+  color: #fde68a;
+}
+
+.atos-map-minibar-btn.is-ok {
+  background-color: #0b2b22;
+  border-color: #10b981;
+  color: #a7f3d0;
+}
+
+.atos-map-minibar-btn.is-danger {
+  background-color: #3a1216;
+  border-color: #dc2626;
+  color: #fecaca;
+}
+
+.atos-map-minibar-btn.is-accent {
+  background-color: #0c2c42;
+  border-color: #38bdf8;
+  color: #bae6fd;
+}
+
+.atos-map-minibar-crowd {
+  font-family: var(--atos-font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background-color: #15212f;
+  border: 1px solid #2d4054;
+}
+
+/* TermTip glossary tooltip */
+.atos-term-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  cursor: help;
+  outline: none;
+}
+
+.atos-term-tip-label {
+  border-bottom: 1px dotted #64748b;
+  color: #cbd5e1;
+}
+
+.atos-term-tip:hover .atos-term-tip-label,
+.atos-term-tip:focus .atos-term-tip-label {
+  color: #7dd3fc;
+  border-bottom-color: #38bdf8;
+}
+
+.atos-term-tip-pop {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: 220px;
+  padding: 6px 8px;
+  border-radius: 4px;
+  background-color: #0b1118;
+  border: 1px solid #38bdf8;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.6);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: #e2e8f0;
+  white-space: normal;
+  pointer-events: none;
+}
+
+/* Returning spare train badge */
+.atos-depot-returning {
+  font-family: var(--atos-font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 2px;
+  border: 1px solid #0284c7;
+  background-color: #082f49;
+  color: #bae6fd;
+  white-space: nowrap;
+}
+
+/* RadioLogPanel pinned emergencies & speaking/positive highlights */
+.atos-radio-pinned {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 6px;
+  background-color: #1f0a0c;
+  border-bottom: 1px solid #7f1d1d;
+}
+
+.atos-radio-pinned-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 3px;
+  border: 1px solid #ef4444;
+  background-color: #361013;
+  color: #fee2e2;
+  font-size: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.atos-radio-pinned-card:hover {
+  background-color: #481519;
+}
+
+.atos-radio-pinned-badge {
+  flex: 0 0 auto;
+  padding: 1px 4px;
+  border-radius: 2px;
+  background-color: #991b1b;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.atos-radio-pinned-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+}
+
+.atos-radio-pinned-eta {
+  flex: 0 0 auto;
+  color: #fde68a;
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.atos-log-entry.is-speaking {
+  border-left: 3px solid #38bdf8;
+  background-color: #0d2233;
+}
+
+.atos-log-speaking-badge {
+  padding: 0 4px;
+  border-radius: 2px;
+  background-color: #0369a1;
+  color: #e0f2fe;
+  font-size: 8.5px;
+  font-weight: 800;
+}
+
+.atos-log-entry.is-positive {
+  border-left: 3px solid #10b981;
+  background-color: #0a2119;
+}
+
+.atos-log-positive-badge {
+  padding: 0 4px;
+  border-radius: 2px;
+  background-color: #065f46;
+  color: #a7f3d0;
+  font-size: 8.5px;
+  font-weight: 800;
+}

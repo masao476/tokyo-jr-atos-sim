@@ -97,15 +97,19 @@ export const COMBO_SCORE_STEP = 0.2;
 export const EXPIRED_TRUST_DELTA = -22;
 export const EXPIRED_CROWD_SPIKE_PCT = 14;
 
+/** 駅係員増員・整理誘導（無料案）の1シフト上限回数および再使用クールダウン */
+export const MAX_CROWD_GUIDANCE_PER_SHIFT = 3;
+export const CROWD_GUIDANCE_COOLDOWN_SEC = 180;
+
 /** 動的混雑緊急要請の選択肢パラメータ */
 export const DYNAMIC_CROWD_MISSION_REWARDS = {
-  EXTRA_DISPATCH_SCORE: 210,
-  EXTRA_DISPATCH_TRUST: 5,
-  EXTRA_DISPATCH_RELIEF_PCT: 24,
-  GUIDE_SCORE: 180,
-  GUIDE_TRUST: 7,
-  GUIDE_RELIEF_PCT: 14,
-  MANUAL_SCORE: 300,
+  EXTRA_DISPATCH_SCORE: 240,
+  EXTRA_DISPATCH_TRUST: 7,
+  EXTRA_DISPATCH_RELIEF_PCT: 26,
+  GUIDE_SCORE: 150,
+  GUIDE_TRUST: 4,
+  GUIDE_RELIEF_PCT: 12,
+  MANUAL_SCORE: 320,
   MANUAL_TRUST: 9,
 } as const;
 
@@ -524,6 +528,8 @@ export class MissionManager {
   private firedScriptedIndices = new Set<number>();
   private lastCrowdMissionByStation = new Map<string, number>();
   private manualExtendedMissionIds = new Set<string>();
+  private crowdGuidanceUsedCount = 0;
+  private lastCrowdGuidanceSec = -Infinity;
   private startTimeSec = 28800;
   private seqCounter = 1;
 
@@ -540,8 +546,28 @@ export class MissionManager {
     this.firedScriptedIndices.clear();
     this.lastCrowdMissionByStation.clear();
     this.manualExtendedMissionIds.clear();
+    this.crowdGuidanceUsedCount = 0;
+    this.lastCrowdGuidanceSec = -Infinity;
     this.startTimeSec = startTimeSec;
     this.seqCounter = 1;
+  }
+
+  getCrowdGuidanceBudget(simTimeSec: number): {
+    remaining: number;
+    max: number;
+    cooldownSec: number;
+  } {
+    const remaining = Math.max(0, MAX_CROWD_GUIDANCE_PER_SHIFT - this.crowdGuidanceUsedCount);
+    const elapsed = simTimeSec - this.lastCrowdGuidanceSec;
+    const cooldownSec =
+      Number.isFinite(elapsed) && elapsed < CROWD_GUIDANCE_COOLDOWN_SEC
+        ? Math.max(0, Math.ceil(CROWD_GUIDANCE_COOLDOWN_SEC - elapsed))
+        : 0;
+    return {
+      remaining,
+      max: MAX_CROWD_GUIDANCE_PER_SHIFT,
+      cooldownSec,
+    };
   }
 
   private getActiveMissionRefs(): DispatchMission[] {
@@ -839,13 +865,26 @@ export class MissionManager {
       });
     }
 
+    const guidanceBudget = this.getCrowdGuidanceBudget(simTimeSec);
+    const guidanceTag =
+      guidanceBudget.remaining <= 0
+        ? '回数上限(0/3)'
+        : guidanceBudget.cooldownSec > 0
+          ? `準備中 ${guidanceBudget.cooldownSec}s`
+          : `残${guidanceBudget.remaining}/${guidanceBudget.max}回 · 停車+8秒`;
+    const guidanceDesc =
+      guidanceBudget.remaining <= 0
+        ? '今シフトの係員増員・整理誘導は上限回数に達しました。臨時特発または手動対応を選択してください。'
+        : guidanceBudget.cooldownSec > 0
+          ? `現場係員を再配置中です（あと約${guidanceBudget.cooldownSec}秒）。臨時特発または手動対応も選択可能です。`
+          : '予備編成を温存し、ホーム係員の整理誘導で混雑を緩和します（代償: 停車中列車+8秒・1シフト3回まで）。';
+
     choices.push(
       {
         id: 'crowd-guidance',
         label: '駅係員増員・整理誘導',
-        tag: '予備温存 / 信頼重視',
-        description:
-          '車両基地の予備編成を温存し、ホーム係員増員と乗車整理で信頼を維持しつつ混雑を緩和します（緩和幅は臨時特発より控えめ）。',
+        tag: guidanceTag,
+        description: guidanceDesc,
         commands: [],
         rewardScore: DYNAMIC_CROWD_MISSION_REWARDS.GUIDE_SCORE,
         trustDelta: DYNAMIC_CROWD_MISSION_REWARDS.GUIDE_TRUST,
@@ -1041,6 +1080,37 @@ export class MissionManager {
       return depotUnavailableResult;
     }
 
+    // 無料「係員増員・整理誘導」の1シフト上限およびクールダウン検証
+    if (choice.id === 'crowd-guidance') {
+      const budget = this.getCrowdGuidanceBudget(simTimeSec);
+      if (budget.remaining <= 0) {
+        return {
+          ok: false,
+          code: 'GUIDANCE_UNAVAILABLE',
+          message: '今シフトの係員増員・整理誘導は上限回数（3回）に達しました。臨時特発または手動対応を選択してください。',
+          scoreDelta: 0,
+          trustDelta: 0,
+          comboAfter: comboBefore,
+          audioCue: 'BLOCK_REJECT',
+          popups: [],
+          crowdReliefs: [],
+        };
+      }
+      if (budget.cooldownSec > 0) {
+        return {
+          ok: false,
+          code: 'GUIDANCE_UNAVAILABLE',
+          message: `係員を再配置中です（あと約${budget.cooldownSec}秒）。待機するか別の対応案を選択してください。`,
+          scoreDelta: 0,
+          trustDelta: 0,
+          comboAfter: comboBefore,
+          audioCue: 'BLOCK_REJECT',
+          popups: [],
+          crowdReliefs: [],
+        };
+      }
+    }
+
     const isDynamicCrowd = mission.id.startsWith('mission-crowd-');
     const resolvedCommands: DispatchCommand[] = [];
     const spareAdjust = new Map<string, number>();
@@ -1110,6 +1180,11 @@ export class MissionManager {
       }
     }
 
+    if (choice.id === 'crowd-guidance') {
+      this.crowdGuidanceUsedCount += 1;
+      this.lastCrowdGuidanceSec = simTimeSec;
+    }
+
     if (choice.crowdReliefPct && choice.crowdReliefPct > 0) {
       crowdReliefs.push({ stationId: mission.stationId, pct: choice.crowdReliefPct });
     }
@@ -1119,7 +1194,7 @@ export class MissionManager {
 
     const scoreDelta = Math.round(choice.rewardScore * (1 + comboBefore * COMBO_SCORE_STEP));
     const trustDelta = choice.trustDelta;
-    const comboAfter = comboBefore + 1;
+    const comboAfter = trustDelta < 0 ? 0 : comboBefore + 1;
 
     const stationLabel = formatStationLabel(mission.stationId);
     const message =
@@ -1141,19 +1216,20 @@ export class MissionManager {
       },
     ];
 
+    const callback = this.buildResolutionCallback(mission, choice, stationLabel);
     const speechItem: SpeechQueueItem = {
       id: this.nextId('speech'),
       category: 'MISSION',
       priority: 'NORMAL',
-      speakerRole: 'DISPATCH',
-      text: `指令了解。${stationLabel}の対応を完了しました。`,
+      speakerRole: callback.speakerRole,
+      text: callback.text,
       simTimeSec,
     };
 
     return {
       ok: true,
       code: 'MISSION_RESOLVED',
-      message,
+      message: `${message} — ${callback.text}`,
       scoreDelta,
       trustDelta,
       comboAfter,
@@ -1161,6 +1237,50 @@ export class MissionManager {
       popups,
       speechItem,
       crowdReliefs,
+    };
+  }
+
+  private buildResolutionCallback(
+    mission: DispatchMission,
+    choice: MissionChoice | undefined,
+    stationLabel: string,
+  ): { speakerRole: SpeechQueueItem['speakerRole']; text: string } {
+    const speakerRole = inferSpeakerRole(mission.requester, mission.kind, 'NORMAL');
+    const usesExtra = choice?.commands.some((c) => c.type === 'DISPATCH_EXTRA') ?? false;
+    const usesCaution =
+      choice?.commands.some(
+        (c) =>
+          (c.type === 'RESUME_STATION' || c.type === 'RESUME_SECTION' || c.type === 'RESUME_TRAIN') &&
+          c.caution25 === true,
+      ) ?? false;
+
+    if (usesExtra) {
+      return {
+        speakerRole: speakerRole === 'EMERGENCY' ? 'STATION' : speakerRole,
+        text: `${stationLabel}より感謝：臨時特発を確認しました。ホームの滞留が引き始めています！`,
+      };
+    }
+    if (usesCaution) {
+      return {
+        speakerRole: 'DRIVER',
+        text: `運転士了解：安全確認運転で再開します。ありがとうございます。`,
+      };
+    }
+    if (choice?.id === 'crowd-guidance') {
+      return {
+        speakerRole: 'STATION',
+        text: `${stationLabel}より報告：増員誘導によりお客様の整列が整いました。ご手配ありがとうございます。`,
+      };
+    }
+    if (choice && choice.trustDelta < 0) {
+      return {
+        speakerRole: 'CONDUCTOR',
+        text: `車掌より報告：現場では安全懸念の声もあります。以降の慎重なご判断をお願いします。`,
+      };
+    }
+    return {
+      speakerRole: speakerRole === 'EMERGENCY' ? 'STATION' : speakerRole,
+      text: `${mission.requester}より感謝：${stationLabel}の現場状況が安定しました。ありがとうございました！`,
     };
   }
 
@@ -1206,21 +1326,20 @@ export class MissionManager {
       },
     ];
 
+    const callback = this.buildResolutionCallback(matched, manualChoice, stationLabel);
     const speechItem: SpeechQueueItem = {
       id: this.nextId('speech'),
       category: 'MISSION',
       priority: 'HIGH',
-      speakerRole: 'DISPATCH',
-      text: fromManualSteps
-        ? `手動全手順達成。${stationLabel}の要請を解決しました。`
-        : `手動指令成功。${stationLabel}の要請を解決しました。`,
+      speakerRole: callback.speakerRole,
+      text: `${popupLabel}${callback.text}`,
       simTimeSec,
     };
 
     return {
       ok: true,
       code: 'MANUAL_MISSION_RESOLVED',
-      message: `${popupLabel}${stationLabel}の要請（${matched.title}）を解決しました。`,
+      message: `${popupLabel}${stationLabel}の要請（${matched.title}）を解決しました。${callback.text}`,
       scoreDelta,
       trustDelta,
       comboAfter,

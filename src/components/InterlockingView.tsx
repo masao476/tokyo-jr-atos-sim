@@ -18,6 +18,7 @@ import type {
   JunctionPriorityMode,
   LineId,
   PlatformTrack,
+  SafetyGuardLevel,
   SignalAspect,
   SignalSystem,
   StationCrowdState,
@@ -33,8 +34,15 @@ import { LINES } from '../sim/data/lines';
 import { MAJOR_HUB_IDS, STATIONS } from '../sim/data/stations';
 import { getValidDirectionsForDepot } from '../sim/dispatch';
 import { platformSupportsLineDir } from '../sim/interlocking';
-import { getTrainFatalBlockers, type SafetyEvalContext } from '../sim/safety';
+import {
+  getRouteFatalBlockers,
+  getStationFatalBlockers,
+  getTrainFatalBlockers,
+  type SafetyEvalContext,
+} from '../sim/safety';
 import { formatSignalIndication } from '../sim/signaling';
+import SafetyActionButton from './SafetyActionButton';
+import TermTip from './TermTip';
 
 export interface InterlockingViewProps {
   stationId: string;
@@ -54,6 +62,8 @@ export interface InterlockingViewProps {
   stationHeld?: Record<string, boolean>;
   scopedStationHolds?: Record<string, boolean>;
   network?: TrackNetwork;
+  safetyGuardLevel?: SafetyGuardLevel;
+  onSafetyBlockedNotice?: (msg: string) => void;
 }
 
 type RouteFilterMode = 'ALL' | 'HOME' | 'STARTER' | 'SPECIAL';
@@ -457,6 +467,8 @@ export function InterlockingView({
   stationHeld: _stationHeld,
   scopedStationHolds: _scopedStationHolds,
   network,
+  safetyGuardLevel = 'APPRENTICE',
+  onSafetyBlockedNotice,
 }: InterlockingViewProps): React.ReactElement {
   const [selectedPlatformId, setSelectedPlatformId] = useState<string | null>(null);
   const [hoveredSignalId, setHoveredSignalId] = useState<string | null>(null);
@@ -505,6 +517,12 @@ export function InterlockingView({
       weather: weather ?? DEFAULT_IL_WEATHER,
     };
   }, [network, blocks, stationLayouts, junctionPriority, trains, incidents, weather]);
+
+  const getBlockerRemainingSec = (blocker: { incidentId?: string } | null | undefined): number | null => {
+    if (!blocker?.incidentId || !incidents) return null;
+    const inc = incidents.find((i) => i.id === blocker.incidentId && i.active && !i.resolved);
+    return inc ? inc.remainingSec : null;
+  };
 
   const depotById = useMemo(() => {
     const map = new Map<DepotId, DepotSnapshotEntry>();
@@ -1391,23 +1409,32 @@ export function InterlockingView({
             >
               駅抑止
             </button>
-            <button
-              type="button"
-              className="atos-il-action-btn"
-              onClick={() => onDispatch({ type: 'RESUME_STATION', stationId })}
-              style={{
-                padding: '2px 7px',
-                fontSize: 10,
-                fontWeight: 600,
-                color: '#A7F3D0',
-                backgroundColor: '#0D261F',
-                border: '1px solid #065F46',
-                borderRadius: 3,
-                cursor: 'pointer',
-              }}
-            >
-              解除
-            </button>
+            {(() => {
+              const stBlocker = getStationFatalBlockers(stationId, undefined, undefined, safetyCtx)[0] ?? null;
+              return (
+                <SafetyActionButton
+                  guardLevel={safetyGuardLevel}
+                  fatalBlocker={stBlocker}
+                  remainingSec={getBlockerRemainingSec(stBlocker)}
+                  onBlockedNotice={onSafetyBlockedNotice}
+                  dataSafetyRole="il-resume-station"
+                  className="atos-il-action-btn"
+                  onExecute={() => onDispatch({ type: 'RESUME_STATION', stationId })}
+                  style={{
+                    padding: '2px 7px',
+                    fontSize: 10,
+                    fontWeight: 600,
+                    color: '#A7F3D0',
+                    backgroundColor: '#0D261F',
+                    border: '1px solid #065F46',
+                    borderRadius: 3,
+                    cursor: 'pointer',
+                  }}
+                >
+                  解除
+                </SafetyActionButton>
+              );
+            })()}
           </div>
         </div>
       </div>
@@ -2310,40 +2337,58 @@ export function InterlockingView({
                     ⛔ 安全確認中・再開厳禁
                   </span>
                 )}
-                <button
-                  type="button"
-                  className="atos-il-action-btn"
-                  title={
-                    hasFatalBlocker
-                      ? `警告：${resumeBlockers[0].title}（強行再開すると重大保安事故・即業務停止）`
-                      : undefined
-                  }
-                  onClick={() =>
-                    onDispatch(
-                      held
-                        ? { type: 'RESUME_TRAIN', trainId: targetTrain.id }
-                        : { type: 'HOLD_TRAIN', trainId: targetTrain.id },
-                    )
-                  }
-                  style={{
-                    padding: '3px 8px',
-                    fontSize: 11,
-                    fontWeight: 700,
-                    color: hasFatalBlocker ? '#FEE2E2' : held ? '#A7F3D0' : '#FCA5A5',
-                    backgroundColor: hasFatalBlocker ? '#7F1D1D' : held ? '#064E3B' : '#450A0A',
-                    border: hasFatalBlocker
-                      ? '1px solid #EF4444'
-                      : held
-                        ? '1px solid #34D399'
-                        : '1px solid #DC2626',
-                    borderRadius: 3,
-                    cursor: 'pointer',
-                  }}
-                >
-                  {held
-                    ? `${targetTrain.trainNumber} 抑止解除`
-                    : `${targetTrain.trainNumber} 抑止`}
-                </button>
+                {held ? (
+                  <SafetyActionButton
+                    guardLevel={safetyGuardLevel}
+                    fatalBlocker={resumeBlockers[0] ?? null}
+                    remainingSec={getBlockerRemainingSec(resumeBlockers[0])}
+                    onBlockedNotice={onSafetyBlockedNotice}
+                    dataSafetyRole="il-resume-train"
+                    className="atos-il-action-btn"
+                    title={
+                      hasFatalBlocker
+                        ? `警告：${resumeBlockers[0].title}（強行再開すると重大保安事故・即業務停止）`
+                        : undefined
+                    }
+                    onExecute={() =>
+                      onDispatch({ type: 'RESUME_TRAIN', trainId: targetTrain.id })
+                    }
+                    style={{
+                      padding: '3px 8px',
+                      fontSize: 11,
+                      fontWeight: 700,
+                      color: hasFatalBlocker ? '#FEE2E2' : '#A7F3D0',
+                      backgroundColor: hasFatalBlocker ? '#7F1D1D' : '#064E3B',
+                      border: hasFatalBlocker
+                        ? '1px solid #EF4444'
+                        : '1px solid #34D399',
+                      borderRadius: 3,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {`${targetTrain.trainNumber} 抑止解除`}
+                  </SafetyActionButton>
+                ) : (
+                  <button
+                    type="button"
+                    className="atos-il-action-btn"
+                    onClick={() =>
+                      onDispatch({ type: 'HOLD_TRAIN', trainId: targetTrain.id })
+                    }
+                    style={{
+                      padding: '3px 8px',
+                      fontSize: 11,
+                      fontWeight: 700,
+                      color: '#FCA5A5',
+                      backgroundColor: '#450A0A',
+                      border: '1px solid #DC2626',
+                      borderRadius: 3,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {`${targetTrain.trainNumber} 抑止`}
+                  </button>
+                )}
               </>
             );
           })()}
@@ -2411,6 +2456,14 @@ export function InterlockingView({
                 >
                   予備 {spare}本
                 </span>
+                {(info?.returningCount ?? 0) > 0 && info?.nextSpareReturnSec != null && (
+                  <span
+                    className="atos-depot-returning tabular"
+                    title={`帰庫・再整備中 ${info.returningCount}本`}
+                  >
+                    復帰あと{Math.max(1, Math.ceil(info.nextSpareReturnSec / 60))}分
+                  </span>
+                )}
                 {dl.supportedLines.length > 1 ? (
                   <select
                     aria-label={`${dl.label} 出区路線`}
@@ -2524,8 +2577,9 @@ export function InterlockingView({
             gap: 6,
           }}
         >
-          <span style={{ fontSize: 11, fontWeight: 700, color: '#CBD5E1' }}>
-            {`進路手動設定 (${filteredRoutes.length}/${layout.routes.length})`}
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700, color: '#CBD5E1' }}>
+            <span>{`進路手動設定 (${filteredRoutes.length}/${layout.routes.length})`}</span>
+            <TermTip term="進路鎖錠" />
           </span>
           {layout.routes.length > 8 && (
             <div style={{ display: 'inline-flex', gap: 3 }}>
@@ -2580,6 +2634,9 @@ export function InterlockingView({
               (bid) => (blocks[bid]?.occupiedByTrainIds.length ?? 0) > 0,
             );
             const sigHeld = Boolean(signalById.get(r.signalId)?.heldByDispatcher);
+            const routeBlocker = !r.locked
+              ? getRouteFatalBlockers(stationId, r.id, safetyCtx)[0] ?? null
+              : null;
             const compatibleSelectedTrainId =
               selectedTrain &&
               selectedTrain.state !== 'FINISHED' &&
@@ -2597,6 +2654,11 @@ export function InterlockingView({
               statusColor = '#6EE7B7';
               bg = '#073125';
               border = '#34D399';
+            } else if (routeBlocker) {
+              statusText = '安全確認未完了';
+              statusColor = '#FEE2E2';
+              bg = '#450A0A';
+              border = '#EF4444';
             } else if (hasSuspended) {
               statusText = '見合';
               statusColor = '#FCA5A5';
@@ -2622,6 +2684,46 @@ export function InterlockingView({
               statusColor = '#FBBF24';
               bg = '#241B0B';
               border = '#78350F';
+            }
+
+            if (routeBlocker) {
+              return (
+                <SafetyActionButton
+                  key={r.id}
+                  guardLevel={safetyGuardLevel}
+                  fatalBlocker={routeBlocker}
+                  remainingSec={getBlockerRemainingSec(routeBlocker)}
+                  onBlockedNotice={onSafetyBlockedNotice}
+                  dataSafetyRole="il-manual-route"
+                  className="atos-il-route-btn atos-il-route-btn--hazard"
+                  title={`${r.label} (${r.id}) | ⛔ ${routeBlocker.title}`}
+                  onExecute={() =>
+                    onDispatch({
+                      type: 'MANUAL_SET_ROUTE',
+                      stationId,
+                      routeId: r.id,
+                      trainId: compatibleSelectedTrainId,
+                    })
+                  }
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '2px 7px',
+                    fontSize: 10,
+                    color: '#FEE2E2',
+                    backgroundColor: bg,
+                    border: `1px solid ${border}`,
+                    borderLeftWidth: 3,
+                    borderLeftColor: '#EF4444',
+                    borderRadius: 3,
+                    cursor: 'pointer',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {r.label} {statusText}
+                </SafetyActionButton>
+              );
             }
 
             return (

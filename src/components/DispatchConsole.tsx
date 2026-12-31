@@ -29,6 +29,7 @@ import type {
   IncidentState,
   JunctionPriorityMode,
   LineId,
+  SafetyGuardLevel,
   SelectionState,
   SignalAspect,
   StationLayout,
@@ -38,6 +39,8 @@ import type {
   TrainType,
   WeatherState,
 } from '../sim/types';
+import SafetyActionButton from './SafetyActionButton';
+import TermTip from './TermTip';
 
 export interface DispatchConsoleProps {
   selection: SelectionState;
@@ -53,6 +56,10 @@ export interface DispatchConsoleProps {
   incidents?: IncidentState[];
   weather?: WeatherState;
   network?: TrackNetwork;
+  safetyGuardLevel?: SafetyGuardLevel;
+  onSafetyBlockedNotice?: (msg: string) => void;
+  showAdvancedTabs?: boolean;
+  onToggleAdvancedTabs?: () => void;
   onDispatch: (cmd: DispatchCommand) => void;
   onOpenInterlocking: (stationId: string) => void;
 }
@@ -203,6 +210,10 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   incidents,
   weather,
   network,
+  safetyGuardLevel = 'APPRENTICE',
+  onSafetyBlockedNotice,
+  showAdvancedTabs = false,
+  onToggleAdvancedTabs,
   onDispatch,
   onOpenInterlocking,
 }) => {
@@ -212,7 +223,6 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   const [targetPlatStationId, setTargetPlatStationId] = useState('');
   const [targetPlatformId, setTargetPlatformId] = useState('');
   const [stationScope, setStationScope] = useState('');
-  const [armedScopedHoldKey, setArmedScopedHoldKey] = useState<string | null>(null);
   const [sectionDirection, setSectionDirection] = useState<'ALL' | DirectionId>('ALL');
   const [depotSelections, setDepotSelections] = useState<
     Partial<Record<DepotId, { lineId: LineId; direction: DirectionId }>>
@@ -228,13 +238,20 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
   const selectedStationKey = selection.kind === 'STATION' ? selection.stationId : '';
   useEffect(() => {
     setStationScope('');
-    setArmedScopedHoldKey(null);
   }, [selectedStationKey]);
 
   const selectedSectionKey = selection.kind === 'SECTION' ? selection.sectionKey : '';
   useEffect(() => {
     setSectionDirection('ALL');
   }, [selectedSectionKey]);
+
+  const getBlockerRemainingSec = (
+    blocker: { incidentId?: string } | null | undefined,
+  ): number | null => {
+    if (!blocker?.incidentId || !incidents) return null;
+    const inc = incidents.find((i) => i.id === blocker.incidentId && i.active && !i.resolved);
+    return inc ? inc.remainingSec : null;
+  };
 
   const safetyCtx = useMemo<SafetyEvalContext>(() => {
     const trainsById: Record<string, TrainState> = {};
@@ -411,6 +428,12 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
     (m) => throughServices[m.key] !== m.normalIsTrue,
   ).length;
 
+  const showThroughTab =
+    safetyGuardLevel !== 'APPRENTICE' ||
+    showAdvancedTabs ||
+    abnormalThroughCount > 0 ||
+    tab === 'THROUGH';
+
   return (
     <section className="atos-console" aria-label="運転整理コンソール">
       <div className="atos-console-tabs" role="tablist">
@@ -423,21 +446,37 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
         >
           運転整理
         </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'THROUGH'}
-          className={`atos-dock-tab ${tab === 'THROUGH' ? 'is-active' : ''}`}
-          onClick={() => setTab('THROUGH')}
-          title="直通切替（系統分離）"
-        >
-          直通切替
-          {abnormalThroughCount > 0 && (
-            <span className="atos-badge-dot" style={{ backgroundColor: 'var(--atos-warn)', color: '#0b1016' }}>
-              {abnormalThroughCount}
-            </span>
-          )}
-        </button>
+        {showThroughTab ? (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'THROUGH'}
+            className={`atos-dock-tab ${tab === 'THROUGH' ? 'is-active' : ''}`}
+            onClick={() => setTab('THROUGH')}
+            title="直通切替（系統分離）"
+          >
+            直通切替
+            {abnormalThroughCount > 0 && (
+              <span className="atos-badge-dot" style={{ backgroundColor: 'var(--atos-warn)', color: '#0b1016' }}>
+                {abnormalThroughCount}
+              </span>
+            )}
+          </button>
+        ) : (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={false}
+            className="atos-dock-tab"
+            onClick={() => {
+              onToggleAdvancedTabs?.();
+              setTab('THROUGH');
+            }}
+            title="上級タブ（直通切替・系統分離）を表示"
+          >
+            直通切替 +
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -608,7 +647,10 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 {/* D-ATC/CS-ATC Notch Strip OR ATS-P 5-Aspect Lamp Strip */}
                 <div className="atos-atc-strip-wrap" aria-label={ind.isAtc ? `${ind.system} 車内信号` : 'ATS-P 地上信号'}>
                   <div className="atos-atc-strip-label">
-                    <span>{ind.isAtc ? `${ind.system} 車内信号` : 'ATS-P 地上信号'}</span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <TermTip term={ind.isAtc ? ind.system : 'ATS-P'} />
+                      <span>{ind.isAtc ? '車内信号' : '地上信号'}</span>
+                    </span>
                     <span className="tabular" style={{ color: ind.color, fontWeight: 800 }}>
                       {ind.fullLabel}
                     </span>
@@ -729,18 +771,26 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   >
                     抑止
                   </button>
-                  <button
-                    type="button"
+                  <SafetyActionButton
+                    guardLevel={safetyGuardLevel}
+                    fatalBlocker={trainBlockers[0] ?? null}
+                    remainingSec={getBlockerRemainingSec(trainBlockers[0])}
+                    onBlockedNotice={onSafetyBlockedNotice}
+                    dataSafetyRole="console-resume-train"
                     className="atos-btn atos-btn--sm atos-btn--ok"
-                    onClick={() => onDispatch({ type: 'RESUME_TRAIN', trainId: selectedTrain.id })}
+                    onExecute={() => onDispatch({ type: 'RESUME_TRAIN', trainId: selectedTrain.id })}
                   >
                     運転再開
-                  </button>
+                  </SafetyActionButton>
                 </div>
-                <button
-                  type="button"
+                <SafetyActionButton
+                  guardLevel={safetyGuardLevel}
+                  fatalBlocker={trainBlockers[0] ?? null}
+                  remainingSec={getBlockerRemainingSec(trainBlockers[0])}
+                  onBlockedNotice={onSafetyBlockedNotice}
+                  dataSafetyRole="console-resume-train-25"
                   className="atos-btn atos-btn--sm"
-                  onClick={() =>
+                  onExecute={() =>
                     onDispatch({
                       type: 'RESUME_TRAIN',
                       trainId: selectedTrain.id,
@@ -749,13 +799,13 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   }
                 >
                   安全確認 25km/h で再開
-                </button>
+                </SafetyActionButton>
               </div>
 
               {/* Short Turn */}
               <div className="atos-console-section">
                 <div className="atos-section-label">
-                  <span>途中打切り＆折返し</span>
+                  <TermTip term="打切り折返し" label="途中打切り＆折返し" />
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 3, fontWeight: 500, cursor: 'pointer' }}>
                     <input
                       type="checkbox"
@@ -1023,7 +1073,6 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                       safetyCtx,
                     );
                     const isHazard = pillBlockers.length > 0;
-                    const isArmed = armedScopedHoldKey === h.key;
                     return (
                       <span
                         key={h.key}
@@ -1032,7 +1081,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                           isHazard
                             ? {
                                 borderColor: '#EF4444',
-                                backgroundColor: isArmed ? '#450A0A' : '#2C1114',
+                                backgroundColor: '#2C1114',
                                 color: '#FCA5A5',
                               }
                             : undefined
@@ -1041,35 +1090,31 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                         <span>
                           {isHazard ? '⛔ ' : ''}
                           {lineShort} {dirText} 抑止中
-                          {isArmed ? '（再押下で強行解除）' : ''}
                         </span>
-                        <button
-                          type="button"
+                        <SafetyActionButton
+                          guardLevel={safetyGuardLevel}
+                          fatalBlocker={pillBlockers[0] ?? null}
+                          remainingSec={getBlockerRemainingSec(pillBlockers[0])}
+                          onBlockedNotice={onSafetyBlockedNotice}
+                          dataSafetyRole="console-scoped-hold-release"
                           className="atos-scoped-hold-release"
                           title={
                             isHazard
-                              ? isArmed
-                                ? `警告：再クリックで強行解除（${pillBlockers[0].title}）`
-                                : `安全確認中（${pillBlockers[0].title}）。解除するには2回クリック`
+                              ? `安全確認中（${pillBlockers[0].title}）`
                               : `${lineShort} ${dirText}の抑止を解除`
                           }
-                          aria-label={`${lineShort} ${dirText}の抑止を解除`}
-                          onClick={() => {
-                            if (isHazard && !isArmed) {
-                              setArmedScopedHoldKey(h.key);
-                              return;
-                            }
-                            setArmedScopedHoldKey(null);
+                          ariaLabel={`${lineShort} ${dirText}の抑止を解除`}
+                          onExecute={() =>
                             onDispatch({
                               type: 'RESUME_STATION',
                               stationId: st.id,
                               lineId: h.lineId,
                               direction: h.direction,
-                            });
-                          }}
+                            })
+                          }
                         >
-                          {isArmed ? '!' : '×'}
-                        </button>
+                          ×
+                        </SafetyActionButton>
                       </span>
                     );
                   })}
@@ -1131,10 +1176,14 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 >
                   {scopedLineId ? '選択範囲を抑止' : '駅抑止'}
                 </button>
-                <button
-                  type="button"
+                <SafetyActionButton
+                  guardLevel={safetyGuardLevel}
+                  fatalBlocker={stationBlockers[0] ?? null}
+                  remainingSec={getBlockerRemainingSec(stationBlockers[0])}
+                  onBlockedNotice={onSafetyBlockedNotice}
+                  dataSafetyRole="console-resume-station"
                   className="atos-btn atos-btn--sm atos-btn--ok"
-                  onClick={() =>
+                  onExecute={() =>
                     onDispatch({
                       type: 'RESUME_STATION',
                       stationId: st.id,
@@ -1143,12 +1192,16 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   }
                 >
                   {scopedLineId ? '選択範囲を解除' : '駅抑止解除'}
-                </button>
+                </SafetyActionButton>
               </div>
-              <button
-                type="button"
+              <SafetyActionButton
+                guardLevel={safetyGuardLevel}
+                fatalBlocker={stationBlockers[0] ?? null}
+                remainingSec={getBlockerRemainingSec(stationBlockers[0])}
+                onBlockedNotice={onSafetyBlockedNotice}
+                dataSafetyRole="console-resume-station-25"
                 className="atos-btn atos-btn--sm"
-                onClick={() =>
+                onExecute={() =>
                   onDispatch({
                     type: 'RESUME_STATION',
                     stationId: st.id,
@@ -1158,7 +1211,7 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 }
               >
                 {scopedLineId ? '選択範囲 安全確認 25km/h 再開' : '安全確認 25km/h 再開'}
-              </button>
+              </SafetyActionButton>
 
               {isHebikubo && (
                 <div style={{ marginTop: 4, paddingTop: 6, borderTop: '1px solid var(--atos-border-subtle)' }}>
@@ -1306,10 +1359,14 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                 >
                   運転見合わせ
                 </button>
-                <button
-                  type="button"
+                <SafetyActionButton
+                  guardLevel={safetyGuardLevel}
+                  fatalBlocker={sectionBlockers[0] ?? null}
+                  remainingSec={getBlockerRemainingSec(sectionBlockers[0])}
+                  onBlockedNotice={onSafetyBlockedNotice}
+                  dataSafetyRole="console-resume-section"
                   className="atos-btn atos-btn--sm atos-btn--ok"
-                  onClick={() =>
+                  onExecute={() =>
                     onDispatch({
                       type: 'RESUME_SECTION',
                       lineId: selection.lineId,
@@ -1321,12 +1378,14 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   }
                 >
                   運転再開 (25km確認)
-                </button>
+                </SafetyActionButton>
               </div>
 
               <div style={{ marginTop: 4 }}>
                 <div className="atos-section-label" style={{ marginBottom: 4 }}>
-                  <span>徐行規制 (TSR)</span>
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                    徐行規制 (<TermTip term="TSR" />)
+                  </span>
                   <span className="tabular" style={{ color: sectionInfo.minTsr !== null ? 'var(--atos-warn-soft)' : 'var(--atos-text-muted)' }}>
                     {sectionInfo.minTsr !== null ? `現在 ${sectionInfo.minTsr}km/h` : '規制なし'}
                   </span>
@@ -1337,10 +1396,19 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                   </div>
                 )}
                 <div className="atos-btn-grid-4">
-                  <button
-                    type="button"
+                  <SafetyActionButton
+                    guardLevel={safetyGuardLevel}
+                    fatalBlocker={getTsrFatalBlocker(
+                      selection.lineId,
+                      selection.fromStationId,
+                      selection.toStationId,
+                      null,
+                      safetyCtx,
+                    )}
+                    onBlockedNotice={onSafetyBlockedNotice}
+                    dataSafetyRole="console-tsr-clear"
                     className={`atos-btn atos-btn--xs ${sectionInfo.minTsr === null ? 'atos-btn--active' : ''}`}
-                    onClick={() =>
+                    onExecute={() =>
                       onDispatch({
                         type: 'SET_TSR',
                         lineId: selection.lineId,
@@ -1352,27 +1420,42 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
                     }
                   >
                     解除
-                  </button>
-                  {[25, 45, 60].map((spd) => (
-                    <button
-                      key={spd}
-                      type="button"
-                      className={`atos-btn atos-btn--xs tabular ${sectionInfo.minTsr === spd ? 'atos-btn--warn' : ''}`}
-                      onClick={() =>
-                        onDispatch({
-                          type: 'SET_TSR',
-                          lineId: selection.lineId,
-                          fromStationId: selection.fromStationId,
-                          toStationId: selection.toStationId,
-                          ...dirPayload,
-                          speedKmh: spd,
-                          reason: `${spd}km/h 徐行手配`,
-                        })
-                      }
-                    >
-                      {spd}km
-                    </button>
-                  ))}
+                  </SafetyActionButton>
+                  {[25, 45, 60].map((spd) => {
+                    const spdBlocker =
+                      spd > 45
+                        ? getTsrFatalBlocker(
+                            selection.lineId,
+                            selection.fromStationId,
+                            selection.toStationId,
+                            spd,
+                            safetyCtx,
+                          )
+                        : null;
+                    return (
+                      <SafetyActionButton
+                        key={spd}
+                        guardLevel={safetyGuardLevel}
+                        fatalBlocker={spdBlocker}
+                        onBlockedNotice={onSafetyBlockedNotice}
+                        dataSafetyRole={`console-tsr-${spd}`}
+                        className={`atos-btn atos-btn--xs tabular ${sectionInfo.minTsr === spd ? 'atos-btn--warn' : ''}`}
+                        onExecute={() =>
+                          onDispatch({
+                            type: 'SET_TSR',
+                            lineId: selection.lineId,
+                            fromStationId: selection.fromStationId,
+                            toStationId: selection.toStationId,
+                            ...dirPayload,
+                            speedKmh: spd,
+                            reason: `${spd}km/h 徐行手配`,
+                          })
+                        }
+                      >
+                        {spd}km
+                      </SafetyActionButton>
+                    );
+                  })}
                 </div>
               </div>
             </div>
@@ -1435,12 +1518,21 @@ export const DispatchConsole: React.FC<DispatchConsoleProps> = ({
               const isEmpty = depot.spareCount <= 0;
               const coolingSec = Math.ceil(depot.cooldownRemainingSec ?? 0);
               const isCooling = coolingSec > 0;
+              const returningCount = depot.returningCount ?? 0;
 
               return (
                 <div key={depot.id} className="atos-depot-card">
                   <div className="atos-depot-head">
                     <span className="atos-depot-name">{depot.nameJa}</span>
                     <div className="atos-depot-badges">
+                      {returningCount > 0 && depot.nextSpareReturnSec != null && (
+                        <span
+                          className="atos-depot-returning tabular"
+                          title={`帰庫・再整備中の予備編成 ${returningCount}本`}
+                        >
+                          帰庫復帰 あと{Math.max(1, Math.ceil(depot.nextSpareReturnSec / 60))}分
+                        </span>
+                      )}
                       {isCooling && (
                         <span
                           className="atos-depot-cooldown tabular"

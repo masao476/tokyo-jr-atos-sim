@@ -31,6 +31,8 @@ export interface MissionOverlayProps {
   collapsed?: boolean;
   onToggleCollapsed?: () => void;
   hideNavBar?: boolean;
+  crowdGuidanceRemaining?: number;
+  crowdGuidanceCooldownSec?: number;
 }
 
 const URGENCY_RANK: Record<MissionUrgency, number> = {
@@ -207,6 +209,8 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
   collapsed,
   onToggleCollapsed,
   hideNavBar = false,
+  crowdGuidanceRemaining,
+  crowdGuidanceCooldownSec,
 }) => {
   const [internalCollapsed, setInternalCollapsed] = useState(false);
   const [openHintIds, setOpenHintIds] = useState<Record<string, boolean>>({});
@@ -1076,10 +1080,29 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                               mission.kind === 'CROWD_RELIEF' &&
                               choice.id === 'extra-dispatch' &&
                               choice.commands.length === 0;
-                            const isDisabled = isDepleted || isCooling || hasNoDepotCommand;
+                            const isGuidanceExhausted =
+                              choice.id === 'crowd-guidance' &&
+                              typeof crowdGuidanceRemaining === 'number' &&
+                              crowdGuidanceRemaining <= 0;
+                            const isGuidanceCooling =
+                              choice.id === 'crowd-guidance' &&
+                              !isGuidanceExhausted &&
+                              typeof crowdGuidanceCooldownSec === 'number' &&
+                              crowdGuidanceCooldownSec > 0;
+                            const isDisabled =
+                              isDepleted ||
+                              isCooling ||
+                              hasNoDepotCommand ||
+                              isGuidanceExhausted ||
+                              isGuidanceCooling;
                             const statusTooltipNotes = depotStatuses
                               .filter((s) => s.tone !== 'READY')
                               .map((s) => s.tooltip);
+                            if (isGuidanceExhausted) {
+                              statusTooltipNotes.push('今シフトの係員増員・整理誘導の上限（3回）に達しました。');
+                            } else if (isGuidanceCooling) {
+                              statusTooltipNotes.push(`係員を再配置中です（あと約${crowdGuidanceCooldownSec}秒）。`);
+                            }
                             const buttonTitle = [choice.description, ...statusTooltipNotes]
                               .filter(Boolean)
                               .join('\n');

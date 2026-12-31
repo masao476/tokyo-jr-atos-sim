@@ -6,13 +6,15 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
-import type { RadioCategory, RadioLogEntry } from '../sim/types';
+import type { IncidentState, RadioCategory, RadioLogEntry } from '../sim/types';
 
 export interface RadioLogPanelProps {
   logs: RadioLogEntry[];
   onFocusStation: (stationId: string) => void;
   onFocusTrainNumber: (trainNumber: string) => void;
   onSpeakLog?: (entry: RadioLogEntry) => void;
+  activeIncidents?: IncidentState[];
+  activeSpeechText?: string | null;
 }
 
 type LogFilter = 'ALL' | RadioCategory;
@@ -38,11 +40,23 @@ const CATEGORY_LABELS: Record<RadioCategory, string> = {
   WEATHER: '気象',
 };
 
+function isLogPositive(entry: RadioLogEntry): boolean {
+  if (entry.tone === 'POSITIVE') return true;
+  return (
+    entry.text.includes('感謝') ||
+    entry.text.includes('平常運転復帰') ||
+    entry.text.includes('入場規制を解除') ||
+    entry.text.includes('予備編成復帰')
+  );
+}
+
 export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
   logs,
   onFocusStation,
   onFocusTrainNumber,
   onSpeakLog,
+  activeIncidents = [],
+  activeSpeechText = null,
 }) => {
   const [filter, setFilter] = useState<LogFilter>('ALL');
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -52,6 +66,17 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
   const visibleLogs = filteredLogs.slice(-140).reverse();
   const emergencyCount = logs.filter((e) => e.category === 'EMERGENCY').length;
   const latestLogId = logs.length > 0 ? logs[logs.length - 1].id : '';
+
+  const pinnedIncidents = activeIncidents
+    .filter(
+      (inc) =>
+        inc.active &&
+        !inc.resolved &&
+        (inc.protectionRadioActive ||
+          (inc.requiresSafetyClearance && !inc.safetyCleared) ||
+          inc.severity === 'CRITICAL'),
+    )
+    .slice(0, 2);
 
   // Keep newest entry in view when scrolled to top (since newest-first)
   useEffect(() => {
@@ -94,6 +119,32 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
         })}
       </div>
 
+      {pinnedIncidents.length > 0 && (
+        <div className="atos-radio-pinned" role="alert" aria-label="要対応・緊急ピン留め">
+          {pinnedIncidents.map((inc) => {
+            const remMin = Math.max(1, Math.ceil(inc.remainingSec / 60));
+            const targetStation = inc.stationId;
+            return (
+              <button
+                key={inc.id}
+                type="button"
+                className="atos-radio-pinned-card"
+                onClick={() => {
+                  if (targetStation) onFocusStation(targetStation);
+                }}
+                title={targetStation ? 'クリックして現地駅へ移動' : inc.title}
+              >
+                <span className="atos-radio-pinned-badge">
+                  {inc.protectionRadioActive ? '防護無線' : '安全確認中'}
+                </span>
+                <span className="atos-radio-pinned-title">{inc.title}</span>
+                <span className="atos-radio-pinned-eta tabular">残約{remMin}分</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       <div className="atos-radio-scroll" ref={scrollRef} onScroll={handleScroll}>
         {visibleLogs.length === 0 ? (
           <div style={{ padding: 14, textAlign: 'center', color: 'var(--atos-text-muted)', fontSize: 11 }}>
@@ -103,13 +154,29 @@ export const RadioLogPanel: React.FC<RadioLogPanelProps> = ({
           visibleLogs.map((entry) => {
             const line = entry.lineId ? LINES[entry.lineId] : null;
             const st = entry.stationId ? STATIONS[entry.stationId] : null;
+            const positive = isLogPositive(entry);
+            const normalizedSpeech = activeSpeechText ? activeSpeechText.replace(/\s+/g, ' ').trim() : '';
+            const normalizedEntry = entry.text.replace(/\s+/g, ' ').trim();
+            const isSpeaking =
+              normalizedSpeech.length > 0 &&
+              (normalizedSpeech === normalizedEntry ||
+                normalizedSpeech.includes(normalizedEntry.slice(0, 18)));
             return (
-              <div key={entry.id} className={`atos-log-entry cat-${entry.category}`}>
+              <div
+                key={entry.id}
+                className={`atos-log-entry cat-${entry.category} ${positive ? 'is-positive' : ''} ${
+                  isSpeaking ? 'is-speaking' : ''
+                }`.trim()}
+              >
                 <div className="atos-log-meta">
                   <span className="atos-log-time">{entry.timestampStr}</span>
                   <span className={`atos-log-cat cat-${entry.category}`}>
                     {CATEGORY_LABELS[entry.category]}
                   </span>
+                  {isSpeaking && <span className="atos-log-speaking-badge">発話中</span>}
+                  {positive && !isSpeaking && (
+                    <span className="atos-log-positive-badge">回復</span>
+                  )}
                   {line && (
                     <span
                       className="atos-line-code"

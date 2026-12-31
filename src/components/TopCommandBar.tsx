@@ -11,6 +11,7 @@ import type {
   IncidentState,
   KpiSnapshot,
   LightingOverride,
+  SafetyGuardLevel,
   ScenarioDef,
   TimeOfDayPhase,
   WeatherCondition,
@@ -38,6 +39,8 @@ export interface TopCommandBarProps {
   incidents: IncidentState[];
   soundSettings: SoundSettings;
   voiceSettings?: VoiceSettingsView;
+  safetyGuardLevel?: SafetyGuardLevel;
+  onSetSafetyGuardLevel?: (level: SafetyGuardLevel) => void;
   onTogglePause: () => void;
   onSetSpeed: (mult: number) => void;
   autoSlowdownEnabled?: boolean;
@@ -91,6 +94,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   incidents,
   soundSettings,
   voiceSettings,
+  safetyGuardLevel = 'APPRENTICE',
+  onSetSafetyGuardLevel,
   onTogglePause,
   onSetSpeed,
   autoSlowdownEnabled = true,
@@ -355,6 +360,40 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
 
         {/* Right Actions */}
         <div className="atos-topbar-section">
+          {onSetSafetyGuardLevel && (
+            <div
+              className="atos-seg-group atos-safety-mode-group"
+              role="group"
+              aria-label="安全操作ガード切替"
+              title="安全確認未完了時の保護レベル：見習い（ロック）/ 標準（0.8秒長押しカバー）/ 熟練（即実行）"
+            >
+              {(
+                [
+                  { id: 'APPRENTICE', label: '見習い', tip: '見習い：安全確認中は物理ロックし、理由と残時間を表示' },
+                  { id: 'STANDARD', label: '標準', tip: '標準：危険操作は0.8秒長押しカバー突破で強行（誤操作防止）' },
+                  { id: 'EXPERT', label: '熟練', tip: '熟練：警告表示の上、1クリックで即実行（一発アウト注意）' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  className={`atos-seg-btn ${
+                    safetyGuardLevel === opt.id
+                      ? opt.id === 'EXPERT'
+                        ? 'is-danger-active'
+                        : 'is-active'
+                      : ''
+                  }`}
+                  aria-pressed={safetyGuardLevel === opt.id}
+                  title={opt.tip}
+                  onClick={() => onSetSafetyGuardLevel(opt.id)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           <div className="atos-sound-wrap" ref={soundWrapRef}>
             <div className="atos-seg-group">
               <button

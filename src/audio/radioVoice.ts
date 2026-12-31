@@ -100,16 +100,42 @@ export class AtosRadioVoice {
   private queue: QueuedSpeech[] = [];
   private currentPriority: SpeechQueueItem['priority'] | null = null;
   private currentId: string | null = null;
+  private currentText: string | null = null;
   private speaking = false;
   private activeToken = 0;
   private manualSeq = 0;
   private voicesListenerAttached = false;
+  private stateListener:
+    | ((s: { speaking: boolean; currentId: string | null; currentText: string | null }) => void)
+    | null = null;
   private readonly handleVoicesChanged = (): void => {
     this.refreshVoice();
   };
 
   constructor() {
     this.ensureSynth();
+  }
+
+  setStateListener(
+    listener:
+      | ((s: { speaking: boolean; currentId: string | null; currentText: string | null }) => void)
+      | null,
+  ): void {
+    this.stateListener = listener;
+    this.notifyState();
+  }
+
+  private notifyState(): void {
+    if (!this.stateListener) return;
+    try {
+      this.stateListener({
+        speaking: this.speaking,
+        currentId: this.currentId,
+        currentText: this.currentText,
+      });
+    } catch {
+      // Ignore UI callback errors
+    }
   }
 
   private ensureSynth(): SpeechSynthesis | null {
@@ -169,6 +195,8 @@ export class AtosRadioVoice {
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
+      this.currentText = null;
+      this.notifyState();
     }
   }
 
@@ -220,6 +248,8 @@ export class AtosRadioVoice {
     this.speaking = false;
     this.currentPriority = null;
     this.currentId = null;
+    this.currentText = null;
+    this.notifyState();
     try {
       synth.cancel();
     } catch {
@@ -233,6 +263,8 @@ export class AtosRadioVoice {
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
+      this.currentText = null;
+      this.notifyState();
       this.pumpNext();
       return;
     }
@@ -248,6 +280,8 @@ export class AtosRadioVoice {
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
+      this.currentText = null;
+      this.notifyState();
       return;
     }
 
@@ -269,6 +303,8 @@ export class AtosRadioVoice {
     this.speaking = true;
     this.currentPriority = entry.item.priority;
     this.currentId = entry.item.id || null;
+    this.currentText = cleaned;
+    this.notifyState();
 
     let settled = false;
 
@@ -278,6 +314,8 @@ export class AtosRadioVoice {
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
+      this.currentText = null;
+      this.notifyState();
       if (endedCleanly && entry.onAfterSpeak) {
         try {
           entry.onAfterSpeak();
@@ -308,6 +346,8 @@ export class AtosRadioVoice {
         this.speaking = false;
         this.currentPriority = null;
         this.currentId = null;
+        this.currentText = null;
+        this.notifyState();
       }
     }
   }
@@ -360,6 +400,8 @@ export class AtosRadioVoice {
     this.speaking = false;
     this.currentPriority = null;
     this.currentId = null;
+    this.currentText = null;
+    this.notifyState();
     const synth = this.synth;
     if (!synth) return;
     try {

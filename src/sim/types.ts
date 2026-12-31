@@ -162,7 +162,9 @@ export type AudioEvent =
   | 'RADIO_SQUELCH_IN'
   | 'RADIO_SQUELCH_OUT'
   | 'MISSION_URGENT_PULSE'
-  | 'FATAL_ACCIDENT';
+  | 'FATAL_ACCIDENT'
+  | 'RECOVERY_CHIME'
+  | 'ALL_CLEAR_JINGLE';
 
 /** 無線・運行ログカテゴリ */
 export type RadioCategory =
@@ -541,6 +543,8 @@ export interface TrainState {
   distanceTraveledM: number;
   /** 駅間停止継続秒数（Upgrade v4：駅間缶詰検知用） */
   betweenStationStoppedSec?: number;
+  /** 臨時特発の出区元車両基地（Phase 1：予備編成循環復帰用） */
+  sourceDepotId?: DepotId | null;
 }
 
 // ============================================================================
@@ -726,6 +730,22 @@ export interface RadioLogEntry {
   stationId: string | null;
   trainNumber: string | null;
   text: string;
+  /** 表示トーン（Phase 1：感謝・回復ログの視覚強調） */
+  tone?: 'NORMAL' | 'POSITIVE' | 'CRITICAL';
+}
+
+/** 安全操作ガードレベル（Phase 1：3段階セーフティ） */
+export type SafetyGuardLevel = 'APPRENTICE' | 'STANDARD' | 'EXPERT';
+
+/** 回復・解除時に盤面を走るウェーブ演出イベント（Phase 1） */
+export interface RecoveryWaveEvent {
+  id: string;
+  x: number;
+  y: number;
+  color: string;
+  label?: string;
+  createdAtSimSec: number;
+  durationRealSec: number;
 }
 
 /** 駅発車標エントリ */
@@ -1000,6 +1020,7 @@ export interface LiveRenderFrame {
   stationCrowds: Record<string, StationCrowdState>;
   scorePopups: ScorePopupEvent[];
   activeMissions: DispatchMission[];
+  recoveryWaves?: RecoveryWaveEvent[];
 }
 
 /** スナップショット内車両基地ビュー */
@@ -1012,6 +1033,10 @@ export interface DepotSnapshotEntry {
   dispatchedCount: number;
   /** 次回臨時出区までのクールダウン残秒数（Upgrade v3） */
   cooldownRemainingSec: number;
+  /** 帰庫・再整備中の予備編成数（Phase 1） */
+  returningCount?: number;
+  /** 最短の予備編成復帰までの残秒数（Phase 1） */
+  nextSpareReturnSec?: number | null;
 }
 
 /** React UI層向け低頻度スナップショット */
@@ -1042,6 +1067,9 @@ export interface SimulationSnapshot {
   stationCrowds: Record<string, StationCrowdState>;
   missions: DispatchMission[];
   scorePopups: ScorePopupEvent[];
+  recoveryWaves?: RecoveryWaveEvent[];
+  crowdGuidanceRemaining?: number;
+  crowdGuidanceCooldownSec?: number;
   assistantAdvice: string | null;
   gameOver: boolean;
   /** 一発アウト重大保安事故の原因情報（Upgrade v4） */

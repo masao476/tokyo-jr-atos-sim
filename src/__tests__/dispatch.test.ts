@@ -7,7 +7,9 @@
 
 import { describe, expect, it } from 'vitest';
 import { getSegmentBlocks } from '../sim/data/tracks';
+import { getValidDirectionsForDepot } from '../sim/dispatch';
 import { AtosSimulationEngine } from '../sim/engine';
+import { getRouteFatalBlockers } from '../sim/safety';
 import type { DispatchCommand, ThroughServiceKey } from '../sim/types';
 
 function createFreshMorningEngine(): AtosSimulationEngine {
@@ -1287,5 +1289,179 @@ describe('Audit Regression: SHORT_TURN, MANUAL_RELEASE_ROUTE & Morning JK Rapid'
     expect(res.ok).toBe(true);
     const convertedToRapid = jkLocalsBefore.filter((t) => t.trainType === 'RAPID');
     expect(convertedToRapid).toHaveLength(0);
+  });
+});
+
+describe('Phase 1 Regression: Route Safety, Spare Return, Proactive Bonus & Recovery Feedback', () => {
+  it('detects PREMATURE_RESUME_OBSTRUCTION and PROTECTION_RADIO_VIOLATION via getRouteFatalBlockers', () => {
+    const engine = createFreshMorningEngine();
+    const network = engine.getNetwork();
+    const layout = network.stationLayouts['shinjuku'];
+    const jyRoute = layout.routes.find((r) => !r.locked && r.lineIds.includes('JY'));
+    expect(jyRoute).toBeDefined();
+
+    engine.triggerManualIncident({
+      type: 'HUMAN_ACCIDENT',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      durationSec: 180,
+    });
+
+    const snap = engine.getSnapshot();
+    const trainsById = Object.fromEntries(snap.trains.map((t) => [t.id, t]));
+    const blockers = getRouteFatalBlockers('shinjuku', jyRoute!.id, {
+      network,
+      trainsById,
+      incidents: snap.incidents,
+      weather: snap.weather,
+    });
+    expect(blockers.length).toBeGreaterThan(0);
+    expect(['PREMATURE_RESUME_OBSTRUCTION', 'PROTECTION_RADIO_VIOLATION']).toContain(
+      blockers[0].code,
+    );
+
+    // Clear protectionRadioActive only -> should report PREMATURE_RESUME_OBSTRUCTION
+    const internalInc = (
+      engine as unknown as {
+        incidentManager: {
+          getActiveIncidents: () => Array<{
+            safetyCleared?: boolean;
+            protectionRadioActive: boolean;
+          }>;
+        };
+      }
+    ).incidentManager.getActiveIncidents()[0];
+    internalInc.protectionRadioActive = false;
+
+    const snap2 = engine.getSnapshot();
+    const blockers2 = getRouteFatalBlockers('shinjuku', jyRoute!.id, {
+      network,
+      trainsById: Object.fromEntries(snap2.trains.map((t) => [t.id, t])),
+      incidents: snap2.incidents,
+      weather: snap2.weather,
+    });
+    expect(blockers2.length).toBeGreaterThan(0);
+    expect(blockers2[0].code).toBe('PREMATURE_RESUME_OBSTRUCTION');
+  });
+
+  it('cycles spare trains back into the depot 120s after CANCEL_TRAIN', () => {
+    const engine = createFreshMorningEngine();
+    engine.setAutoSlowdownEnabled(false);
+    engine.setSpeedMultiplier(1);
+
+    const beforeDepots = engine.getSnapshot().depots;
+    const targetDepot = beforeDepots.find((d) => d.spareCount > 0)!;
+    expect(targetDepot).toBeDefined();
+    const initialSpare = targetDepot.spareCount;
+    const lineId = targetDepot.supportedLines[0];
+    const dir = getValidDirectionsForDepot(targetDepot.id, targetDepot.stationId, lineId)[0];
+
+    const dispRes = engine.dispatch({
+      type: 'DISPATCH_EXTRA',
+      depotId: targetDepot.id,
+      lineId,
+      direction: dir,
+    });
+    expect(dispRes.ok).toBe(true);
+
+    const afterDisp = engine.getSnapshot();
+    const depotAfterDisp = afterDisp.depots.find((d) => d.id === targetDepot.id)!;
+    expect(depotAfterDisp.spareCount).toBe(initialSpare - 1);
+
+    const extraTrain = afterDisp.trains.find((t) => t.sourceDepotId === targetDepot.id);
+    expect(extraTrain).toBeDefined();
+
+    const cancelRes = engine.dispatch({
+      type: 'CANCEL_TRAIN',
+      trainId: extraTrain!.id,
+      reason: 'テスト帰庫',
+    });
+    expect(cancelRes.ok).toBe(true);
+
+    const afterCancel = engine.getSnapshot().depots.find((d) => d.id === targetDepot.id)!;
+    expect(afterCancel.returningCount ?? 0).toBeGreaterThanOrEqual(1);
+    expect(afterCancel.nextSpareReturnSec).toBeGreaterThan(0);
+
+    // Advance 125s simulated time (25 * 5s)
+    engine.setSpeedMultiplier(20);
+    for (let i = 0; i < 25; i += 1) {
+      engine.tick(0.25);
+    }
+
+    const afterReturn = engine.getSnapshot().depots.find((d) => d.id === targetDepot.id)!;
+    expect(afterReturn.spareCount).toBe(initialSpare);
+    expect(afterReturn.returningCount ?? 0).toBe(0);
+  });
+
+  it('awards +80pt proactive SHORT_TURN bonus ahead of a suspended line and emits recovery waves + audio', () => {
+    const engine = createFreshMorningEngine();
+    engine.setAutoSlowdownEnabled(false);
+
+    const jcTrain = engine
+      .getSnapshot()
+      .trains.find(
+        (t) =>
+          t.lineId === 'JC' &&
+          t.routeStations
+            .slice(t.routeStationIndex + 1)
+            .some((stId) => ['shinjuku', 'nakano', 'ochanomizu', 'tokyo'].includes(stId)),
+      );
+    expect(jcTrain).toBeDefined();
+
+    // Suspend a JC segment
+    const jcSeg = getSegmentBlocks(engine.getNetwork(), 'JC', 'tokyo', 'kanda', 'DOWN')[0];
+    expect(jcSeg).toBeDefined();
+    engine.dispatch({
+      type: 'SUSPEND_SECTION',
+      lineId: 'JC',
+      fromStationId: jcSeg.fromStationId,
+      toStationId: jcSeg.toStationId,
+      reason: 'テスト見合わせ',
+    });
+
+    const scoreBefore = engine.getSnapshot().kpi.scorePoints;
+    const forwardTurnHub = jcTrain!.routeStations
+      .slice(jcTrain!.routeStationIndex + 1)
+      .find((stId) => ['shinjuku', 'nakano', 'ochanomizu', 'tokyo'].includes(stId));
+    expect(forwardTurnHub).toBeDefined();
+
+    const turnRes = engine.dispatch({
+      type: 'SHORT_TURN',
+      trainId: jcTrain!.id,
+      turnStationId: forwardTurnHub!,
+      autoTurnback: true,
+    });
+    expect(turnRes.ok).toBe(true);
+    expect(engine.getSnapshot().kpi.scorePoints).toBeGreaterThanOrEqual(scoreBefore + 80);
+
+    // Resume section -> emits RECOVERY_CHIME and recoveryWaves on live frame
+    engine.drainAudioEvents();
+    const resRes = engine.dispatch({
+      type: 'RESUME_SECTION',
+      lineId: 'JC',
+      fromStationId: jcSeg.fromStationId,
+      toStationId: jcSeg.toStationId,
+      caution25: true,
+    });
+    expect(resRes.ok).toBe(true);
+    const cues = engine.drainAudioEvents();
+    expect(cues).toContain('RECOVERY_CHIME');
+    expect((engine.getLiveRenderFrame().recoveryWaves ?? []).length).toBeGreaterThan(0);
+
+    // Trigger incident then resolve via tick -> emits ALL_CLEAR_JINGLE
+    engine.triggerManualIncident({
+      type: 'TRESPASS',
+      lineId: 'JY',
+      stationId: 'shinjuku',
+      durationSec: 2,
+    });
+    // triggerManualIncident clamps durationSec to >= 60s -> advance 14 * 5s = 70s
+    engine.setSpeedMultiplier(20);
+    const allCues: string[] = [];
+    for (let i = 0; i < 14; i += 1) {
+      engine.tick(0.25);
+      allCues.push(...engine.drainAudioEvents());
+    }
+    expect(allCues).toContain('ALL_CLEAR_JINGLE');
   });
 });

@@ -11,14 +11,26 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { LINE_ORDER, LINES } from '../sim/data/lines';
 import { STATIONS } from '../sim/data/stations';
+import { getValidDirectionsForDepot } from '../sim/dispatch';
+import { platformSupportsLineDir } from '../sim/interlocking';
+import {
+  getSectionFatalBlockers,
+  getStationFatalBlockers,
+  getTrainFatalBlockers,
+  type SafetyEvalContext,
+} from '../sim/safety';
 import { formatSignalIndication } from '../sim/signaling';
 import type {
   BlockSection,
+  DepotSnapshotEntry,
+  DispatchCommand,
   LineId,
   LiveRenderFrame,
+  SafetyGuardLevel,
   SectionKeyEntry,
   SelectionState,
   SignalAspect,
+  TrackNetwork,
   TrainState,
   TrainType,
 } from '../sim/types';
@@ -38,6 +50,7 @@ import {
   WORLD_HEIGHT,
   WORLD_WIDTH,
 } from '../render/networkCanvas';
+import SafetyActionButton from './SafetyActionButton';
 
 // ============================================================================
 // 1. Exported Props
@@ -54,6 +67,12 @@ export interface NetworkMapViewProps {
   onSelect: (sel: SelectionState) => void;
   focusTarget?: { kind: 'STATION' | 'TRAIN'; id: string; nonce: number } | null;
   hideModeToggle?: boolean;
+  onDispatch?: (cmd: DispatchCommand) => void;
+  onOpenInterlocking?: (stationId: string) => void;
+  depots?: DepotSnapshotEntry[];
+  network?: TrackNetwork;
+  safetyGuardLevel?: SafetyGuardLevel;
+  onSafetyBlockedNotice?: (msg: string) => void;
 }
 
 // ============================================================================
@@ -409,10 +428,25 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
   onSelect,
   focusTarget,
   hideModeToggle = false,
+  onDispatch,
+  onOpenInterlocking,
+  depots,
+  network,
+  safetyGuardLevel = 'APPRENTICE',
+  onSafetyBlockedNotice,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const tooltipElRef = useRef<HTMLDivElement | null>(null);
+  const previewHighlightRef = useRef<{
+    stationId?: string | null;
+    depotStationId?: string | null;
+    lineId?: LineId | null;
+  } | null>(null);
+
+  useEffect(() => {
+    previewHighlightRef.current = null;
+  }, [selection]);
 
   // Mutable animation & input refs (zero per-frame React re-renders!)
   const viewportRef = useRef<{ w: number; h: number; dpr: number }>({ w: 0, h: 0, dpr: 1 });
@@ -696,6 +730,7 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
           hovered: hoveredRef.current,
           sectionKeys: secKeys,
           animTimeSec,
+          previewHighlight: previewHighlightRef.current,
         });
       }
     };
@@ -1165,6 +1200,367 @@ export const NetworkMapView: React.FC<NetworkMapViewProps> = ({
             touchAction: 'none',
           }}
         />
+
+        {/* Direct Mini Action Bar (top-left — clear of legend, mission cards & nav bar) */}
+        {viewMode === 'NETWORK' &&
+          selection.kind !== 'NONE' &&
+          onDispatch &&
+          (() => {
+            const liveFrame = getFrame();
+            const trainsById: Record<string, TrainState> = {};
+            for (const t of liveFrame.trains) trainsById[t.id] = t;
+            const evalNetwork: TrackNetwork = network ?? {
+              blocks: liveFrame.blocks,
+              blockOrder: Object.keys(liveFrame.blocks),
+              corridorBlocks: {},
+              stationLayouts: {},
+              depots: {} as TrackNetwork['depots'],
+              junctionPriority: {},
+              sectionKeys,
+            };
+            const safetyCtx: SafetyEvalContext = {
+              network: evalNetwork,
+              trainsById,
+              incidents: liveFrame.incidents,
+              weather: liveFrame.weather,
+            };
+            const getRemSec = (blocker: { incidentId?: string } | null | undefined): number | null => {
+              if (!blocker?.incidentId) return null;
+              const inc = liveFrame.incidents.find(
+                (i) => i.id === blocker.incidentId && i.active && !i.resolved,
+              );
+              return inc ? inc.remainingSec : null;
+            };
+
+            if (selection.kind === 'TRAIN') {
+              const tr = trainsById[selection.trainId];
+              if (!tr || tr.state === 'FINISHED' || tr.state === 'CANCELLED') return null;
+              const line = LINES[tr.lineId];
+              const isHeld = tr.state === 'HELD' || tr.heldByDispatcher;
+              const blockers = getTrainFatalBlockers(tr, safetyCtx);
+              const firstBlocker = blockers[0] ?? null;
+              const remSec = getRemSec(firstBlocker);
+
+              // Nearest valid forward turnback hub (never already-departed stations or non-loop index 0)
+              const startIdx = tr.currentStationId
+                ? Math.max(0, tr.routeStationIndex)
+                : Math.max(0, tr.routeStationIndex + 1);
+              let nearestTurn: { id: string; name: string } | null = null;
+              for (let i = startIdx; i < tr.routeStations.length; i += 1) {
+                if (i === 0 && !line?.isLoop) continue;
+                const sid = tr.routeStations[i];
+                const st = STATIONS[sid];
+                if (!st || st.isJunction) continue;
+                const layout = evalNetwork.stationLayouts[sid];
+                const canTurn =
+                  st.canTurnbackLines.includes(tr.lineId) ||
+                  Boolean(
+                    layout?.platforms.some(
+                      (p) =>
+                        p.isTurnback &&
+                        platformSupportsLineDir(p, tr.lineId, tr.direction, 'ENTRY'),
+                    ),
+                  );
+                if (canTurn) {
+                  nearestTurn = { id: sid, name: st.nameJa };
+                  break;
+                }
+              }
+
+              const ilStationId = tr.currentStationId ?? tr.nextStationId ?? 'tokyo';
+
+              return (
+                <div className="atos-map-minibar" role="toolbar" aria-label="列車クイック操作">
+                  <span className="atos-map-minibar-title">
+                    <span
+                      className="atos-line-code"
+                      style={{
+                        backgroundColor: line?.color ?? '#475569',
+                        color: contrastTextColor(line?.color ?? '#475569'),
+                      }}
+                    >
+                      {tr.lineId}
+                    </span>
+                    <span className="tabular">{tr.trainNumber}</span>
+                  </span>
+                  {isHeld ? (
+                    <>
+                      <SafetyActionButton
+                        guardLevel={safetyGuardLevel}
+                        fatalBlocker={firstBlocker}
+                        remainingSec={remSec}
+                        onBlockedNotice={onSafetyBlockedNotice}
+                        dataSafetyRole="minibar-resume-train"
+                        className="atos-map-minibar-btn is-ok"
+                        onExecute={() => onDispatch({ type: 'RESUME_TRAIN', trainId: tr.id })}
+                      >
+                        再開
+                      </SafetyActionButton>
+                      <SafetyActionButton
+                        guardLevel={safetyGuardLevel}
+                        fatalBlocker={firstBlocker}
+                        remainingSec={remSec}
+                        onBlockedNotice={onSafetyBlockedNotice}
+                        dataSafetyRole="minibar-resume-train-25"
+                        className="atos-map-minibar-btn"
+                        onExecute={() =>
+                          onDispatch({ type: 'RESUME_TRAIN', trainId: tr.id, caution25: true })
+                        }
+                      >
+                        25km再開
+                      </SafetyActionButton>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn is-warn"
+                      onClick={() => onDispatch({ type: 'HOLD_TRAIN', trainId: tr.id })}
+                    >
+                      抑止
+                    </button>
+                  )}
+                  {nearestTurn && (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn is-accent"
+                      title={`${nearestTurn.name}駅で途中打切り＆自動折返しを手配`}
+                      onMouseEnter={() => {
+                        previewHighlightRef.current = {
+                          stationId: nearestTurn!.id,
+                          lineId: tr.lineId,
+                        };
+                      }}
+                      onMouseLeave={() => {
+                        previewHighlightRef.current = null;
+                      }}
+                      onClick={() =>
+                        onDispatch({
+                          type: 'SHORT_TURN',
+                          trainId: tr.id,
+                          turnStationId: nearestTurn!.id,
+                          autoTurnback: true,
+                        })
+                      }
+                    >
+                      次折返: {nearestTurn.name}
+                    </button>
+                  )}
+                  {onOpenInterlocking && (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn"
+                      onClick={() => onOpenInterlocking(ilStationId)}
+                    >
+                      連動盤
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            if (selection.kind === 'STATION') {
+              const st = STATIONS[selection.stationId];
+              if (!st) return null;
+              const isHeld = Boolean(liveFrame.stationHeld[st.id]);
+              const crowd = liveFrame.stationCrowds[st.id];
+              const crowdPct = crowd ? Math.round(crowd.crowdPct) : 0;
+              const stBlockers = getStationFatalBlockers(st.id, undefined, undefined, safetyCtx);
+              const firstBlocker = stBlockers[0] ?? null;
+              const remSec = getRemSec(firstBlocker);
+
+              // Find nearest ready depot serving one of this station's lines
+              const servingLines = LINE_ORDER.filter(
+                (lid) => LINES[lid].stations.includes(st.id) || Boolean(st.numbers[lid]),
+              );
+              let readyDepot: DepotSnapshotEntry | null = null;
+              let readyLineId: LineId | null = null;
+              if (depots && depots.length > 0 && servingLines.length > 0) {
+                let bestDist = Infinity;
+                for (const d of depots) {
+                  if (d.spareCount <= 0 || (d.cooldownRemainingSec ?? 0) > 0) continue;
+                  const matchLine = servingLines.find((lid) => d.supportedLines.includes(lid));
+                  if (!matchLine) continue;
+                  const ds = STATIONS[d.stationId];
+                  const dist = ds ? Math.hypot(ds.x - st.x, ds.y - st.y) : Infinity;
+                  if (dist < bestDist) {
+                    bestDist = dist;
+                    readyDepot = d;
+                    readyLineId = matchLine;
+                  }
+                }
+              }
+
+              return (
+                <div className="atos-map-minibar" role="toolbar" aria-label="駅クイック操作">
+                  <span className="atos-map-minibar-title">
+                    <span>{st.nameJa}</span>
+                    {crowd && (
+                      <span
+                        className="atos-map-minibar-crowd tabular"
+                        style={{
+                          color:
+                            crowd.entryRestricted || crowdPct >= 80
+                              ? '#FCA5A5'
+                              : crowdPct >= 55
+                                ? '#FDE68A'
+                                : '#6EE7B7',
+                        }}
+                      >
+                        混雑{crowdPct}%
+                      </span>
+                    )}
+                  </span>
+                  {isHeld ? (
+                    <SafetyActionButton
+                      guardLevel={safetyGuardLevel}
+                      fatalBlocker={firstBlocker}
+                      remainingSec={remSec}
+                      onBlockedNotice={onSafetyBlockedNotice}
+                      dataSafetyRole="minibar-resume-station"
+                      className="atos-map-minibar-btn is-ok"
+                      onExecute={() => onDispatch({ type: 'RESUME_STATION', stationId: st.id })}
+                    >
+                      抑止解除
+                    </SafetyActionButton>
+                  ) : (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn is-warn"
+                      onClick={() => onDispatch({ type: 'HOLD_STATION', stationId: st.id })}
+                    >
+                      駅抑止
+                    </button>
+                  )}
+                  {readyDepot && readyLineId && (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn is-accent"
+                      title={`${readyDepot.nameJa}から ${LINES[readyLineId].shortName} 臨時列車を出区`}
+                      onMouseEnter={() => {
+                        previewHighlightRef.current = {
+                          depotStationId: readyDepot!.stationId,
+                          lineId: readyLineId!,
+                        };
+                      }}
+                      onMouseLeave={() => {
+                        previewHighlightRef.current = null;
+                      }}
+                      onClick={() => {
+                        const validDirs = getValidDirectionsForDepot(
+                          readyDepot!.id,
+                          readyDepot!.stationId,
+                          readyLineId!,
+                        );
+                        onDispatch({
+                          type: 'DISPATCH_EXTRA',
+                          depotId: readyDepot!.id,
+                          lineId: readyLineId!,
+                          direction: validDirs[0],
+                        });
+                      }}
+                    >
+                      臨時出区
+                    </button>
+                  )}
+                  {onOpenInterlocking && (
+                    <button
+                      type="button"
+                      className="atos-map-minibar-btn"
+                      onClick={() => onOpenInterlocking(st.id)}
+                    >
+                      連動盤
+                    </button>
+                  )}
+                </div>
+              );
+            }
+
+            if (selection.kind === 'SECTION') {
+              const line = LINES[selection.lineId];
+              const fromName = STATIONS[selection.fromStationId]?.nameJa ?? selection.fromStationId;
+              const toName = STATIONS[selection.toStationId]?.nameJa ?? selection.toStationId;
+              const secBlockers = getSectionFatalBlockers(
+                selection.lineId,
+                selection.fromStationId,
+                selection.toStationId,
+                undefined,
+                safetyCtx,
+              );
+              const firstBlocker = secBlockers[0] ?? null;
+              const remSec = getRemSec(firstBlocker);
+
+              return (
+                <div className="atos-map-minibar" role="toolbar" aria-label="区間クイック操作">
+                  <span className="atos-map-minibar-title">
+                    <span
+                      className="atos-line-code"
+                      style={{
+                        backgroundColor: line?.color ?? '#475569',
+                        color: contrastTextColor(line?.color ?? '#475569'),
+                      }}
+                    >
+                      {selection.lineId}
+                    </span>
+                    <span>
+                      {fromName}〜{toName}
+                    </span>
+                  </span>
+                  <button
+                    type="button"
+                    className="atos-map-minibar-btn is-warn"
+                    onClick={() =>
+                      onDispatch({
+                        type: 'SET_TSR',
+                        lineId: selection.lineId,
+                        fromStationId: selection.fromStationId,
+                        toStationId: selection.toStationId,
+                        speedKmh: 45,
+                        reason: '45km/h 徐行手配',
+                      })
+                    }
+                  >
+                    45km徐行
+                  </button>
+                  <button
+                    type="button"
+                    className="atos-map-minibar-btn is-danger"
+                    onClick={() =>
+                      onDispatch({
+                        type: 'SUSPEND_SECTION',
+                        lineId: selection.lineId,
+                        fromStationId: selection.fromStationId,
+                        toStationId: selection.toStationId,
+                        reason: '指令による区間抑止',
+                      })
+                    }
+                  >
+                    見合わせ
+                  </button>
+                  <SafetyActionButton
+                    guardLevel={safetyGuardLevel}
+                    fatalBlocker={firstBlocker}
+                    remainingSec={remSec}
+                    onBlockedNotice={onSafetyBlockedNotice}
+                    dataSafetyRole="minibar-resume-section"
+                    className="atos-map-minibar-btn is-ok"
+                    onExecute={() =>
+                      onDispatch({
+                        type: 'RESUME_SECTION',
+                        lineId: selection.lineId,
+                        fromStationId: selection.fromStationId,
+                        toStationId: selection.toStationId,
+                        caution25: true,
+                      })
+                    }
+                  >
+                    区間再開(25km)
+                  </SafetyActionButton>
+                </div>
+              );
+            }
+
+            return null;
+          })()}
 
         {/* Compact Legend Strip (Network View Only — Line Strip has its own footer legend) */}
         {viewMode === 'NETWORK' && (

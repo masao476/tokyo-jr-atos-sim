@@ -45,6 +45,7 @@ import type {
   ManualIncidentInput,
   RadioCategory,
   RadioLogEntry,
+  SafetyGuardLevel,
   ScenarioBestRecord,
   ScenarioGrade,
   SelectionState,
@@ -61,6 +62,7 @@ type ToastTone = 'ok' | 'err' | 'warn' | 'info' | 'fatal';
 const SNAPSHOT_INTERVAL_MS = 160; // ~6Hz UI sync
 const BEST_RECORDS_STORAGE_KEY = 'tokyo-atos-23-records-v1';
 const ONBOARDED_STORAGE_KEY = 'tokyo-atos-23-onboarded-v1';
+const SAFETY_GUARD_STORAGE_KEY = 'atos23_safety_guard_v1';
 
 const GRADE_RANK: Record<ScenarioGrade, number> = {
   'S+': 6,
@@ -127,6 +129,24 @@ function markOnboarded(): void {
   }
 }
 
+function loadSafetyGuardLevel(): SafetyGuardLevel {
+  try {
+    const raw = window.localStorage.getItem(SAFETY_GUARD_STORAGE_KEY);
+    if (raw === 'APPRENTICE' || raw === 'STANDARD' || raw === 'EXPERT') return raw;
+    return 'APPRENTICE';
+  } catch {
+    return 'APPRENTICE';
+  }
+}
+
+function saveSafetyGuardLevel(level: SafetyGuardLevel): void {
+  try {
+    window.localStorage.setItem(SAFETY_GUARD_STORAGE_KEY, level);
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
 function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speakerRole'] {
   switch (category) {
     case 'EMERGENCY':
@@ -185,6 +205,11 @@ export function App(): React.ReactElement {
   const [assistantEnabled, setAssistantEnabled] = useState(true);
   const [missionCollapsed, setMissionCollapsed] = useState(false);
   const [autoSlowdownEnabled, setAutoSlowdownEnabled] = useState(true);
+  const [safetyGuardLevel, setSafetyGuardLevel] = useState<SafetyGuardLevel>(() =>
+    loadSafetyGuardLevel(),
+  );
+  const [showAdvancedTabs, setShowAdvancedTabs] = useState(false);
+  const [activeSpeechText, setActiveSpeechText] = useState<string | null>(null);
   const [bestRecords, setBestRecords] = useState<Record<string, ScenarioBestRecord>>(() =>
     loadBestRecords(),
   );
@@ -213,6 +238,18 @@ export function App(): React.ReactElement {
   const resultShownRef = useRef(false);
 
   const sectionKeys = useMemo(() => engineRef.current!.getSectionKeys(), []);
+
+  // Subscribe radioVoice speech state for active highlighting in RadioLogPanel
+  useEffect(() => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    voice.setStateListener((st) => {
+      setActiveSpeechText(st.speaking ? st.currentText : null);
+    });
+    return () => {
+      voice.setStateListener(null);
+    };
+  }, []);
 
   // Keep radioVoice synced with mute, master volume, and speed multiplier
   useEffect(() => {
@@ -488,6 +525,46 @@ export function App(): React.ReactElement {
     setAutoSlowdownEnabled(enabled);
     engineRef.current?.setAutoSlowdownEnabled(enabled);
   }, []);
+
+  const handleSetSafetyGuardLevel = useCallback(
+    (level: SafetyGuardLevel) => {
+      setSafetyGuardLevel(level);
+      saveSafetyGuardLevel(level);
+      const label =
+        level === 'APPRENTICE'
+          ? '見習い（安全ロックON）'
+          : level === 'STANDARD'
+            ? '標準（危険操作は0.8秒長押し）'
+            : '熟練（即時実行・保安事故注意）';
+      showToast(
+        {
+          ok: true,
+          code: 'SAFETY_GUARD_MODE',
+          message: `安全ガード切替: ${label}`,
+          soundCue: 'CLICK_OK',
+        },
+        'info',
+      );
+    },
+    [showToast],
+  );
+
+  const handleSafetyBlockedNotice = useCallback(
+    (message: string) => {
+      soundRef.current?.unlock();
+      soundRef.current?.play('BLOCK_REJECT');
+      showToast(
+        {
+          ok: false,
+          code: 'SAFETY_GUARD',
+          message,
+          soundCue: 'BLOCK_REJECT',
+        },
+        'warn',
+      );
+    },
+    [showToast],
+  );
 
   const handleSkipToNextEvent = useCallback(() => {
     const engine = engineRef.current;
@@ -983,6 +1060,8 @@ export function App(): React.ReactElement {
         incidents={snapshot.incidents}
         soundSettings={soundSettings}
         voiceSettings={voiceSettings}
+        safetyGuardLevel={safetyGuardLevel}
+        onSetSafetyGuardLevel={handleSetSafetyGuardLevel}
         onTogglePause={handleTogglePause}
         onSetSpeed={handleSetSpeed}
         autoSlowdownEnabled={autoSlowdownEnabled}
@@ -1098,6 +1177,12 @@ export function App(): React.ReactElement {
                   onSelect={handleSelect}
                   focusTarget={focusTarget}
                   hideModeToggle
+                  onDispatch={handleDispatch}
+                  onOpenInterlocking={handleOpenInterlocking}
+                  depots={snapshot.depots}
+                  network={engineRef.current!.getNetwork()}
+                  safetyGuardLevel={safetyGuardLevel}
+                  onSafetyBlockedNotice={handleSafetyBlockedNotice}
                 />
               </div>
             )}
@@ -1122,6 +1207,8 @@ export function App(): React.ReactElement {
                   stationHeld={snapshot.stationHeld}
                   scopedStationHolds={snapshot.scopedStationHolds}
                   network={engineRef.current!.getNetwork()}
+                  safetyGuardLevel={safetyGuardLevel}
+                  onSafetyBlockedNotice={handleSafetyBlockedNotice}
                 />
               </div>
             )}
@@ -1142,6 +1229,12 @@ export function App(): React.ReactElement {
                     onSelect={handleSelect}
                     focusTarget={focusTarget}
                     hideModeToggle
+                    onDispatch={handleDispatch}
+                    onOpenInterlocking={handleOpenInterlocking}
+                    depots={snapshot.depots}
+                    network={engineRef.current!.getNetwork()}
+                    safetyGuardLevel={safetyGuardLevel}
+                    onSafetyBlockedNotice={handleSafetyBlockedNotice}
                   />
                 </div>
                 <div className="atos-split-bottom">
@@ -1163,6 +1256,8 @@ export function App(): React.ReactElement {
                     stationHeld={snapshot.stationHeld}
                     scopedStationHolds={snapshot.scopedStationHolds}
                     network={engineRef.current!.getNetwork()}
+                    safetyGuardLevel={safetyGuardLevel}
+                    onSafetyBlockedNotice={handleSafetyBlockedNotice}
                   />
                 </div>
               </div>
@@ -1183,6 +1278,8 @@ export function App(): React.ReactElement {
               collapsed={missionCollapsed}
               hideNavBar={centerMode === 'INTERLOCKING' || centerMode === 'SPLIT'}
               onToggleCollapsed={() => setMissionCollapsed((prev) => !prev)}
+              crowdGuidanceRemaining={snapshot.crowdGuidanceRemaining}
+              crowdGuidanceCooldownSec={snapshot.crowdGuidanceCooldownSec}
             />
           </div>
         </div>
@@ -1205,6 +1302,10 @@ export function App(): React.ReactElement {
                 incidents={snapshot.incidents}
                 weather={snapshot.weather}
                 network={engineRef.current!.getNetwork()}
+                safetyGuardLevel={safetyGuardLevel}
+                onSafetyBlockedNotice={handleSafetyBlockedNotice}
+                showAdvancedTabs={showAdvancedTabs}
+                onToggleAdvancedTabs={() => setShowAdvancedTabs((v) => !v)}
                 onDispatch={handleDispatch}
                 onOpenInterlocking={handleOpenInterlocking}
               />
@@ -1253,6 +1354,8 @@ export function App(): React.ReactElement {
                     onFocusStation={handleFocusStation}
                     onFocusTrainNumber={handleFocusTrainNumber}
                     onSpeakLog={handleSpeakLog}
+                    activeIncidents={snapshot.incidents}
+                    activeSpeechText={activeSpeechText}
                   />
                 ) : (
                   <div className="atos-right-board-scroll">

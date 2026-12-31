@@ -24,6 +24,7 @@ import type {
   IncidentState,
   LineId,
   LiveRenderFrame,
+  RecoveryWaveEvent,
   ScorePopupEvent,
   SectionKeyEntry,
   SelectionState,
@@ -66,6 +67,12 @@ export interface NetworkRenderOptions {
   sectionKeys: SectionKeyEntry[];
   /** Optional real-time clock in seconds for smooth pulses even while simulation is paused. */
   animTimeSec?: number;
+  /** Hover preview ring for target turnback hub or depot station. */
+  previewHighlight?: {
+    stationId?: string | null;
+    depotStationId?: string | null;
+    lineId?: LineId | null;
+  } | null;
 }
 
 // ============================================================================
@@ -2669,6 +2676,202 @@ function renderScorePopups(
   ctx.restore();
 }
 
+/** Real-time recovery wave start timestamps (ms via `performance.now()`). */
+const WAVE_START_MS = new Map<string, number>();
+
+function renderRecoveryWaves(
+  ctx: CanvasRenderingContext2D,
+  waves: RecoveryWaveEvent[] | undefined,
+): void {
+  if (!waves || waves.length === 0) {
+    if (WAVE_START_MS.size > 0) WAVE_START_MS.clear();
+    return;
+  }
+
+  const nowMs = performance.now();
+  const activeIds = new Set<string>();
+
+  ctx.save();
+  for (const w of waves) {
+    activeIds.add(w.id);
+    let startMs = WAVE_START_MS.get(w.id);
+    if (startMs === undefined) {
+      startMs = nowMs;
+      WAVE_START_MS.set(w.id, startMs);
+    }
+
+    const dur = Math.max(0.4, w.durationRealSec || 1.6);
+    const elapsed = (nowMs - startMs) * 0.001;
+    if (elapsed < 0 || elapsed >= dur) continue;
+
+    const t = clamp(elapsed / dur, 0, 1);
+    const easeOut = 1 - Math.pow(1 - t, 3);
+    const r1 = 14 + easeOut * 60;
+    const r2 = 10 + clamp((t - 0.14) / 0.86, 0, 1) * 48;
+    const alpha = (1 - t) * 0.72;
+
+    ctx.strokeStyle = w.color || '#34D399';
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    ctx.arc(w.x, w.y, r1, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (t > 0.14) {
+      ctx.globalAlpha = alpha * 0.6;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(w.x, w.y, r2, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  for (const id of WAVE_START_MS.keys()) {
+    if (!activeIds.has(id)) WAVE_START_MS.delete(id);
+  }
+  ctx.restore();
+}
+
+function renderPreviewHighlight(
+  ctx: CanvasRenderingContext2D,
+  preview: NetworkRenderOptions['previewHighlight'],
+  animTimeSec: number,
+): void {
+  if (!preview) return;
+  const targetId = preview.stationId || preview.depotStationId;
+  if (!targetId) return;
+  const st = STATIONS[targetId];
+  if (!st) return;
+
+  const isDepot = Boolean(preview.depotStationId && !preview.stationId);
+  const pulse = 0.5 + 0.5 * Math.sin(animTimeSec * 6.0);
+  const r = 18 + pulse * 6;
+  const color = isDepot ? '#FBBF24' : '#38BDF8';
+
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = 2.4;
+  ctx.setLineDash([6, 4]);
+  ctx.beginPath();
+  ctx.arc(st.x, st.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  drawTinyBadge(
+    ctx,
+    st.x,
+    st.y - r - 10,
+    isDepot ? '出区元' : '折返先',
+    isDepot ? 'rgba(69, 26, 3, 0.94)' : 'rgba(8, 47, 73, 0.94)',
+    color,
+    isDepot ? '#FDE68A' : '#BAE6FD',
+  );
+  ctx.restore();
+}
+
+function isTrainNearSafetyBlock(train: TrainState, incidents: IncidentState[]): boolean {
+  for (const inc of incidents) {
+    if (!inc.active || inc.resolved) continue;
+    const isLock = Boolean(
+      (inc.requiresSafetyClearance && !inc.safetyCleared) || inc.protectionRadioActive,
+    );
+    if (!isLock) continue;
+    if (inc.trainId === train.id) return true;
+    if (inc.lineId && inc.lineId !== train.lineId) continue;
+    if (inc.blockIds.includes(train.currentBlockId)) return true;
+    if (inc.stationId && (train.currentStationId === inc.stationId || train.nextStationId === inc.stationId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function renderBunchingMarkers(
+  ctx: CanvasRenderingContext2D,
+  frame: LiveRenderFrame,
+  options: NetworkRenderOptions,
+  cam: CameraState,
+  animTimeSec: number,
+): void {
+  // Group active trains by lineId + direction and track their block station pairs
+  const activeByKey = new Map<string, TrainState[]>();
+  for (const tr of frame.trains) {
+    if (!isTrainActive(tr)) continue;
+    if (tr.state === 'FAULTED') continue;
+    if (options.selectedLineId !== 'ALL' && tr.lineId !== options.selectedLineId) continue;
+    const key = `${tr.lineId}:${tr.direction}`;
+    const list = activeByKey.get(key);
+    if (list) list.push(tr);
+    else activeByKey.set(key, [tr]);
+  }
+
+  const bunchedIds = new Set<string>();
+  for (const list of activeByKey.values()) {
+    // 1. Stranded between stations >= 60s (excluding safety-check stops)
+    for (const tr of list) {
+      if ((tr.betweenStationStoppedSec ?? 0) >= 60 && !isTrainNearSafetyBlock(tr, frame.incidents)) {
+        bunchedIds.add(tr.id);
+      }
+    }
+    if (list.length < 2) continue;
+    // 2. Adjacent-station bunching (two same-line same-dir trains occupying consecutive blocks)
+    const idxByTrain = new Map<string, number>();
+    for (const tr of list) {
+      idxByTrain.set(tr.id, tr.routeStationIndex);
+    }
+    for (let i = 0; i < list.length; i += 1) {
+      const a = list[i];
+      if (isTrainNearSafetyBlock(a, frame.incidents)) continue;
+      for (let j = i + 1; j < list.length; j += 1) {
+        const b = list[j];
+        if (isTrainNearSafetyBlock(b, frame.incidents)) continue;
+        const aBlk = frame.blocks[a.currentBlockId];
+        const bBlk = frame.blocks[b.currentBlockId];
+        const sameBlock = a.currentBlockId === b.currentBlockId;
+        const adjacent =
+          aBlk &&
+          bBlk &&
+          (aBlk.toStationId === bBlk.fromStationId || bBlk.toStationId === aBlk.fromStationId) &&
+          Math.abs((idxByTrain.get(a.id) ?? 0) - (idxByTrain.get(b.id) ?? 0)) <= 1;
+        if (sameBlock || adjacent) {
+          bunchedIds.add(a.id);
+          bunchedIds.add(b.id);
+        }
+      }
+    }
+  }
+
+  if (bunchedIds.size === 0) return;
+
+  const pulse = 0.5 + 0.5 * Math.sin(animTimeSec * 4.2);
+  let drawnBadges = 0;
+  ctx.save();
+  for (const tr of frame.trains) {
+    if (!bunchedIds.has(tr.id)) continue;
+    const pose = getRenderedTrainPose(tr, frame.blocks);
+    const r = 12 + pulse * 4;
+    ctx.strokeStyle = `rgba(245, 158, 11, ${(0.35 + (1 - pulse) * 0.45).toFixed(3)})`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(pose.x, pose.y, r, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (cam.zoom >= 0.48 && drawnBadges < 12) {
+      drawnBadges += 1;
+      drawTinyBadge(
+        ctx,
+        pose.x,
+        pose.y + 18,
+        '団子警戒',
+        'rgba(69, 26, 3, 0.90)',
+        '#F59E0B',
+        '#FDE68A',
+      );
+    }
+  }
+  ctx.restore();
+}
+
 // ============================================================================
 // 10. Main Network Map Render Entrypoint
 // ============================================================================
@@ -2711,14 +2914,17 @@ export function renderNetworkMap(
   // 5. Boundary portal labels
   renderBoundaryPortals(ctx, options.selectedLineId, cam);
 
-  // 6. Active mission tactical radar rings (under station icons for crisp hub rings)
+  // 6. Active mission tactical radar rings & recovery ripples (under station icons)
   renderMissionTargetRings(ctx, activeMissionByStation, options.selectedLineId, cam, animTimeSec);
+  renderRecoveryWaves(ctx, frame.recoveryWaves);
+  renderPreviewHighlight(ctx, options.previewHighlight, animTimeSec);
 
   // 7. Stations (77 passenger + hebikubo-jn junction), labels & platform crowding gauges
   renderStationsAndLabels(ctx, frame, options, cam, animTimeSec, activeMissionByStation);
 
-  // 8. Live train capsules
+  // 8. Live train capsules & bunching warning radar rings
   renderTrains(ctx, frame, options, cam, animTimeSec);
+  renderBunchingMarkers(ctx, frame, options, cam, animTimeSec);
 
   // 9. Active incident markers & stacked mission badges
   renderIncidents(ctx, frame, options.selectedLineId, animTimeSec);

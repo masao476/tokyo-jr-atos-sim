@@ -32,6 +32,8 @@ const EVENT_CATEGORY: Record<AudioEvent, SoundCategory> = {
   RADIO_SQUELCH_OUT: 'atos',
   MISSION_URGENT_PULSE: 'alarms',
   FATAL_ACCIDENT: 'alarms',
+  RECOVERY_CHIME: 'atos',
+  ALL_CLEAR_JINGLE: 'atos',
 };
 
 const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
@@ -51,6 +53,8 @@ const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
   RADIO_SQUELCH_OUT: 120,
   MISSION_URGENT_PULSE: 850,
   FATAL_ACCIDENT: 1200,
+  RECOVERY_CHIME: 350,
+  ALL_CLEAR_JINGLE: 1200,
 };
 
 const MISSION_CLEAR_COMBO_PITCH = [1, 1.06, 1.12, 1.19, 1.26] as const;
@@ -210,6 +214,12 @@ export class AtosSoundEngine {
         break;
       case 'FATAL_ACCIDENT':
         this.playFatalAccident(ctx, this.masterGain, t0);
+        break;
+      case 'RECOVERY_CHIME':
+        this.playRecoveryChime(ctx, this.masterGain, t0);
+        break;
+      case 'ALL_CLEAR_JINGLE':
+        this.playAllClearJingle(ctx, this.masterGain, t0);
         break;
     }
   }
@@ -437,6 +447,23 @@ export class AtosSoundEngine {
       const start = t0 + idx * 0.2;
       this.scheduleTone(ctx, dest, hi, 'sawtooth', start, 0.18, 0.13, 0.008, 0.03);
       this.scheduleTone(ctx, dest, lo, 'square', start + 0.02, 0.18, 0.09, 0.008, 0.03);
+    });
+  }
+
+  /** Crisp G5 -> C6 recovery chime when restriction clears or trains resume */
+  private playRecoveryChime(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 783.99, 'sine', t0, 0.16, 0.14, 0.008, 0.06);
+    this.scheduleTone(ctx, dest, 1046.5, 'sine', t0 + 0.1, 0.28, 0.15, 0.008, 0.14);
+    this.scheduleTone(ctx, dest, 1567.98, 'triangle', t0 + 0.12, 0.22, 0.05, 0.008, 0.12);
+  }
+
+  /** Warm ascending C5-E5-G5-C6 all-clear jingle when all incidents are resolved */
+  private playAllClearJingle(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    const notes = [523.25, 659.25, 783.99, 1046.5];
+    notes.forEach((freq, idx) => {
+      const start = t0 + idx * 0.095;
+      this.scheduleTone(ctx, dest, freq, 'sine', start, 0.48, 0.14, 0.012, 0.22);
+      this.scheduleTone(ctx, dest, freq * 2, 'triangle', start + 0.01, 0.36, 0.04, 0.01, 0.18);
     });
   }
 }

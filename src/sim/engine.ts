@@ -33,6 +33,7 @@ import type {
   ManualIncidentInput,
   RadioCategory,
   RadioLogEntry,
+  RecoveryWaveEvent,
   ScenarioDef,
   ScenarioGrade,
   ScenarioResult,
@@ -352,6 +353,15 @@ export class AtosSimulationEngine {
   private lastStrandedTrustPenaltyByLine = new Map<LineId, number>();
   private urgentPulseAccumRealSec = 0;
 
+  // Phase 1: 予備編成循環・能動ディスパッチ評価・回復ウェーブ・全復旧検知
+  private pendingSpareReturns: Array<{ depotId: DepotId; readyAtSec: number }> = [];
+  private recoveryWaves: RecoveryWaveEvent[] = [];
+  private waveRemainingRealSec = new Map<string, number>();
+  private waveSeq = 1;
+  private prevActiveIncidentCount = 0;
+  private lastSmoothOpsAwardSec = 0;
+  private lastProactiveBonusByKey = new Map<string, number>();
+
   private logSeq = 1;
   private extraSeq = 1;
   private turnbackSeq = 1;
@@ -386,6 +396,7 @@ export class AtosSimulationEngine {
     trainNumber: string | null,
     text: string,
     speak: boolean,
+    tone?: RadioLogEntry['tone'],
   ): void {
     const entry: RadioLogEntry = {
       id: `log-${this.logSeq}`,
@@ -396,6 +407,7 @@ export class AtosSimulationEngine {
       stationId,
       trainNumber,
       text,
+      tone,
     };
     this.logSeq += 1;
     this.radioLogs.push(entry);
@@ -486,6 +498,42 @@ export class AtosSimulationEngine {
     }
   }
 
+  private pushRecoveryWave(
+    x: number,
+    y: number,
+    color: string,
+    label?: string,
+    durationRealSec = 1.8,
+  ): void {
+    const entry: RecoveryWaveEvent = {
+      id: `wave-${this.waveSeq++}`,
+      x,
+      y,
+      color,
+      label,
+      createdAtSimSec: this.simTimeSec,
+      durationRealSec: Math.max(0.8, durationRealSec),
+    };
+    this.recoveryWaves.push(entry);
+    this.waveRemainingRealSec.set(entry.id, entry.durationRealSec);
+    while (this.recoveryWaves.length > 20) {
+      const dropped = this.recoveryWaves.shift();
+      if (dropped) {
+        this.waveRemainingRealSec.delete(dropped.id);
+      }
+    }
+  }
+
+  private scheduleSpareReturn(train: TrainState): void {
+    if (!train.isExtra || !train.sourceDepotId) return;
+    const depotId = train.sourceDepotId;
+    train.sourceDepotId = null;
+    this.pendingSpareReturns.push({
+      depotId,
+      readyAtSec: this.simTimeSec + 120,
+    });
+  }
+
   private applyMissionOutcome(
     res: MissionResolveResult,
     lineId: LineId | null,
@@ -552,6 +600,13 @@ export class AtosSimulationEngine {
     this.lastStrandedAlertByTrain.clear();
     this.lastStrandedTrustPenaltyByLine.clear();
     this.urgentPulseAccumRealSec = 0;
+    this.pendingSpareReturns = [];
+    this.recoveryWaves = [];
+    this.waveRemainingRealSec.clear();
+    this.waveSeq = 1;
+    this.prevActiveIncidentCount = 0;
+    this.lastSmoothOpsAwardSec = startTimeSec;
+    this.lastProactiveBonusByKey.clear();
     this.logSeq = 1;
     this.extraSeq = 1;
     this.turnbackSeq = 1;
@@ -825,6 +880,11 @@ export class AtosSimulationEngine {
       return result;
     }
 
+    if (cmd.type === 'CANCEL_TRAIN') {
+      const tr = this.trainsById[cmd.trainId];
+      if (tr) this.scheduleSpareReturn(tr);
+    }
+
     if (cmd.type === 'HOLD_STATION') {
       const st = STATIONS[cmd.stationId];
       if (st) {
@@ -835,6 +895,25 @@ export class AtosSimulationEngine {
           tone: 'WARN',
           durationRealSec: 2.2,
         });
+      }
+    } else if (cmd.type === 'RESUME_STATION') {
+      const st = STATIONS[cmd.stationId];
+      if (st) {
+        this.pushRecoveryWave(st.x, st.y, '#10B981', '抑止解除');
+        this.emitAudio('RECOVERY_CHIME');
+      }
+    } else if (cmd.type === 'RESUME_SECTION') {
+      const a = STATIONS[cmd.fromStationId];
+      const b = STATIONS[cmd.toStationId];
+      if (a && b) {
+        this.pushRecoveryWave((a.x + b.x) / 2, (a.y + b.y) / 2, '#10B981', '区間再開');
+        this.emitAudio('RECOVERY_CHIME');
+      }
+    } else if (cmd.type === 'RESUME_TRAIN') {
+      const tr = this.trainsById[cmd.trainId];
+      if (tr) {
+        this.pushRecoveryWave(tr.mapX, tr.mapY, '#34D399', '運転再開', 1.4);
+        this.emitAudio('RECOVERY_CHIME');
       }
     }
 
@@ -869,7 +948,82 @@ export class AtosSimulationEngine {
       };
     }
 
+    // Phase 1: ミッション外での先回り運転整理・混雑緩和操作にリアルタイム加点
+    this.awardProactiveDispatchBonus(cmd);
+
     return result;
+  }
+
+  private awardProactiveDispatchBonus(cmd: DispatchCommand): void {
+    const canAward = (key: string, cooldownSec: number): boolean => {
+      const last = this.lastProactiveBonusByKey.get(key) ?? -Infinity;
+      if (this.simTimeSec - last < cooldownSec) return false;
+      this.lastProactiveBonusByKey.set(key, this.simTimeSec);
+      return true;
+    };
+
+    if (cmd.type === 'SHORT_TURN') {
+      const tr = this.trainsById[cmd.trainId];
+      if (!tr) return;
+      const hasLineSuspension = Object.values(this.network.blocks).some(
+        (b) => b.suspended && b.lineIds.includes(tr.lineId),
+      );
+      if (hasLineSuspension && canAward(`shortTurn:${cmd.trainId}`, 120)) {
+        const st = STATIONS[cmd.turnStationId];
+        this.scorePoints += 80;
+        this.pushPopup({
+          x: st?.x ?? tr.mapX,
+          y: (st?.y ?? tr.mapY) - 24,
+          text: '+80 先回り折返',
+          tone: 'GOOD',
+          durationRealSec: 2.6,
+        });
+        if (st) this.pushRecoveryWave(st.x, st.y, '#38BDF8', '先回り折返', 1.6);
+      }
+      return;
+    }
+
+    if (cmd.type === 'CHANGE_PLATFORM' || cmd.type === 'SET_OVERTAKE') {
+      const tr = this.trainsById[cmd.trainId];
+      if (!tr) return;
+      const stId = cmd.type === 'CHANGE_PLATFORM' ? cmd.stationId : tr.currentStationId ?? tr.nextStationId;
+      const stCrowd = stId ? this.crowdManager.getState(stId)?.crowdPct ?? 0 : 0;
+      if ((tr.delaySec >= 60 || stCrowd >= 55) && canAward(`proactive:${cmd.type}:${cmd.trainId}`, 120)) {
+        const st = stId ? STATIONS[stId] : undefined;
+        const label = cmd.type === 'CHANGE_PLATFORM' ? '番線整理' : '優等待避';
+        this.scorePoints += 60;
+        this.pushPopup({
+          x: st?.x ?? tr.mapX,
+          y: (st?.y ?? tr.mapY) - 24,
+          text: `+60 ${label}`,
+          tone: 'GOOD',
+          durationRealSec: 2.4,
+        });
+      }
+      return;
+    }
+
+    if (cmd.type === 'DISPATCH_EXTRA') {
+      const lineStations = LINES[cmd.lineId]?.stations ?? [];
+      const hasBusyStation = lineStations.some(
+        (sid) => (this.crowdManager.getState(sid)?.crowdPct ?? 0) >= 55,
+      );
+      if (hasBusyStation && canAward(`extra:${cmd.lineId}`, 90)) {
+        const depot = this.network.depots[cmd.depotId];
+        const st = depot ? STATIONS[depot.def.stationId] : undefined;
+        this.scorePoints += 70;
+        if (st) {
+          this.pushPopup({
+            x: st.x,
+            y: st.y - 24,
+            text: '+70 先行増発',
+            tone: 'GOOD',
+            durationRealSec: 2.5,
+          });
+          this.pushRecoveryWave(st.x, st.y, '#10B981', '先行増発', 1.6);
+        }
+      }
+    }
   }
 
   resolveMissionChoice(missionId: string, choiceId: string): DispatchResult {
@@ -918,6 +1072,22 @@ export class AtosSimulationEngine {
         message: mRes.message,
         soundCue: mRes.audioCue,
       };
+    }
+
+    // 無料案「係員増員・整理誘導」の実コスト：対象駅に停車中列車の停車時間 +8秒
+    if (choiceId === 'crowd-guidance' && mission?.stationId) {
+      for (const tr of this.trainsListCache) {
+        if (tr.state === 'STOPPED_STATION' && tr.currentStationId === mission.stationId) {
+          tr.dwellRemainingSec += 8;
+        }
+      }
+    }
+
+    if (mission?.stationId) {
+      const st = STATIONS[mission.stationId];
+      if (st) {
+        this.pushRecoveryWave(st.x, st.y, '#10B981', '指令解決', 1.8);
+      }
     }
 
     this.applyMissionOutcome(mRes, mission?.lineId ?? null, mission?.stationId ?? null);
@@ -1327,6 +1497,7 @@ export class AtosSimulationEngine {
       autoTurnback: policy.shortTurnStationId !== null,
       yieldForOvertake: false,
       isExtra: true,
+      sourceDepotId: depotId,
       cautionMode25: false,
       faultRemainingSec: 0,
       turnbackPending: false,
@@ -1437,6 +1608,7 @@ export class AtosSimulationEngine {
       this.completedTrains += 1;
       if (train.delaySec < ON_TIME_THRESHOLD_SEC) this.completedOnTimeTrains += 1;
       this.completedDelaySumSec += train.delaySec;
+      this.scheduleSpareReturn(train);
       this.rebuildTrainsCache();
       return;
     }
@@ -1511,6 +1683,42 @@ export class AtosSimulationEngine {
       }
     }
 
+    // 帰庫・再整備完了した予備編成の循環復帰
+    if (this.pendingSpareReturns.length > 0) {
+      const stillPending: Array<{ depotId: DepotId; readyAtSec: number }> = [];
+      for (const item of this.pendingSpareReturns) {
+        if (this.simTimeSec >= item.readyAtSec) {
+          const depot = this.network.depots[item.depotId];
+          if (depot) {
+            depot.spareCount = Math.min(depot.def.initialSpareCount, depot.spareCount + 1);
+            const st = STATIONS[depot.def.stationId];
+            if (st) {
+              this.pushPopup({
+                x: st.x,
+                y: st.y - 26,
+                text: '予備編成復帰 +1',
+                tone: 'GOOD',
+                durationRealSec: 2.5,
+              });
+              this.pushRecoveryWave(st.x, st.y, '#10B981', '予備復帰', 1.6);
+            }
+            this.appendLog(
+              'ATOS',
+              depot.def.supportedLines[0] ?? null,
+              depot.def.stationId,
+              null,
+              `【予備編成復帰】${depot.def.nameJa} に臨時運用を終えた予備編成が帰庫・再整備完了（残 ${depot.spareCount} 編成）。`,
+              false,
+              'POSITIVE',
+            );
+          }
+        } else {
+          stillPending.push(item);
+        }
+      }
+      this.pendingSpareReturns = stillPending;
+    }
+
     // フリーモードでダイヤ末尾に近づいたら自動補充
     if (this.mode === 'FREE' && this.simTimeSec + 1800 >= this.freeModeEndSec) {
       const extra = generateTimetable(this.period, this.freeModeEndSec, FREE_MODE_HORIZON_SEC);
@@ -1524,6 +1732,30 @@ export class AtosSimulationEngine {
     this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
 
     const activeIncidents = this.incidentManager.getActiveIncidents();
+    if (this.prevActiveIncidentCount > 0 && activeIncidents.length === 0) {
+      this.emitAudio('ALL_CLEAR_JINGLE');
+      const focusSt = this.scenario ? STATIONS[this.scenario.focusStationId] : STATIONS['tokyo'];
+      if (focusSt) {
+        this.pushRecoveryWave(focusSt.x, focusSt.y, '#10B981', '平常運転復帰', 2.4);
+      }
+      this.appendLog(
+        'ATOS',
+        this.scenario?.focusLineIds[0] ?? null,
+        this.scenario?.focusStationId ?? 'tokyo',
+        null,
+        '【平常運転復帰】管内のすべての輸送障害が解消されました。現場各員より感謝申し上げます！',
+        false,
+        'POSITIVE',
+      );
+      this.pushSpeech({
+        category: 'ATOS',
+        priority: 'HIGH',
+        speakerRole: 'ATOS',
+        text: '管内のすべての輸送障害が解消し、平常運転へ復帰しました。現場各員より感謝申し上げます。',
+      });
+    }
+    this.prevActiveIncidentCount = activeIncidents.length;
+
     const currentActiveIds = new Set<string>();
     for (const inc of activeIncidents) {
       currentActiveIds.add(inc.id);
@@ -1634,6 +1866,8 @@ export class AtosSimulationEngine {
           this.completedOnTimeTrains += 1;
         }
         this.completedDelaySumSec += evt.delaySec;
+        const finishedTrain = this.trainsById[evt.trainId];
+        if (finishedTrain) this.scheduleSpareReturn(finishedTrain);
         listDirty = true;
       } else if (evt.type === 'TURNBACK_TRIGGERED') {
         const t = this.trainsById[evt.trainId];
@@ -1803,6 +2037,76 @@ export class AtosSimulationEngine {
       this.trustScore = Math.max(0, this.trustScore - crowdRes.trustDrainDelta);
     }
 
+    for (const sid of crowdRes.newlyClearedRestrictionStationIds) {
+      const st = STATIONS[sid];
+      const stName = st ? `${st.nameJa}駅` : sid;
+      this.scorePoints += 30;
+      this.emitAudio('RECOVERY_CHIME');
+      this.appendLog(
+        'STATION',
+        null,
+        sid,
+        null,
+        `${stName}駅長より報告：入場規制を解除しました！ホームの流れが回復しています。`,
+        false,
+        'POSITIVE',
+      );
+      this.pushSpeech({
+        category: 'STATION',
+        priority: 'NORMAL',
+        speakerRole: 'STATION',
+        text: `${stName}駅長より報告。入場規制を解除しました。ご対応ありがとうございます。`,
+      });
+      if (st) {
+        this.pushRecoveryWave(st.x, st.y, '#10B981', '規制解除', 2.0);
+        this.pushPopup({
+          x: st.x,
+          y: st.y - 26,
+          text: '+30 規制解除',
+          tone: 'GOOD',
+          durationRealSec: 2.8,
+        });
+      }
+    }
+
+    for (const sid of crowdRes.newlyRelievedCriticalStationIds) {
+      const st = STATIONS[sid];
+      const stName = st ? `${st.nameJa}駅` : sid;
+      if (st) {
+        this.pushRecoveryWave(st.x, st.y, '#38BDF8', '混雑緩和', 1.5);
+      }
+      this.appendLog(
+        'STATION',
+        null,
+        sid,
+        null,
+        `${stName}駅より報告：ホーム混雑が緩和し、危険水準を抜けました。`,
+        false,
+        'POSITIVE',
+      );
+    }
+
+    // 60シム秒ごとの健全定時運行ボーナス（+25pt）
+    if (this.simTimeSec - this.lastSmoothOpsAwardSec >= 60) {
+      const smoothKpi = this.computeKpi();
+      this.lastSmoothOpsAwardSec = this.simTimeSec;
+      if (smoothKpi.onTimeRatePct >= 90 && smoothKpi.entryRestrictedStations === 0 && !this.gameOver) {
+        this.scorePoints += 25;
+        if (activeIncidents.length === 0) {
+          const focusSt = this.scenario ? STATIONS[this.scenario.focusStationId] : STATIONS['tokyo'];
+          if (focusSt) {
+            this.pushPopup({
+              x: focusSt.x,
+              y: focusSt.y - 24,
+              text: '+25 定時維持',
+              tone: 'GOOD',
+              durationRealSec: 1.8,
+            });
+          }
+        }
+      }
+    }
+
     // 指令要請ミッション進行・期限判定
     const missionRes = this.missionManager.step(
       dt,
@@ -1910,6 +2214,21 @@ export class AtosSimulationEngine {
         }
       }
       this.scorePopups = alive;
+    }
+
+    // 回復ウェーブも実時間で減衰・除去させる
+    if (this.recoveryWaves.length > 0) {
+      const aliveWaves: RecoveryWaveEvent[] = [];
+      for (const wave of this.recoveryWaves) {
+        const nextRem = (this.waveRemainingRealSec.get(wave.id) ?? 0) - clampedReal;
+        if (nextRem > 0) {
+          this.waveRemainingRealSec.set(wave.id, nextRem);
+          aliveWaves.push(wave);
+        } else {
+          this.waveRemainingRealSec.delete(wave.id);
+        }
+      }
+      this.recoveryWaves = aliveWaves;
     }
 
     if (this.paused || this.scenarioCompleted || this.gameOver) return;
@@ -2052,7 +2371,9 @@ export class AtosSimulationEngine {
       this.safetyViolations * 25 -
       Math.min(15, this.cancelledTrains * 2) -
       missionStats.expired * 8 +
-      Math.min(8, missionStats.resolved * 2);
+      Math.min(8, missionStats.resolved * 2) +
+      Math.min(5, Math.floor(this.scorePoints / 350)) +
+      Math.min(3, Math.floor(this.maxCombo / 2));
     const reliabilityScore = Math.max(0, Math.min(100, Math.round(rawScore)));
 
     return {
@@ -2263,6 +2584,7 @@ export class AtosSimulationEngine {
       stationCrowds: this.crowdManager.getStates(),
       scorePopups: this.scorePopups,
       activeMissions: this.missionManager.getActiveMissions(),
+      recoveryWaves: this.recoveryWaves,
     };
   }
 
@@ -2293,15 +2615,26 @@ export class AtosSimulationEngine {
       activeAlertText = `${safetyPrefix}${radioPrefix}${top.title}（${etaText}）`;
     }
 
-    const depots: DepotSnapshotEntry[] = Object.values(this.network.depots).map((d) => ({
-      id: d.def.id,
-      nameJa: d.def.nameJa,
-      stationId: d.def.stationId,
-      supportedLines: [...d.def.supportedLines],
-      spareCount: d.spareCount,
-      dispatchedCount: d.dispatchedCount,
-      cooldownRemainingSec: Math.ceil(d.cooldownRemainingSec),
-    }));
+    const depots: DepotSnapshotEntry[] = Object.values(this.network.depots).map((d) => {
+      const returning = this.pendingSpareReturns.filter((r) => r.depotId === d.def.id);
+      const nextSpareReturnSec =
+        returning.length > 0
+          ? Math.max(1, Math.min(...returning.map((r) => Math.ceil(r.readyAtSec - this.simTimeSec))))
+          : null;
+      return {
+        id: d.def.id,
+        nameJa: d.def.nameJa,
+        stationId: d.def.stationId,
+        supportedLines: [...d.def.supportedLines],
+        spareCount: d.spareCount,
+        dispatchedCount: d.dispatchedCount,
+        cooldownRemainingSec: Math.ceil(d.cooldownRemainingSec),
+        returningCount: returning.length,
+        nextSpareReturnSec,
+      };
+    });
+
+    const guidanceBudget = this.missionManager.getCrowdGuidanceBudget(this.simTimeSec);
 
     return {
       mode: this.mode,
@@ -2329,6 +2662,9 @@ export class AtosSimulationEngine {
       stationCrowds: { ...this.crowdManager.getStates() },
       missions: this.missionManager.getMissions().map((m) => ({ ...m })),
       scorePopups: this.scorePopups.map((p) => ({ ...p })),
+      recoveryWaves: this.recoveryWaves.map((w) => ({ ...w })),
+      crowdGuidanceRemaining: guidanceBudget.remaining,
+      crowdGuidanceCooldownSec: guidanceBudget.cooldownSec,
       assistantAdvice: this.missionManager.computeAssistantAdvice(
         this.crowdManager,
         activeIncidents,

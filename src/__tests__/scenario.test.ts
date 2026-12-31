@@ -29,9 +29,11 @@ import { DEPOTS, PASSENGER_STATION_IDS, STATIONS } from '../sim/data/stations';
 import { getSegmentBlocks } from '../sim/data/tracks';
 import { AtosSimulationEngine } from '../sim/engine';
 import {
+  CROWD_GUIDANCE_COOLDOWN_SEC,
   MANUAL_MODE_EXTRA_TIME_SEC,
   MANUAL_RESOLUTION_BONUS_SCORE,
   MANUAL_STEP_PROGRESS_SCORE,
+  MAX_CROWD_GUIDANCE_PER_SHIFT,
   MissionManager,
 } from '../sim/missions';
 import type {
@@ -1340,4 +1342,118 @@ describe('Audit Regression: SC-05 Ochanomizu & SC-03 Wind Restoration', () => {
 
     expect(m4Checked).toBe(true);
   }, 180_000);
+});
+
+describe('Phase 1 Regression: Crowd Guidance Budget, Dwell Cost & Combo Reset', () => {
+  it('enforces MAX_CROWD_GUIDANCE_PER_SHIFT, 180s cooldown, +8s dwell cost, and resets combo on negative trustDelta', async () => {
+    const engine = new AtosSimulationEngine();
+    engine.loadFreeMode({
+      period: 'MORNING_RUSH',
+      weather: 'CLEAR',
+      windSpeedMs: 4,
+      lightingOverride: 'DAY',
+    });
+    engine.setAutoSlowdownEnabled(false);
+
+    // Access internal managers cleanly for deterministic mission injection
+    const mm = (engine as unknown as { missionManager: MissionManager }).missionManager;
+    const cm = (engine as unknown as { crowdManager: CrowdManager }).crowdManager;
+
+    // Force shinjuku crowd to BUSY/CRITICAL so dynamic guidance mission can be exercised
+    const stCrowd = cm.getState('shinjuku');
+    expect(stCrowd).toBeDefined();
+    stCrowd!.crowdPct = 78;
+
+    // Ensure there is a train stopped at shinjuku so we can verify +8s dwell cost
+    const shinjukuTrain = engine.getSnapshot().trains.find((t) => t.currentStationId === 'shinjuku' && t.state === 'STOPPED_STATION');
+    const dwellBefore = shinjukuTrain ? shinjukuTrain.dwellRemainingSec : null;
+
+    // Helper to inject a dynamic crowd mission at shinjuku
+    const mmInternal = mm as unknown as {
+      missions: Array<{ id: string; choices: MissionChoice[] }>;
+      createDynamicCrowdMission: (
+        stationId: string,
+        crowdPct: number,
+        simTimeSec: number,
+        trainsById: Record<string, unknown>,
+        activeIncidents: unknown[],
+        network?: unknown,
+      ) => { id: string; choices: MissionChoice[] };
+    };
+    const pushCrowdMission = (simSec: number) => {
+      const snap = engine.getSnapshot();
+      const trainsById = Object.fromEntries(snap.trains.map((t) => [t.id, t]));
+      const m = mmInternal.createDynamicCrowdMission(
+        'shinjuku',
+        78,
+        simSec,
+        trainsById,
+        snap.incidents,
+        engine.getNetwork(),
+      );
+      expect(m).toBeDefined();
+      mmInternal.missions.push(m);
+      return m;
+    };
+
+    // Use budget MAX_CROWD_GUIDANCE_PER_SHIFT times, spacing by CROWD_GUIDANCE_COOLDOWN_SEC
+    for (let i = 0; i < MAX_CROWD_GUIDANCE_PER_SHIFT; i += 1) {
+      const simTime = engine.getSnapshot().simTimeSec;
+      const m = pushCrowdMission(simTime);
+      const guideChoice = m.choices.find((c) => c.id === 'crowd-guidance');
+      expect(guideChoice).toBeDefined();
+
+      const res = engine.resolveMissionChoice(m.id, guideChoice!.id);
+      expect(res.ok).toBe(true);
+
+      if (i === 0 && shinjukuTrain && dwellBefore !== null) {
+        const afterTrain = engine.getSnapshot().trains.find((t) => t.id === shinjukuTrain.id);
+        expect(afterTrain!.dwellRemainingSec).toBeGreaterThanOrEqual(dwellBefore + 7.5);
+      }
+
+      if (i < MAX_CROWD_GUIDANCE_PER_SHIFT - 1) {
+        // Immediately after use, budget cooldown should block a second crowd-guidance
+        const mCool = pushCrowdMission(engine.getSnapshot().simTimeSec);
+        const coolChoice = mCool.choices.find((c) => c.id === 'crowd-guidance')!;
+        const coolRes = engine.resolveMissionChoice(mCool.id, coolChoice.id);
+        expect(coolRes.ok).toBe(false);
+        expect(coolRes.code).toBe('GUIDANCE_UNAVAILABLE');
+
+        // Advance past cooldown (in exact simulated seconds)
+        expect(engine.getSnapshot().crowdGuidanceCooldownSec).toBeGreaterThan(0);
+        await advanceSimSeconds(engine, CROWD_GUIDANCE_COOLDOWN_SEC + 5, {
+          autoResolveMissions: false,
+        });
+      }
+    }
+
+    // After exhausting MAX_CROWD_GUIDANCE_PER_SHIFT, remaining should be 0 even after cooldown
+    await advanceSimSeconds(engine, CROWD_GUIDANCE_COOLDOWN_SEC + 5, {
+      autoResolveMissions: false,
+    });
+    expect(engine.getSnapshot().crowdGuidanceRemaining).toBe(0);
+    const mExhausted = pushCrowdMission(engine.getSnapshot().simTimeSec);
+    const exhaustedChoice = mExhausted.choices.find((c) => c.id === 'crowd-guidance')!;
+    const exhRes = engine.resolveMissionChoice(mExhausted.id, exhaustedChoice.id);
+    expect(exhRes.ok).toBe(false);
+    expect(exhRes.code).toBe('GUIDANCE_UNAVAILABLE');
+
+    // Negative trustDelta choice resets combo to 0
+    expect(engine.getSnapshot().kpi.combo).toBeGreaterThan(0);
+    const negChoice: MissionChoice = {
+      id: 'neg-test',
+      label: 'テスト消極選択',
+      tag: '消極',
+      description: '信頼低下テスト',
+      commands: [],
+      rewardScore: 0,
+      trustDelta: -5,
+      crowdReliefPct: 0,
+    };
+    const mNeg = pushCrowdMission(engine.getSnapshot().simTimeSec);
+    mNeg.choices.push(negChoice);
+    const negRes = engine.resolveMissionChoice(mNeg.id, 'neg-test');
+    expect(negRes.ok).toBe(true);
+    expect(engine.getSnapshot().kpi.combo).toBe(0);
+  }, 30_000);
 });

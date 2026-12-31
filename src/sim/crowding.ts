@@ -27,6 +27,8 @@ import { PASSENGER_STATION_IDS } from './data/stations';
 export interface CrowdStepResult {
   newlyCriticalStationIds: string[];
   newlyRestrictedStationIds: string[];
+  newlyClearedRestrictionStationIds: string[];
+  newlyRelievedCriticalStationIds: string[];
   trustDrainDelta: number;
   crowdedCount: number;
   restrictedCount: number;
@@ -349,6 +351,8 @@ export class CrowdManager {
   private entryRestrictionCount = 0;
   private overallPeakCrowdPct = 0;
   private pendingRestrictedStationIds: string[] = [];
+  private pendingClearedRestrictionIds: string[] = [];
+  private pendingRelievedCriticalIds: string[] = [];
 
   constructor() {
     this.init('MORNING_RUSH', 28800);
@@ -360,6 +364,8 @@ export class CrowdManager {
     this.entryRestrictionCount = 0;
     this.overallPeakCrowdPct = 0;
     this.pendingRestrictedStationIds = [];
+    this.pendingClearedRestrictionIds = [];
+    this.pendingRelievedCriticalIds = [];
 
     for (const stationId of PASSENGER_STATION_IDS) {
       const profile = CROWD_STATION_PROFILES[stationId];
@@ -405,6 +411,8 @@ export class CrowdManager {
   ): CrowdStepResult {
     const newlyCriticalStationIds: string[] = [];
     const newlyRestrictedStationIds: string[] = [];
+    const newlyClearedRestrictionStationIds: string[] = [];
+    const newlyRelievedCriticalStationIds: string[] = [];
     if (this.pendingRestrictedStationIds.length > 0) {
       for (const stId of this.pendingRestrictedStationIds) {
         if (this.states[stId]?.entryRestricted && !newlyRestrictedStationIds.includes(stId)) {
@@ -412,6 +420,22 @@ export class CrowdManager {
         }
       }
       this.pendingRestrictedStationIds = [];
+    }
+    if (this.pendingClearedRestrictionIds.length > 0) {
+      for (const stId of this.pendingClearedRestrictionIds) {
+        if (!newlyClearedRestrictionStationIds.includes(stId)) {
+          newlyClearedRestrictionStationIds.push(stId);
+        }
+      }
+      this.pendingClearedRestrictionIds = [];
+    }
+    if (this.pendingRelievedCriticalIds.length > 0) {
+      for (const stId of this.pendingRelievedCriticalIds) {
+        if (!newlyRelievedCriticalStationIds.includes(stId)) {
+          newlyRelievedCriticalStationIds.push(stId);
+        }
+      }
+      this.pendingRelievedCriticalIds = [];
     }
 
     const validDt = Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0;
@@ -534,12 +558,19 @@ export class CrowdManager {
         if (!prevRestricted && state.entryRestricted) {
           newlyRestrictedStationIds.push(stationId);
           this.entryRestrictionCount += 1;
+        } else if (prevRestricted && !state.entryRestricted) {
+          newlyClearedRestrictionStationIds.push(stationId);
         } else if (
           prevLevel !== 'CRITICAL' &&
           prevLevel !== 'RESTRICTED' &&
           state.level === 'CRITICAL'
         ) {
           newlyCriticalStationIds.push(stationId);
+        } else if (
+          (prevLevel === 'CRITICAL' || prevLevel === 'RESTRICTED') &&
+          (state.level === 'BUSY' || state.level === 'NORMAL')
+        ) {
+          newlyRelievedCriticalStationIds.push(stationId);
         }
       }
 
@@ -567,6 +598,8 @@ export class CrowdManager {
     return {
       newlyCriticalStationIds,
       newlyRestrictedStationIds,
+      newlyClearedRestrictionStationIds,
+      newlyRelievedCriticalStationIds,
       trustDrainDelta,
       crowdedCount,
       restrictedCount,
@@ -594,6 +627,8 @@ export class CrowdManager {
     }
 
     const crowdPctBefore = state.crowdPct;
+    const prevRestricted = state.entryRestricted;
+    const prevLevel = state.level;
 
     // 65%以上で +6..+18秒 の追加停車時間を発生させラッシュ遅延連鎖を表現
     let extraDwellSec = 0;
@@ -637,6 +672,15 @@ export class CrowdManager {
       state.entryRestricted = false;
     }
     state.level = computeCrowdLevel(state.crowdPct, state.entryRestricted);
+    if (prevRestricted && !state.entryRestricted && !this.pendingClearedRestrictionIds.includes(stationId)) {
+      this.pendingClearedRestrictionIds.push(stationId);
+    } else if (
+      (prevLevel === 'CRITICAL' || prevLevel === 'RESTRICTED') &&
+      (state.level === 'BUSY' || state.level === 'NORMAL') &&
+      !this.pendingRelievedCriticalIds.includes(stationId)
+    ) {
+      this.pendingRelievedCriticalIds.push(stationId);
+    }
 
     const droppedBelowCritical =
       crowdPctBefore >= CROWD_THRESHOLDS.CRITICAL_PCT &&
@@ -665,6 +709,8 @@ export class CrowdManager {
     const state = this.states[stationId];
     if (!state || !Number.isFinite(pctDelta) || pctDelta <= 0) return;
 
+    const prevRestricted = state.entryRestricted;
+    const prevLevel = state.level;
     const deltaPax = (pctDelta / 100) * state.capacity;
     state.waitingPassengers = clamp(state.waitingPassengers - deltaPax, 0, state.capacity);
     state.crowdPct = roundPct((state.waitingPassengers / state.capacity) * 100);
@@ -673,6 +719,15 @@ export class CrowdManager {
       state.entryRestricted = false;
     }
     state.level = computeCrowdLevel(state.crowdPct, state.entryRestricted);
+    if (prevRestricted && !state.entryRestricted && !this.pendingClearedRestrictionIds.includes(stationId)) {
+      this.pendingClearedRestrictionIds.push(stationId);
+    } else if (
+      (prevLevel === 'CRITICAL' || prevLevel === 'RESTRICTED') &&
+      (state.level === 'BUSY' || state.level === 'NORMAL') &&
+      !this.pendingRelievedCriticalIds.includes(stationId)
+    ) {
+      this.pendingRelievedCriticalIds.push(stationId);
+    }
   }
 
   /** 指定駅の混雑率を指定ポイントだけ悪化させる（ミッション失効・突発集中など） */

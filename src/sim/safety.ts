@@ -583,6 +583,18 @@ export function getTsrFatalBlocker(
   return v ? { code: v.code, title: v.title, detail: v.detail, incidentId: v.incidentId } : null;
 }
 
+export function getRouteFatalBlockers(
+  stationId: string,
+  routeId: string,
+  ctx: SafetyEvalContext,
+): SafetyBlockerInfo[] {
+  const v = evaluateFatalSafetyViolation(
+    { type: 'MANUAL_SET_ROUTE', stationId, routeId },
+    ctx,
+  );
+  return v ? [{ code: v.code, title: v.title, detail: v.detail, incidentId: v.incidentId }] : [];
+}
+
 /**
  * 列車が現在「安全確認未完了 / 運転見合わせ / 防護無線」により正当に停車待機させられているかを判定する。
  * `true` の間は駅間缶詰の信頼度ペナルティを課さず、UI では再開厳禁の安全待機案内を表示する。
