@@ -23,6 +23,7 @@ import type {
   DirectionId,
   DispatchCommand,
   DispatchResult,
+  EndlessConfig,
   FatalSafetyViolation,
   FreeModeConfig,
   IncidentState,
@@ -35,6 +36,7 @@ import type {
   ManualIncidentInput,
   RadioCategory,
   RadioLogEntry,
+  RandomIncidentConfig,
   RecoveryWaveEvent,
   ScenarioDef,
   ScenarioGrade,
@@ -45,6 +47,7 @@ import type {
   ShiftCausalEvent,
   ShiftCausalEventKind,
   ShiftCausalReport,
+  ShiftKind,
   ShiftTimelineSample,
   SimulationSnapshot,
   SpeechQueueItem,
@@ -83,6 +86,14 @@ import {
   stepTrainPhysics,
   type PhysicsEvent,
 } from './physics';
+import {
+  buildDailyScenario,
+  createSeededRng,
+  DEFAULT_RANDOM_INCIDENT_CONFIG,
+  generateRandomIncidentInput,
+  RANDOM_FREQUENCY_META,
+  sampleNextRandomIntervalSec,
+} from './randomIncidents';
 import {
   evaluateFatalSafetyViolation,
   isTrainStoppedBySafetyIncident,
@@ -330,11 +341,21 @@ export class AtosSimulationEngine {
   private popupRemainingRealSec = new Map<string, number>();
   private prevActiveIncidentIds = new Set<string>();
 
-  private mode: 'SCENARIO' | 'FREE' = 'SCENARIO';
+  private mode: 'SCENARIO' | 'FREE' | 'ENDLESS' = 'SCENARIO';
+  private shiftKind: ShiftKind = 'SCENARIO';
+  private shiftStartSimSec = 28800;
   private period: TimePeriod = 'MORNING_RUSH';
   private scenario: ScenarioDef | null = null;
   private scenarioCompleted = false;
   private scenarioResult: ScenarioResult | null = null;
+
+  // Phase 3: ランダム障害ジェネレータ・エンドレス進行状態
+  private randomIncidentConfig: RandomIncidentConfig = { ...DEFAULT_RANDOM_INCIDENT_CONFIG };
+  private randomRng: () => number = Math.random;
+  private nextRandomIncidentAtSec: number | null = null;
+  private randomIncidentsTriggered = 0;
+  private lastRandomIncidentTitle: string | null = null;
+  private endlessThreatLevel = 1;
 
   private simTimeSec = 28800;
   private paused = false;
@@ -599,10 +620,17 @@ export class AtosSimulationEngine {
     this.prevActiveIncidentIds.clear();
     this.autoSlowdownEvent = null;
     this.simTimeSec = startTimeSec;
+    this.shiftStartSimSec = startTimeSec;
     this.period = period;
     this.paused = false;
     this.scenarioCompleted = false;
     this.scenarioResult = null;
+    this.randomIncidentConfig = { ...DEFAULT_RANDOM_INCIDENT_CONFIG };
+    this.randomRng = Math.random;
+    this.nextRandomIncidentAtSec = null;
+    this.randomIncidentsTriggered = 0;
+    this.lastRandomIncidentTitle = null;
+    this.endlessThreatLevel = 1;
     this.completedTrains = 0;
     this.completedOnTimeTrains = 0;
     this.completedDelaySumSec = 0;
@@ -738,11 +766,9 @@ export class AtosSimulationEngine {
   // Scenario & Free Mode Loaders
   // --------------------------------------------------------------------------
 
-  loadScenario(scenarioId: string): void {
-    const sc = getScenarioById(scenarioId) ?? SCENARIOS[0];
-    if (!sc) return;
-
+  private loadScenarioDef(sc: ScenarioDef, kind: 'SCENARIO' | 'DAILY'): void {
     this.mode = 'SCENARIO';
+    this.shiftKind = kind;
     this.scenario = sc;
     this.resetCommonState(sc.startTimeSec, sc.period, true);
     this.speedMultiplier = Math.max(0.5, Math.min(20, sc.recommendedSpeed ?? 1));
@@ -770,15 +796,30 @@ export class AtosSimulationEngine {
       sc.focusLineIds[0] ?? null,
       sc.focusStationId,
       null,
-      `【業務開始】${sc.title} を開始しました。現在 ${this.trainsListCache.length} 編成が管内で稼働中です。`,
+      kind === 'DAILY'
+        ? `【デイリー開始】${sc.code} ${sc.title}（${sc.subtitle}）を開始しました。現在 ${this.trainsListCache.length} 編成が管内で稼働中です。`
+        : `【業務開始】${sc.title} を開始しました。現在 ${this.trainsListCache.length} 編成が管内で稼働中です。`,
     );
   }
 
-  loadFreeMode(config: FreeModeConfig): void {
+  loadScenario(scenarioId: string): void {
+    const sc = getScenarioById(scenarioId) ?? SCENARIOS[0];
+    if (!sc) return;
+    this.loadScenarioDef(sc, 'SCENARIO');
+  }
+
+  loadDailyShift(dateKey?: string): ScenarioDef {
+    const sc = buildDailyScenario(dateKey);
+    this.loadScenarioDef(sc, 'DAILY');
+    return sc;
+  }
+
+  loadEndlessMode(config: EndlessConfig): void {
     const startSec = PERIOD_START_SEC[config.period] ?? 28800;
-    this.mode = 'FREE';
+    this.mode = 'ENDLESS';
+    this.shiftKind = 'ENDLESS';
     this.scenario = null;
-    this.resetCommonState(startSec, config.period, false);
+    this.resetCommonState(startSec, config.period, true);
     this.speedMultiplier = 1;
     this.incidentManager.initForFreeMode(config, startSec);
     this.crowdManager.init(config.period, startSec);
@@ -806,6 +847,83 @@ export class AtosSimulationEngine {
       this.incidentManager.getActiveIncidents(),
       this.scopedStationHolds,
     );
+
+    const effRandom: RandomIncidentConfig =
+      config.randomIncidents.frequency === 'OFF'
+        ? { ...config.randomIncidents, frequency: 'MEDIUM' }
+        : config.randomIncidents;
+    this.setRandomIncidentConfig(effRandom);
+    if (this.nextRandomIncidentAtSec !== null) {
+      // エンドレス開始直後の手応えとして最初の1件を45〜75秒後に設定
+      this.nextRandomIncidentAtSec = this.simTimeSec + Math.round(45 + this.randomRng() * 30);
+    }
+
+    this.sampleDiagramHistory(true);
+    this.sampleTimeline(true);
+
+    this.addLog(
+      'ATOS',
+      null,
+      'tokyo',
+      null,
+      `【エンドレス勤務開始】全11路線 ${this.trainsListCache.length} 編成・ランダム障害（${RANDOM_FREQUENCY_META[effRandom.frequency].shortLabel} / 影響:${effRandom.impact}）で耐久運行管理を開始しました。`,
+    );
+  }
+
+  finishEndlessShift(): ScenarioResult | null {
+    if (this.scenarioCompleted || this.gameOver) return this.scenarioResult;
+    if (this.mode !== 'ENDLESS' && this.mode !== 'FREE') return null;
+    this.scenarioCompleted = true;
+    const result = this.buildScenarioResult(false);
+    this.scenarioResult = result;
+    this.addLog(
+      'ATOS',
+      null,
+      'tokyo',
+      null,
+      `【勤務交代・業務終了】評価 ${result.grade}（生存 ${Math.floor((result.elapsedSec ?? 0) / 60)}分 / 負荷Lv.${result.endlessThreatLevel ?? 1} / 解消障害 ${result.incidentsResolved}件）`,
+    );
+    this.emitAudio('ATOS_CHIME');
+    return result;
+  }
+
+  loadFreeMode(config: FreeModeConfig): void {
+    const startSec = PERIOD_START_SEC[config.period] ?? 28800;
+    this.mode = 'FREE';
+    this.shiftKind = 'FREE';
+    this.scenario = null;
+    this.resetCommonState(startSec, config.period, false);
+    this.speedMultiplier = 1;
+    this.incidentManager.initForFreeMode(config, startSec);
+    this.crowdManager.init(config.period, startSec);
+    this.missionManager.init(null, startSec);
+
+    if (config.windSpeedMs >= 20 || config.weather === 'HIGH_WIND' || config.weather === 'STORM') {
+      this.incidentManager.setWeatherCondition(
+        config.weather,
+        config.windSpeedMs,
+        this.network,
+        this.simTimeSec,
+        { addLog: this.addLog, emitAudio: this.emitAudio },
+      );
+    }
+
+    if (config.randomIncidents) {
+      this.setRandomIncidentConfig(config.randomIncidents);
+    }
+
+    const timetable = generateTimetable(config.period, startSec, FREE_MODE_HORIZON_SEC);
+    this.scheduledQueue = timetable;
+    this.freeModeEndSec = startSec + FREE_MODE_HORIZON_SEC;
+
+    this.spawnInitialTrains();
+    evaluateAllBlockSignals(
+      this.network,
+      this.trainsById,
+      this.stationHeld,
+      this.incidentManager.getActiveIncidents(),
+      this.scopedStationHolds,
+    );
     this.sampleDiagramHistory(true);
     this.sampleTimeline(true);
 
@@ -816,6 +934,56 @@ export class AtosSimulationEngine {
       null,
       `【フリーモード起動】全11路線 ${this.trainsListCache.length} 編成で運行管理を開始しました。`,
     );
+  }
+
+  setRandomIncidentConfig(config: RandomIncidentConfig): void {
+    this.randomIncidentConfig = {
+      frequency: config.frequency,
+      impact: config.impact,
+      lineScope: config.lineScope,
+      ...(config.seed !== undefined ? { seed: config.seed } : {}),
+    };
+    if (config.seed !== undefined) {
+      this.randomRng = createSeededRng(config.seed);
+    }
+    if (config.frequency === 'OFF') {
+      this.nextRandomIncidentAtSec = null;
+      return;
+    }
+    const interval = sampleNextRandomIntervalSec(
+      config.frequency,
+      this.randomRng,
+      this.mode === 'ENDLESS' ? this.endlessThreatLevel : 1,
+    );
+    this.nextRandomIncidentAtSec = interval !== null ? this.simTimeSec + interval : null;
+  }
+
+  triggerRandomIncidentNow(): DispatchResult {
+    const spec = generateRandomIncidentInput({
+      config: this.randomIncidentConfig,
+      activeIncidents: this.incidentManager.getActiveIncidents(),
+      rng: this.randomRng,
+      threatLevel: this.mode === 'ENDLESS' ? this.endlessThreatLevel : 1,
+    });
+    const res = this.triggerManualIncident(spec);
+    this.randomIncidentsTriggered += 1;
+    this.lastRandomIncidentTitle = spec.titleOverride ?? res.message;
+    this.recordCausalEvent(
+      'INCIDENT_START',
+      spec.severityOverride === 'CRITICAL' || spec.severityOverride === 'HIGH' ? 'BAD' : 'WARN',
+      `ランダム障害: ${this.lastRandomIncidentTitle}`,
+      spec.descriptionOverride ?? '手動実行によりランダム障害を投入しました。',
+      { lineId: spec.lineId, stationId: spec.stationId, impactTag: spec.severityOverride ?? 'MEDIUM' },
+    );
+    if (this.randomIncidentConfig.frequency !== 'OFF') {
+      const interval = sampleNextRandomIntervalSec(
+        this.randomIncidentConfig.frequency,
+        this.randomRng,
+        this.mode === 'ENDLESS' ? this.endlessThreatLevel : 1,
+      );
+      this.nextRandomIncidentAtSec = interval !== null ? this.simTimeSec + interval : null;
+    }
+    return res;
   }
 
   // --------------------------------------------------------------------------
@@ -1915,8 +2083,8 @@ export class AtosSimulationEngine {
       this.pendingSpareReturns = stillPending;
     }
 
-    // フリーモードでダイヤ末尾に近づいたら自動補充
-    if (this.mode === 'FREE' && this.simTimeSec + 1800 >= this.freeModeEndSec) {
+    // フリー・エンドレスモードでダイヤ末尾に近づいたら自動補充
+    if ((this.mode === 'FREE' || this.mode === 'ENDLESS') && this.simTimeSec + 1800 >= this.freeModeEndSec) {
       const extra = generateTimetable(this.period, this.freeModeEndSec, FREE_MODE_HORIZON_SEC);
       const freshOnly = extra.filter((st) => st.startStationIndex === undefined);
       this.scheduledQueue.push(...freshOnly);
@@ -1924,8 +2092,67 @@ export class AtosSimulationEngine {
       this.freeModeEndSec += FREE_MODE_HORIZON_SEC;
     }
 
+    // エンドレスモード負荷レベル上昇（7分ごとに Lv.1 → Lv.5）
+    if (this.mode === 'ENDLESS' && !this.gameOver && !this.scenarioCompleted) {
+      const nextThreat = Math.min(5, 1 + Math.floor((this.simTimeSec - this.shiftStartSimSec) / 420));
+      if (nextThreat > this.endlessThreatLevel) {
+        this.endlessThreatLevel = nextThreat;
+        this.appendLog(
+          'ATOS',
+          null,
+          'tokyo',
+          null,
+          `【負荷レベル上昇】エンドレス負荷が Lv.${nextThreat} に移行しました。突発障害の頻度・重度が増加します。`,
+          false,
+          'CRITICAL',
+        );
+        this.emitAudio('ALARM_WIND');
+      }
+    }
+
     this.drainDueSpawns();
     this.incidentManager.step(dt, this.simTimeSec, this.network, this.trainsById, callbacks);
+
+    // Phase 3: 設定された頻度・影響度合いに基づくランダム障害の自動発生
+    if (
+      this.randomIncidentConfig.frequency !== 'OFF' &&
+      !this.gameOver &&
+      !this.scenarioCompleted &&
+      this.nextRandomIncidentAtSec !== null &&
+      this.simTimeSec >= this.nextRandomIncidentAtSec
+    ) {
+      const activeNow = this.incidentManager.getActiveIncidents();
+      const baseCap = RANDOM_FREQUENCY_META[this.randomIncidentConfig.frequency].maxConcurrent;
+      const maxConcurrent = Math.min(
+        4,
+        this.mode === 'ENDLESS' && this.endlessThreatLevel >= 4 ? baseCap + 1 : baseCap,
+      );
+      if (activeNow.length < maxConcurrent) {
+        const spec = generateRandomIncidentInput({
+          config: this.randomIncidentConfig,
+          activeIncidents: activeNow,
+          rng: this.randomRng,
+          threatLevel: this.mode === 'ENDLESS' ? this.endlessThreatLevel : 1,
+        });
+        this.incidentManager.triggerManualIncident(
+          spec,
+          this.network,
+          this.trainsById,
+          this.simTimeSec,
+          callbacks,
+        );
+        this.randomIncidentsTriggered += 1;
+        this.lastRandomIncidentTitle = spec.titleOverride ?? spec.type;
+        const interval = sampleNextRandomIntervalSec(
+          this.randomIncidentConfig.frequency,
+          this.randomRng,
+          this.mode === 'ENDLESS' ? this.endlessThreatLevel : 1,
+        );
+        this.nextRandomIncidentAtSec = interval !== null ? this.simTimeSec + interval : null;
+      } else {
+        this.nextRandomIncidentAtSec = this.simTimeSec + 45;
+      }
+    }
 
     const activeIncidents = this.incidentManager.getActiveIncidents();
     if (this.prevActiveIncidentCount > 0 && activeIncidents.length === 0) {
@@ -2430,8 +2657,8 @@ export class AtosSimulationEngine {
       this.trustScore = Math.min(100, this.trustScore + 0.02 * dt);
     }
 
-    // ゲームオーバー判定（シナリオモードで信頼度 0% 到達）
-    if (this.mode === 'SCENARIO' && this.trustScore <= 0) {
+    // ゲームオーバー判定（シナリオ / エンドレスモードで信頼度 0% 到達）
+    if ((this.mode === 'SCENARIO' || this.mode === 'ENDLESS') && this.trustScore <= 0) {
       this.trustScore = 0;
       this.gameOver = true;
       this.scenarioCompleted = true;
@@ -2842,6 +3069,7 @@ export class AtosSimulationEngine {
     const entryRestrictionCount = this.crowdManager.getEntryRestrictionCount();
     const peakCrowdPct = this.crowdManager.getPeakCrowdPct();
 
+    const elapsedSec = Math.max(0, Math.round(this.simTimeSec - this.shiftStartSimSec));
     let grade: ScenarioGrade = 'D';
     if (!failed && this.scenario) {
       const grades: readonly ScenarioGrade[] = ['S+', 'S', 'A', 'B', 'C', 'D'];
@@ -2871,6 +3099,34 @@ export class AtosSimulationEngine {
       ) {
         grade = 'C';
       }
+    } else if (!failed && !this.scenario) {
+      // エンドレス / フリーモード勤務交代評価
+      const mins = elapsedSec / 60;
+      if (
+        mins >= 25 &&
+        kpi.onTimeRatePct >= 88 &&
+        kpi.safetyViolations === 0 &&
+        entryRestrictionCount === 0 &&
+        incidentsResolved >= 4
+      ) {
+        grade = 'S+';
+      } else if (mins >= 15 && kpi.onTimeRatePct >= 82 && kpi.safetyViolations === 0) {
+        grade = 'S';
+      } else if (mins >= 8 && kpi.onTimeRatePct >= 75) {
+        grade = 'A';
+      } else if (mins >= 3 && kpi.onTimeRatePct >= 65) {
+        grade = 'B';
+      } else if (kpi.onTimeRatePct >= 50) {
+        grade = 'C';
+      } else {
+        grade = 'D';
+      }
+      if (
+        kpi.safetyViolations > 0 &&
+        (grade === 'S+' || grade === 'S' || grade === 'A' || grade === 'B')
+      ) {
+        grade = 'C';
+      }
     }
 
     const gradeComment: Record<ScenarioGrade, string> = {
@@ -2882,8 +3138,12 @@ export class AtosSimulationEngine {
       D: '輸送障害の波及が大きく大幅な遅延・信頼度低下が発生しました。再挑戦をお勧めします。',
     };
 
+    const scenarioId =
+      this.scenario?.id ??
+      (this.mode === 'ENDLESS' ? 'endless-shift' : 'free-mode');
+
     return {
-      scenarioId: this.scenario?.id ?? 'unknown',
+      scenarioId,
       grade,
       score: kpi.reliabilityScore,
       onTimeRatePct: kpi.onTimeRatePct,
@@ -2896,7 +3156,9 @@ export class AtosSimulationEngine {
         ? this.fatalViolation
           ? `【重大保安事故・一発アウト】${this.fatalViolation.title}：${this.fatalViolation.detail}`
           : '指令信頼度が 0% に到達し、総合指令業務が打ち切られました。指令要請への迅速な対応と混雑緩和を行って再挑戦してください。'
-        : gradeComment[grade],
+        : this.mode === 'ENDLESS'
+          ? `エンドレス勤務交代（${Math.floor(elapsedSec / 60)}分${String(elapsedSec % 60).padStart(2, '0')}秒・最大負荷Lv.${this.endlessThreatLevel}）。${gradeComment[grade]}`
+          : gradeComment[grade],
       failed,
       scorePoints: this.scorePoints,
       maxCombo: this.maxCombo,
@@ -2906,6 +3168,12 @@ export class AtosSimulationEngine {
       peakCrowdPct,
       fatalViolation: this.fatalViolation,
       causalReport: this.buildShiftCausalReport(failed),
+      shiftKind: this.shiftKind,
+      elapsedSec,
+      ...(this.mode === 'ENDLESS' ? { endlessThreatLevel: this.endlessThreatLevel } : {}),
+      ...(this.scenario?.dailyDateKey ? { dailyDateKey: this.scenario.dailyDateKey } : {}),
+      randomFrequencyUsed: this.randomIncidentConfig.frequency,
+      randomIncidentsTriggered: this.randomIncidentsTriggered,
     };
   }
 
@@ -3026,6 +3294,7 @@ export class AtosSimulationEngine {
 
     return {
       mode: this.mode,
+      shiftKind: this.shiftKind,
       scenario: this.scenario,
       scenarioCompleted: this.scenarioCompleted,
       scenarioResult: this.scenarioResult,
@@ -3060,6 +3329,24 @@ export class AtosSimulationEngine {
       ),
       gameOver: this.gameOver,
       fatalViolation: this.fatalViolation,
+      randomIncidents: {
+        config: { ...this.randomIncidentConfig },
+        nextInSec:
+          this.nextRandomIncidentAtSec !== null
+            ? Math.max(0, Math.ceil(this.nextRandomIncidentAtSec - this.simTimeSec))
+            : null,
+        triggeredCount: this.randomIncidentsTriggered,
+        lastTriggeredTitle: this.lastRandomIncidentTitle,
+      },
+      endless:
+        this.mode === 'ENDLESS'
+          ? {
+              active: !this.scenarioCompleted && !this.gameOver,
+              elapsedSec: Math.max(0, Math.round(this.simTimeSec - this.shiftStartSimSec)),
+              threatLevel: this.endlessThreatLevel,
+              incidentsResolved: this.incidentManager.getResolvedCount(),
+            }
+          : null,
     };
   }
 

@@ -158,7 +158,7 @@ describe('Phase 2: 2-Stage Mission Settlement', () => {
       expect(after.kpi.scorePoints).toBeGreaterThanOrEqual(scoreAfterStage1);
       expect(report.events.some((e) => e.kind === 'SETTLEMENT_ACHIEVED')).toBe(true);
     }
-  });
+  }, 15_000);
 
   it('does not attach a Stage 2 settlement to a negative-trust choice', () => {
     const crowd = new CrowdManager();

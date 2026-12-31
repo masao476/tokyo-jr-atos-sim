@@ -12,14 +12,36 @@ import {
 } from '../sim/data/scenarios';
 import { STATIONS } from '../sim/data/stations';
 import { formatClockHHMM } from '../sim/engine';
+import {
+  CAREER_MEDALS,
+  CAREER_RANKS,
+  getCareerRankProgress,
+  getRankById,
+  SCENARIO_RECOMMENDED_RANKS,
+} from '../sim/career';
+import {
+  DEFAULT_RANDOM_INCIDENT_CONFIG,
+  RANDOM_FREQUENCY_META,
+  RANDOM_FREQUENCY_ORDER,
+  RANDOM_IMPACT_META,
+  RANDOM_IMPACT_ORDER,
+} from '../sim/randomIncidents';
 import type {
+  CareerProfile,
+  CareerShiftOutcome,
+  EndlessConfig,
   FreeModeConfig,
   IncidentType,
   KpiSnapshot,
   LightingOverride,
   LineId,
   ManualIncidentInput,
+  RandomIncidentConfig,
+  RandomIncidentFrequency,
+  RandomIncidentImpact,
+  RandomIncidentStatus,
   ScenarioBestRecord,
+  ScenarioDef,
   ScenarioGrade,
   ScenarioResult,
   ShiftCausalReport,
@@ -32,7 +54,8 @@ export type IncidentModalMode =
   | 'SCENARIO_SELECT'
   | 'MANUAL_INCIDENT'
   | 'SCENARIO_RESULT'
-  | 'SHIFT_REPORT';
+  | 'SHIFT_REPORT'
+  | 'CAREER';
 
 export interface IncidentControlModalProps {
   mode: IncidentModalMode | null;
@@ -44,10 +67,21 @@ export interface IncidentControlModalProps {
   liveShiftReport?: ShiftCausalReport | null;
   liveKpi?: KpiSnapshot;
   currentScenarioTitle?: string | null;
+  careerProfile?: CareerProfile;
+  lastCareerOutcome?: CareerShiftOutcome | null;
+  randomIncidents?: RandomIncidentStatus;
+  dailyScenario?: ScenarioDef;
   onClose: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onStartFreeMode: (config: FreeModeConfig) => void;
   onRestartFreeMode?: () => void;
+  onStartDailyShift?: () => void;
+  onStartEndlessMode?: (config: EndlessConfig) => void;
+  onRestartEndless?: () => void;
+  onUpdateRandomIncidents?: (config: RandomIncidentConfig) => void;
+  onTriggerRandomIncidentNow?: () => void;
+  onOpenCareer?: () => void;
+  onResetCareer?: () => void;
   onTriggerIncident: (input: ManualIncidentInput) => void;
   onApplyWeather: (condition: WeatherCondition, windSpeedMs: number) => void;
 }
@@ -280,18 +314,46 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   liveShiftReport = null,
   liveKpi,
   currentScenarioTitle = null,
+  careerProfile,
+  lastCareerOutcome = null,
+  randomIncidents,
+  dailyScenario,
   onClose,
   onSelectScenario,
   onStartFreeMode,
   onRestartFreeMode,
+  onStartDailyShift,
+  onStartEndlessMode,
+  onRestartEndless,
+  onUpdateRandomIncidents,
+  onTriggerRandomIncidentNow,
+  onOpenCareer,
+  onResetCareer,
   onTriggerIncident,
   onApplyWeather,
 }) => {
+  // Scenario modal tab
+  const [selectTab, setSelectTab] = useState<'SCENARIOS' | 'DAILY_ENDLESS' | 'FREE'>('SCENARIOS');
+
   // Custom Free Mode config
   const [freePeriod, setFreePeriod] = useState<TimePeriod>('MORNING_RUSH');
   const [freeWeather, setFreeWeather] = useState<WeatherCondition>('CLEAR');
   const [freeWind, setFreeWind] = useState(4);
   const [freeLighting, setFreeLighting] = useState<LightingOverride>('AUTO');
+  const [freeRandomFreq, setFreeRandomFreq] = useState<RandomIncidentFrequency>('OFF');
+  const [freeRandomImpact, setFreeRandomImpact] = useState<RandomIncidentImpact>('MIXED');
+  const [freeRandomLine, setFreeRandomLine] = useState<'ALL' | LineId>('ALL');
+
+  // Endless Mode config
+  const [endlessPeriod, setEndlessPeriod] = useState<TimePeriod>('MORNING_RUSH');
+  const [endlessWeather, setEndlessWeather] = useState<WeatherCondition>('CLEAR');
+  const [endlessWind, setEndlessWind] = useState(4);
+  const [endlessRandomFreq, setEndlessRandomFreq] = useState<RandomIncidentFrequency>('MEDIUM');
+  const [endlessRandomImpact, setEndlessRandomImpact] = useState<RandomIncidentImpact>('MIXED');
+  const [endlessRandomLine, setEndlessRandomLine] = useState<'ALL' | LineId>('ALL');
+
+  // Career reset 2-step confirmation
+  const [confirmResetCareer, setConfirmResetCareer] = useState(false);
 
   // Manual Incident injector state
   const [incType, setIncType] = useState<IncidentType>('MEDICAL_EMERGENCY');
@@ -310,6 +372,9 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
     if (mode === 'MANUAL_INCIDENT' && prevModeRef.current !== 'MANUAL_INCIDENT') {
       setWeatherCond(currentWeather.condition);
       setWindMs(Math.round(currentWeather.windSpeedMs));
+    }
+    if (mode !== 'CAREER') {
+      setConfirmResetCareer(false);
     }
     prevModeRef.current = mode;
   }, [mode, currentWeather.condition, currentWeather.windSpeedMs]);
@@ -356,6 +421,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   if (!mode) return null;
   if (mode === 'SCENARIO_RESULT' && !scenarioResult) return null;
   if (mode === 'SHIFT_REPORT' && !liveShiftReport) return null;
+  if (mode === 'CAREER' && !careerProfile) return null;
 
   const handleTemplateSelect = (type: IncidentType) => {
     setIncType(type);
@@ -391,6 +457,19 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
     ? SCENARIOS.find((s) => s.id === scenarioResult.scenarioId) ?? null
     : null;
 
+  const activeRandomCfg: RandomIncidentConfig =
+    randomIncidents?.config ?? DEFAULT_RANDOM_INCIDENT_CONFIG;
+  const careerProgress = careerProfile ? getCareerRankProgress(careerProfile.xp) : null;
+  const dailyTodayBest =
+    dailyScenario?.dailyDateKey && careerProfile
+      ? careerProfile.dailyBests[dailyScenario.dailyDateKey]
+      : undefined;
+
+  const formatMmSs = (sec: number): string => {
+    const s = Math.max(0, Math.round(sec));
+    return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+  };
+
   return (
     <div
       className="atos-modal-backdrop"
@@ -398,12 +477,14 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
       aria-modal="true"
       aria-label={
         mode === 'SCENARIO_SELECT'
-          ? 'シナリオ・フリーモード選択'
+          ? 'シナリオ・デイリー・エンドレス・フリーモード選択'
           : mode === 'MANUAL_INCIDENT'
-            ? '手動障害・気象インジェクタ'
+            ? '輸送障害・ランダム発生・気象コントロール'
             : mode === 'SHIFT_REPORT'
               ? '運行推移・因果レポート'
-              : 'シナリオ評価レポート'
+              : mode === 'CAREER'
+                ? '指令キャリア・表彰メダル'
+                : 'シナリオ評価レポート'
       }
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
@@ -411,15 +492,23 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
     >
       <div
         className={`atos-modal${
-          mode === 'SCENARIO_RESULT' || mode === 'SHIFT_REPORT' ? ' atos-modal--report' : ''
+          mode === 'SCENARIO_RESULT' || mode === 'SHIFT_REPORT' || mode === 'CAREER'
+            ? ' atos-modal--report'
+            : ''
         }`}
       >
         <div className="atos-modal-header">
           <div className="atos-modal-title">
-            {mode === 'SCENARIO_SELECT' && 'シナリオ選択 / フリーモード起動'}
-            {mode === 'MANUAL_INCIDENT' && '輸送障害・気象コントロール（手動投入）'}
-            {mode === 'SCENARIO_RESULT' && 'シナリオ運行評価レポート'}
+            {mode === 'SCENARIO_SELECT' && '業務モード選択（シナリオ / デイリー / エンドレス / フリー）'}
+            {mode === 'MANUAL_INCIDENT' && '輸送障害コントロール（自動ランダム / 手動投入 / 気象）'}
+            {mode === 'SCENARIO_RESULT' &&
+              (scenarioResult?.shiftKind === 'ENDLESS'
+                ? 'エンドレス勤務交代レポート'
+                : scenarioResult?.shiftKind === 'DAILY'
+                  ? 'デイリーシフト評価レポート'
+                  : 'シナリオ運行評価レポート')}
             {mode === 'SHIFT_REPORT' && `運行推移・因果レポート${currentScenarioTitle ? ` — ${currentScenarioTitle}` : ''}`}
+            {mode === 'CAREER' && '総合指令キャリア・昇格進捗・表彰メダル'}
           </div>
           <button type="button" className="atos-btn atos-btn--xs" onClick={onClose}>
             閉じる (Esc)
@@ -429,230 +518,625 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
         {/* SCENARIO SELECT */}
         {mode === 'SCENARIO_SELECT' && (
           <div className="atos-modal-body">
-            <div>
-              <div className="atos-section-label" style={{ marginBottom: 8 }}>
-                承認済み障害シナリオ（全5件）
-              </div>
-              <div className="atos-scenario-grid">
-                {SCENARIOS.map((sc) => {
-                  const isCurrent = sc.id === currentScenarioId;
-                  const bestRec = bestRecords?.[sc.id];
-                  const diffTone =
-                    sc.difficulty === '特級'
-                      ? { color: 'var(--atos-danger-soft)', borderColor: 'var(--atos-danger-border)', backgroundColor: 'var(--atos-danger-bg)' }
-                      : sc.difficulty === '上級'
-                        ? { color: 'var(--atos-warn-soft)', borderColor: 'var(--atos-warn-border)', backgroundColor: 'var(--atos-warn-bg)' }
-                        : {};
-
-                  return (
+            {careerProfile && careerProgress && (
+              <div className="atos-career-bar">
+                <span
+                  className="atos-career-pill"
+                  style={{ borderColor: careerProgress.currentRank.badgeColor, color: careerProgress.currentRank.badgeColor }}
+                >
+                  {careerProgress.currentRank.titleJa}
+                </span>
+                <div style={{ flex: '1 1 auto', minWidth: 120 }}>
+                  <div className="atos-xp-track" style={{ height: 5 }}>
                     <div
-                      key={sc.id}
-                      className={`atos-scenario-card${isCurrent ? ' is-current' : ''}`}
-                    >
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                            <span className="atos-scenario-diff" style={diffTone}>
-                              {sc.difficulty}
-                            </span>
-                            <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-muted)' }}>
-                              {sc.code}
-                            </span>
-                          </span>
-                          <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-secondary)' }}>
-                            {formatClockHHMM(sc.startTimeSec)}–{formatClockHHMM(sc.startTimeSec + sc.durationSec)}
-                          </span>
-                        </div>
+                      className="atos-xp-fill"
+                      style={{
+                        width: `${careerProgress.progressPct}%`,
+                        backgroundColor: careerProgress.currentRank.badgeColor,
+                      }}
+                    />
+                  </div>
+                </div>
+                <span className="tabular" style={{ fontSize: 10, color: '#CBD5E1', whiteSpace: 'nowrap' }}>
+                  {careerProfile.xp.toLocaleString('ja-JP')} XP · メダル {careerProfile.unlockedMedalIds.length}/{CAREER_MEDALS.length}
+                </span>
+                {onOpenCareer && (
+                  <button type="button" className="atos-btn atos-btn--xs" onClick={onOpenCareer}>
+                    キャリア詳細
+                  </button>
+                )}
+              </div>
+            )}
 
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--atos-text-primary)' }}>
-                            {sc.title}
+            <div className="atos-mode-tabs" role="tablist" aria-label="業務モード切替">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectTab === 'SCENARIOS'}
+                className={`atos-mode-tab${selectTab === 'SCENARIOS' ? ' is-active' : ''}`}
+                onClick={() => setSelectTab('SCENARIOS')}
+              >
+                実戦シナリオ ({SCENARIOS.length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectTab === 'DAILY_ENDLESS'}
+                className={`atos-mode-tab${selectTab === 'DAILY_ENDLESS' ? ' is-active' : ''}`}
+                onClick={() => setSelectTab('DAILY_ENDLESS')}
+              >
+                デイリー / エンドレス
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={selectTab === 'FREE'}
+                className={`atos-mode-tab${selectTab === 'FREE' ? ' is-active' : ''}`}
+                onClick={() => setSelectTab('FREE')}
+              >
+                フリーモード
+              </button>
+            </div>
+
+            {selectTab === 'SCENARIOS' && (
+              <div>
+                <div className="atos-section-label" style={{ marginBottom: 8 }}>
+                  承認済み障害シナリオ（全5件・階級ロックなし）
+                </div>
+                <div className="atos-scenario-grid">
+                  {SCENARIOS.map((sc) => {
+                    const isCurrent = sc.id === currentScenarioId;
+                    const bestRec = bestRecords?.[sc.id];
+                    const recRankId = SCENARIO_RECOMMENDED_RANKS[sc.id];
+                    const recRank = recRankId ? getRankById(recRankId) : null;
+                    const diffTone =
+                      sc.difficulty === '特級'
+                        ? { color: 'var(--atos-danger-soft)', borderColor: 'var(--atos-danger-border)', backgroundColor: 'var(--atos-danger-bg)' }
+                        : sc.difficulty === '上級'
+                          ? { color: 'var(--atos-warn-soft)', borderColor: 'var(--atos-warn-border)', backgroundColor: 'var(--atos-warn-bg)' }
+                          : {};
+
+                    return (
+                      <div
+                        key={sc.id}
+                        className={`atos-scenario-card${isCurrent ? ' is-current' : ''}`}
+                      >
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                              <span className="atos-scenario-diff" style={diffTone}>
+                                {sc.difficulty}
+                              </span>
+                              <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-muted)' }}>
+                                {sc.code}
+                              </span>
+                            </span>
+                            <span className="tabular" style={{ fontSize: 10, color: 'var(--atos-text-secondary)' }}>
+                              {formatClockHHMM(sc.startTimeSec)}–{formatClockHHMM(sc.startTimeSec + sc.durationSec)}
+                            </span>
                           </div>
-                        </div>
 
-                        {bestRec && (
-                          <div className="atos-record-chip tabular" title={`自己ベスト記録（信頼評価 ${bestRec.bestReliability}点）`}>
-                            <span className={`atos-record-grade ${gradeClassName(bestRec.bestGrade)}`}>
-                              {bestRec.bestGrade}
-                            </span>
-                            <span className="atos-record-score">
-                              最高 {bestRec.bestScorePoints.toLocaleString('ja-JP')}pt
-                            </span>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--atos-text-primary)' }}>
+                              {sc.title}
+                            </div>
+                            {recRank && (
+                              <span className="atos-rec-rank-tag" style={{ color: recRank.badgeColor, borderColor: `${recRank.badgeColor}66` }}>
+                                推奨:{recRank.shortLabel}
+                              </span>
+                            )}
                           </div>
-                        )}
 
-                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
-                          {sc.focusLineIds.map((lid) => (
-                            <span
-                              key={lid}
-                              className="atos-line-code"
-                              style={{
-                                backgroundColor: LINES[lid].color,
-                                color: lid === 'JB' || lid === 'JY' ? '#0B1016' : '#F8FAFC',
-                              }}
-                            >
-                              {lid}
-                            </span>
-                          ))}
+                          {bestRec && (
+                            <div className="atos-record-chip tabular" title={`自己ベスト記録（信頼評価 ${bestRec.bestReliability}点）`}>
+                              <span className={`atos-record-grade ${gradeClassName(bestRec.bestGrade)}`}>
+                                {bestRec.bestGrade}
+                              </span>
+                              <span className="atos-record-score">
+                                最高 {bestRec.bestScorePoints.toLocaleString('ja-JP')}pt
+                              </span>
+                            </div>
+                          )}
+
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                            {sc.focusLineIds.map((lid) => (
+                              <span
+                                key={lid}
+                                className="atos-line-code"
+                                style={{
+                                  backgroundColor: LINES[lid].color,
+                                  color: lid === 'JB' || lid === 'JY' ? '#0B1016' : '#F8FAFC',
+                                }}
+                              >
+                                {lid}
+                              </span>
+                            ))}
+                          </div>
+
+                          <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.45 }}>
+                            {sc.description}
+                          </div>
+
+                          <ul className="atos-scenario-obj">
+                            {sc.objectives.map((obj) => (
+                              <li key={obj}>{obj}</li>
+                            ))}
+                          </ul>
                         </div>
 
-                        <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.45 }}>
-                          {sc.description}
-                        </div>
-
-                        <ul className="atos-scenario-obj">
-                          {sc.objectives.map((obj) => (
-                            <li key={obj}>{obj}</li>
-                          ))}
-                        </ul>
+                        <button
+                          type="button"
+                          className={`atos-btn atos-btn--sm ${isCurrent ? 'atos-btn--ok' : 'atos-btn--active'}`}
+                          onClick={() => onSelectScenario(sc.id)}
+                        >
+                          {isCurrent ? 'このシナリオを最初から再開' : 'このシナリオを開始'}
+                        </button>
                       </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
+            {selectTab === 'DAILY_ENDLESS' && (
+              <div className="atos-daily-endless-grid">
+                {/* Daily Shift Card */}
+                <div className="atos-scenario-card is-daily">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span className="atos-scenario-diff is-daily">デイリー</span>
+                      <span className="tabular" style={{ fontSize: 10, color: '#94A3B8' }}>
+                        {dailyScenario?.dailyDateKey ?? '--'} · {dailyScenario?.code ?? 'DY'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 14, fontWeight: 900, color: '#F8FAFC' }}>
+                      {dailyScenario?.title ?? '今日のデイリーシフト'}
+                    </div>
+                    <div style={{ fontSize: 11, color: '#BAE6FD', fontWeight: 700 }}>
+                      {dailyScenario?.dailyModifierLabel ?? '日替わり共通条件'}（25分間）
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.45 }}>
+                      {dailyScenario?.description ?? '毎日同じ日付シードで生成されるチャレンジです。'}
+                    </div>
+                    {dailyScenario && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 3 }}>
+                        {dailyScenario.focusLineIds.map((lid) => (
+                          <span
+                            key={lid}
+                            className="atos-line-code"
+                            style={{
+                              backgroundColor: LINES[lid].color,
+                              color: lid === 'JB' || lid === 'JY' ? '#0B1016' : '#F8FAFC',
+                            }}
+                          >
+                            {lid}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {dailyTodayBest ? (
+                      <div className="atos-record-chip tabular">
+                        <span className={`atos-record-grade ${gradeClassName(dailyTodayBest.bestGrade)}`}>
+                          {dailyTodayBest.bestGrade}
+                        </span>
+                        <span className="atos-record-score">
+                          本日達成済（最高 {dailyTodayBest.bestScorePoints.toLocaleString('ja-JP')}pt）
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="atos-career-medal-chip" style={{ alignSelf: 'flex-start' }}>
+                        初回クリアボーナス +150 XP
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--active"
+                    onClick={() => onStartDailyShift?.()}
+                  >
+                    {dailyTodayBest ? '今日のデイリーを再挑戦' : '今日のデイリーを開始'}
+                  </button>
+                </div>
+
+                {/* Endless Shift Card */}
+                <div className="atos-scenario-card is-endless">
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                      <span className="atos-scenario-diff is-endless">エンドレス</span>
+                      <span className="tabular" style={{ fontSize: 10, color: '#FDE68A' }}>
+                        自己最長 {formatMmSs(careerProfile?.endlessBestSec ?? 0)} / Lv.{careerProfile?.endlessBestThreatLevel ?? 1}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 14, fontWeight: 900, color: '#F8FAFC' }}>
+                      耐久運行管理（エンドレスシフト）
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)', lineHeight: 1.45 }}>
+                      7分ごとに負荷レベルが Lv.1→Lv.5 へ上昇し、突発障害の頻度と重度が増します。「勤務交代」でいつでも評価確定・XP獲得可能です（信頼度0で失敗）。
+                    </div>
+
+                    <div className="atos-form-grid">
+                      <label className="atos-form-field">
+                        <span>時間帯</span>
+                        <select
+                          className="atos-select"
+                          value={endlessPeriod}
+                          onChange={(e) => setEndlessPeriod(e.target.value as TimePeriod)}
+                        >
+                          {PERIOD_OPTIONS.map((p) => (
+                            <option key={p.value} value={p.value}>{p.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="atos-form-field">
+                        <span>天候</span>
+                        <select
+                          className="atos-select"
+                          value={endlessWeather}
+                          onChange={(e) => {
+                            const val = e.target.value as WeatherCondition;
+                            setEndlessWeather(val);
+                            const found = WEATHER_OPTIONS.find((w) => w.value === val);
+                            if (found) setEndlessWind(found.defaultWind);
+                          }}
+                        >
+                          {WEATHER_OPTIONS.map((w) => (
+                            <option key={w.value} value={w.value}>{w.label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="atos-form-field">
+                        <span>ランダム障害 頻度</span>
+                        <select
+                          className="atos-select"
+                          value={endlessRandomFreq}
+                          onChange={(e) => setEndlessRandomFreq(e.target.value as RandomIncidentFrequency)}
+                        >
+                          {RANDOM_FREQUENCY_ORDER.filter((id) => id !== 'OFF').map((fid) => (
+                            <option key={fid} value={fid}>{RANDOM_FREQUENCY_META[fid].label}</option>
+                          ))}
+                        </select>
+                      </label>
+                      <label className="atos-form-field">
+                        <span>影響度合い</span>
+                        <select
+                          className="atos-select"
+                          value={endlessRandomImpact}
+                          onChange={(e) => setEndlessRandomImpact(e.target.value as RandomIncidentImpact)}
+                        >
+                          {RANDOM_IMPACT_ORDER.map((iid) => (
+                            <option key={iid} value={iid}>{RANDOM_IMPACT_META[iid].label}</option>
+                          ))}
+                        </select>
+                      </label>
+                    </div>
+                    <label className="atos-form-field">
+                      <span>ランダム障害 対象路線</span>
+                      <select
+                        className="atos-select"
+                        value={endlessRandomLine}
+                        onChange={(e) => setEndlessRandomLine(e.target.value as 'ALL' | LineId)}
+                      >
+                        <option value="ALL">全11路線</option>
+                        {LINE_ORDER.map((lid) => (
+                          <option key={lid} value={lid}>{lid} {LINES[lid].nameJa}</option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--warn"
+                    onClick={() =>
+                      onStartEndlessMode?.({
+                        period: endlessPeriod,
+                        weather: endlessWeather,
+                        windSpeedMs: endlessWind,
+                        lightingOverride: 'AUTO',
+                        randomIncidents: {
+                          frequency: endlessRandomFreq,
+                          impact: endlessRandomImpact,
+                          lineScope: endlessRandomLine,
+                        },
+                      })
+                    }
+                  >
+                    エンドレスを開始
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {selectTab === 'FREE' && (
+              <div className="atos-console-section">
+                <div className="atos-section-label">フリーモード（時間制限なし・障害手動＆ランダム発生対応）</div>
+                <div className="atos-free-grid">
+                  {FREE_MODE_PRESETS.map((preset) => (
+                    <div
+                      key={preset.id}
+                      style={{
+                        display: 'flex',
+                        flexDirection: 'column',
+                        justifyContent: 'space-between',
+                        gap: 6,
+                        padding: 9,
+                        backgroundColor: 'var(--atos-bg-deep)',
+                        border: '1px solid var(--atos-border)',
+                        borderRadius: 4,
+                      }}
+                    >
+                      <div>
+                        <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 3 }}>
+                          {preset.label}
+                        </div>
+                        <div style={{ fontSize: 10, color: 'var(--atos-text-secondary)', lineHeight: 1.4 }}>
+                          {preset.description}
+                        </div>
+                      </div>
                       <button
                         type="button"
-                        className={`atos-btn atos-btn--sm ${isCurrent ? 'atos-btn--ok' : 'atos-btn--active'}`}
-                        onClick={() => onSelectScenario(sc.id)}
+                        className="atos-btn atos-btn--xs"
+                        onClick={() =>
+                          onStartFreeMode({
+                            ...preset.config,
+                            ...(freeRandomFreq !== 'OFF'
+                              ? {
+                                  randomIncidents: {
+                                    frequency: freeRandomFreq,
+                                    impact: freeRandomImpact,
+                                    lineScope: freeRandomLine,
+                                  },
+                                }
+                              : {}),
+                          })
+                        }
                       >
-                        {isCurrent ? 'このシナリオを最初から再開' : 'このシナリオを開始'}
+                        プリセット起動
                       </button>
                     </div>
-                  );
-                })}
-              </div>
-            </div>
+                  ))}
+                </div>
 
-            <div className="atos-console-section">
-              <div className="atos-section-label">フリーモード（時間制限なし・障害手動投入対応）</div>
-              <div className="atos-free-grid">
-                {FREE_MODE_PRESETS.map((preset) => (
-                  <div
-                    key={preset.id}
-                    style={{
-                      display: 'flex',
-                      flexDirection: 'column',
-                      justifyContent: 'space-between',
-                      gap: 6,
-                      padding: 9,
-                      backgroundColor: 'var(--atos-bg-deep)',
-                      border: '1px solid var(--atos-border)',
-                      borderRadius: 4,
-                    }}
-                  >
-                    <div>
-                      <div style={{ fontSize: 11.5, fontWeight: 700, marginBottom: 3 }}>
-                        {preset.label}
-                      </div>
-                      <div style={{ fontSize: 10, color: 'var(--atos-text-secondary)', lineHeight: 1.4 }}>
-                        {preset.description}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="atos-btn atos-btn--xs"
-                      onClick={() => onStartFreeMode(preset.config)}
-                    >
-                      プリセット起動
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div
-                style={{
-                  marginTop: 6,
-                  paddingTop: 10,
-                  borderTop: '1px solid var(--atos-border-subtle)',
-                  display: 'flex',
-                  flexWrap: 'wrap',
-                  alignItems: 'flex-end',
-                  gap: 8,
-                }}
-              >
-                <label className="atos-form-field">
-                  <span>時間帯</span>
-                  <select
-                    className="atos-select"
-                    value={freePeriod}
-                    onChange={(e) => setFreePeriod(e.target.value as TimePeriod)}
-                  >
-                    {PERIOD_OPTIONS.map((p) => (
-                      <option key={p.value} value={p.value}>
-                        {p.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="atos-form-field">
-                  <span>天候</span>
-                  <select
-                    className="atos-select"
-                    value={freeWeather}
-                    onChange={(e) => {
-                      const val = e.target.value as WeatherCondition;
-                      setFreeWeather(val);
-                      const found = WEATHER_OPTIONS.find((w) => w.value === val);
-                      if (found) setFreeWind(found.defaultWind);
-                    }}
-                  >
-                    {WEATHER_OPTIONS.map((w) => (
-                      <option key={w.value} value={w.value}>
-                        {w.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <label className="atos-form-field" style={{ minWidth: 130 }}>
-                  <span>風速: <strong className="tabular">{freeWind} m/s</strong></span>
-                  <input
-                    type="range"
-                    className="atos-sound-slider"
-                    min={0}
-                    max={35}
-                    value={freeWind}
-                    onChange={(e) => setFreeWind(Number(e.target.value))}
-                  />
-                </label>
-
-                <label className="atos-form-field">
-                  <span>照明</span>
-                  <select
-                    className="atos-select"
-                    value={freeLighting}
-                    onChange={(e) => setFreeLighting(e.target.value as LightingOverride)}
-                  >
-                    {LIGHTING_OPTIONS.map((l) => (
-                      <option key={l.value} value={l.value}>
-                        {l.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                <button
-                  type="button"
-                  className="atos-btn atos-btn--sm atos-btn--ok"
-                  onClick={() =>
-                    onStartFreeMode({
-                      period: freePeriod,
-                      weather: freeWeather,
-                      windSpeedMs: freeWind,
-                      lightingOverride: freeLighting,
-                    })
-                  }
+                <div
+                  style={{
+                    marginTop: 6,
+                    paddingTop: 10,
+                    borderTop: '1px solid var(--atos-border-subtle)',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    alignItems: 'flex-end',
+                    gap: 8,
+                  }}
                 >
-                  カスタム起動
-                </button>
+                  <label className="atos-form-field">
+                    <span>時間帯</span>
+                    <select
+                      className="atos-select"
+                      value={freePeriod}
+                      onChange={(e) => setFreePeriod(e.target.value as TimePeriod)}
+                    >
+                      {PERIOD_OPTIONS.map((p) => (
+                        <option key={p.value} value={p.value}>{p.label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="atos-form-field">
+                    <span>天候</span>
+                    <select
+                      className="atos-select"
+                      value={freeWeather}
+                      onChange={(e) => {
+                        const val = e.target.value as WeatherCondition;
+                        setFreeWeather(val);
+                        const found = WEATHER_OPTIONS.find((w) => w.value === val);
+                        if (found) setFreeWind(found.defaultWind);
+                      }}
+                    >
+                      {WEATHER_OPTIONS.map((w) => (
+                        <option key={w.value} value={w.value}>{w.label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="atos-form-field" style={{ minWidth: 120 }}>
+                    <span>風速: <strong className="tabular">{freeWind} m/s</strong></span>
+                    <input
+                      type="range"
+                      className="atos-sound-slider"
+                      min={0}
+                      max={35}
+                      value={freeWind}
+                      onChange={(e) => setFreeWind(Number(e.target.value))}
+                    />
+                  </label>
+
+                  <label className="atos-form-field">
+                    <span>照明</span>
+                    <select
+                      className="atos-select"
+                      value={freeLighting}
+                      onChange={(e) => setFreeLighting(e.target.value as LightingOverride)}
+                    >
+                      {LIGHTING_OPTIONS.map((l) => (
+                        <option key={l.value} value={l.value}>{l.label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="atos-form-field">
+                    <span>ランダム頻度</span>
+                    <select
+                      className="atos-select"
+                      value={freeRandomFreq}
+                      onChange={(e) => setFreeRandomFreq(e.target.value as RandomIncidentFrequency)}
+                    >
+                      {RANDOM_FREQUENCY_ORDER.map((fid) => (
+                        <option key={fid} value={fid}>{RANDOM_FREQUENCY_META[fid].label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="atos-form-field">
+                    <span>影響度合い</span>
+                    <select
+                      className="atos-select"
+                      value={freeRandomImpact}
+                      onChange={(e) => setFreeRandomImpact(e.target.value as RandomIncidentImpact)}
+                    >
+                      {RANDOM_IMPACT_ORDER.map((iid) => (
+                        <option key={iid} value={iid}>{RANDOM_IMPACT_META[iid].label}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label className="atos-form-field">
+                    <span>対象路線</span>
+                    <select
+                      className="atos-select"
+                      value={freeRandomLine}
+                      onChange={(e) => setFreeRandomLine(e.target.value as 'ALL' | LineId)}
+                    >
+                      <option value="ALL">全11路線</option>
+                      {LINE_ORDER.map((lid) => (
+                        <option key={lid} value={lid}>{lid} {LINES[lid].nameJa}</option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--sm atos-btn--ok"
+                    onClick={() =>
+                      onStartFreeMode({
+                        period: freePeriod,
+                        weather: freeWeather,
+                        windSpeedMs: freeWind,
+                        lightingOverride: freeLighting,
+                        randomIncidents: {
+                          frequency: freeRandomFreq,
+                          impact: freeRandomImpact,
+                          lineScope: freeRandomLine,
+                        },
+                      })
+                    }
+                  >
+                    カスタム起動
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 
         {/* MANUAL INCIDENT & WEATHER INJECTOR */}
         {mode === 'MANUAL_INCIDENT' && (
           <div className="atos-modal-body">
+            {/* 1. 自動ランダム障害ジェネレータ */}
+            <div className="atos-console-section atos-random-panel">
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                <div className="atos-section-label" style={{ margin: 0 }}>
+                  1. 自動ランダム障害ジェネレータ（頻度・影響度合い切替）
+                </div>
+                <span className={`atos-random-status-badge${activeRandomCfg.frequency !== 'OFF' ? ' is-on' : ''}`}>
+                  {activeRandomCfg.frequency === 'OFF'
+                    ? '自動発生: 停止中'
+                    : `稼働中: ${RANDOM_FREQUENCY_META[activeRandomCfg.frequency].shortLabel} / ${RANDOM_IMPACT_META[activeRandomCfg.impact].shortLabel}`}
+                </span>
+              </div>
+
+              <div className="atos-random-row">
+                <span className="atos-random-label">発生頻度</span>
+                <div className="atos-seg-group" role="group" aria-label="ランダム障害発生頻度">
+                  {RANDOM_FREQUENCY_ORDER.map((fid) => (
+                    <button
+                      key={fid}
+                      type="button"
+                      className={`atos-seg-btn ${activeRandomCfg.frequency === fid ? (fid === 'CHAOS' ? 'is-danger-active' : 'is-active') : ''}`}
+                      onClick={() =>
+                        onUpdateRandomIncidents?.({
+                          ...activeRandomCfg,
+                          frequency: fid,
+                        })
+                      }
+                      title={RANDOM_FREQUENCY_META[fid].description}
+                    >
+                      {RANDOM_FREQUENCY_META[fid].shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="atos-random-row">
+                <span className="atos-random-label">影響度合い</span>
+                <div className="atos-seg-group" role="group" aria-label="ランダム障害影響度合い">
+                  {RANDOM_IMPACT_ORDER.map((iid) => (
+                    <button
+                      key={iid}
+                      type="button"
+                      className={`atos-seg-btn ${activeRandomCfg.impact === iid ? (iid === 'SEVERE' ? 'is-danger-active' : 'is-active') : ''}`}
+                      onClick={() =>
+                        onUpdateRandomIncidents?.({
+                          ...activeRandomCfg,
+                          impact: iid,
+                        })
+                      }
+                      title={RANDOM_IMPACT_META[iid].description}
+                    >
+                      {RANDOM_IMPACT_META[iid].shortLabel}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="atos-random-row" style={{ justifyContent: 'space-between', flexWrap: 'wrap' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="atos-random-label">対象路線</span>
+                  <select
+                    className="atos-select"
+                    value={activeRandomCfg.lineScope}
+                    aria-label="ランダム障害対象路線"
+                    onChange={(e) =>
+                      onUpdateRandomIncidents?.({
+                        ...activeRandomCfg,
+                        lineScope: e.target.value as 'ALL' | LineId,
+                      })
+                    }
+                  >
+                    <option value="ALL">全11路線（空き路線優先）</option>
+                    {LINE_ORDER.map((lid) => (
+                      <option key={lid} value={lid}>
+                        {lid} {LINES[lid].nameJa}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--sm atos-btn--warn"
+                  onClick={() => onTriggerRandomIncidentNow?.()}
+                >
+                  今すぐランダム障害を1件発生
+                </button>
+              </div>
+
+              <div className="atos-random-foot">
+                <span>
+                  {RANDOM_FREQUENCY_META[activeRandomCfg.frequency].description}
+                  {' '}
+                  {RANDOM_IMPACT_META[activeRandomCfg.impact].description}
+                </span>
+                <span className="tabular" style={{ flexShrink: 0, color: '#BAE6FD', fontWeight: 700 }}>
+                  {activeRandomCfg.frequency !== 'OFF' && randomIncidents?.nextInSec !== null && randomIncidents?.nextInSec !== undefined
+                    ? `次回約 ${formatMmSs(randomIncidents.nextInSec)} / 累計 ${randomIncidents.triggeredCount}件`
+                    : `累計 ${randomIncidents?.triggeredCount ?? 0}件`}
+                </span>
+              </div>
+            </div>
+
             <div className="atos-console-section">
-              <div className="atos-section-label">1. 輸送障害種別（全8種テンプレート）</div>
+              <div className="atos-section-label">2. 手動ピンポイント投入（全8種テンプレート）</div>
               <div className="atos-inc-type-grid">
                 {MANUAL_INCIDENT_TEMPLATES.map((tpl) => (
                   <button
@@ -777,7 +1261,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
             </div>
 
             <div className="atos-console-section">
-              <div className="atos-section-label">2. 気象・強風規制コントロール</div>
+              <div className="atos-section-label">3. 気象・強風規制コントロール</div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 {WEATHER_OPTIONS.map((w) => (
                   <button
@@ -978,7 +1462,55 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   </span>
                 </div>
               )}
+              {(scenarioResult.shiftKind === 'ENDLESS' || (scenarioResult.elapsedSec ?? 0) > 0) && (
+                <div className="atos-result-kpi" style={{ gridColumn: '1 / -1', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: '5px 10px' }}>
+                  <span>
+                    {scenarioResult.shiftKind === 'ENDLESS'
+                      ? `エンドレス継続時間 / 最大負荷`
+                      : `勤務経過時間 / ランダム発生`}
+                  </span>
+                  <span className="tabular" style={{ fontSize: 12, color: 'var(--atos-info-soft)' }}>
+                    {formatMmSs(scenarioResult.elapsedSec ?? 0)}
+                    {scenarioResult.shiftKind === 'ENDLESS'
+                      ? ` · Lv.${scenarioResult.endlessThreatLevel ?? 1}`
+                      : ` · ランダム ${scenarioResult.randomIncidentsTriggered ?? 0}件`}
+                  </span>
+                </div>
+              )}
             </div>
+
+            {lastCareerOutcome && (
+              <div className={`atos-career-outcome${lastCareerOutcome.promoted ? ' is-promoted' : ''}`}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div style={{ fontWeight: 800, fontSize: 12, color: lastCareerOutcome.promoted ? '#FDE68A' : '#E2E8F0' }}>
+                    {lastCareerOutcome.promoted
+                      ? `🎉 階級昇格！ ${lastCareerOutcome.previousRank.titleJa} → ${lastCareerOutcome.newRank.titleJa}`
+                      : `キャリア査定：+${lastCareerOutcome.xpEarned.toLocaleString('ja-JP')} XP（${lastCareerOutcome.newRank.titleJa}）`}
+                  </div>
+                  {onOpenCareer && (
+                    <button type="button" className="atos-btn atos-btn--xs" onClick={onOpenCareer}>
+                      キャリア詳細
+                    </button>
+                  )}
+                </div>
+                <div className="atos-career-xp-tags">
+                  {lastCareerOutcome.xpBreakdown.map((item, idx) => (
+                    <span key={idx} className="atos-career-xp-tag tabular">
+                      {item.label} +{item.xp}
+                    </span>
+                  ))}
+                </div>
+                {lastCareerOutcome.newlyUnlockedMedals.length > 0 && (
+                  <div className="atos-career-xp-tags">
+                    {lastCareerOutcome.newlyUnlockedMedals.map((m) => (
+                      <span key={m.id} className="atos-career-medal-chip">
+                        ★ 新メダル獲得: {m.titleJa}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {scenarioResult.causalReport && (
               <CausalTimelineReportSection report={scenarioResult.causalReport} />
@@ -989,7 +1521,11 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                 type="button"
                 className="atos-btn"
                 onClick={() => {
-                  if (currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)) {
+                  if (scenarioResult.shiftKind === 'DAILY' && onStartDailyShift) {
+                    onStartDailyShift();
+                  } else if (scenarioResult.shiftKind === 'ENDLESS' && onRestartEndless) {
+                    onRestartEndless();
+                  } else if (currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)) {
                     onSelectScenario(scenarioResult.scenarioId);
                   } else if (onRestartFreeMode) {
                     onRestartFreeMode();
@@ -998,11 +1534,15 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   }
                 }}
               >
-                {currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)
-                  ? '再挑戦'
-                  : 'フリーモード再起動'}
+                {scenarioResult.shiftKind === 'DAILY'
+                  ? '今日のデイリー再挑戦'
+                  : scenarioResult.shiftKind === 'ENDLESS'
+                    ? 'エンドレス再挑戦'
+                    : currentScenarioId && SCENARIOS.some((s) => s.id === scenarioResult.scenarioId)
+                      ? '再挑戦'
+                      : 'フリーモード再起動'}
               </button>
-              {currentScenarioId && nextScenario && (
+              {scenarioResult.shiftKind === 'SCENARIO' && currentScenarioId && nextScenario && (
                 <button
                   type="button"
                   className="atos-btn atos-btn--active"
@@ -1052,6 +1592,192 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
               </div>
             )}
             <CausalTimelineReportSection report={liveShiftReport} />
+          </div>
+        )}
+
+        {/* CAREER PROFILE & COMMENDATION MEDALS */}
+        {mode === 'CAREER' && careerProfile && careerProgress && (
+          <div className="atos-modal-body">
+            <div className="atos-career-hero">
+              <div
+                className="atos-career-emblem"
+                style={{
+                  borderColor: careerProgress.currentRank.badgeColor,
+                  color: careerProgress.currentRank.badgeColor,
+                }}
+              >
+                {careerProgress.currentRank.shortLabel}
+              </div>
+              <div style={{ flex: '1 1 auto', minWidth: 0, display: 'flex', flexDirection: 'column', gap: 5 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                  <div>
+                    <div style={{ fontSize: 15, fontWeight: 900, color: '#F8FAFC' }}>
+                      {careerProgress.currentRank.titleJa}
+                    </div>
+                    <div style={{ fontSize: 10.5, color: 'var(--atos-text-secondary)' }}>
+                      {careerProgress.currentRank.description}
+                    </div>
+                  </div>
+                  <div className="tabular" style={{ textAlign: 'right' }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 800, color: '#38BDF8' }}>
+                      {careerProfile.xp.toLocaleString('ja-JP')} XP
+                    </div>
+                    <div style={{ fontSize: 10, color: 'var(--atos-text-muted)' }}>
+                      {careerProgress.nextRank
+                        ? `次の階級「${careerProgress.nextRank.titleJa}」まであと ${careerProgress.xpToNext.toLocaleString('ja-JP')} XP`
+                        : '最高階級に到達済み'}
+                    </div>
+                  </div>
+                </div>
+                <div className="atos-xp-track" aria-label="キャリア昇格進捗">
+                  <div
+                    className="atos-xp-fill"
+                    style={{
+                      width: `${careerProgress.progressPct}%`,
+                      backgroundColor: careerProgress.currentRank.badgeColor,
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="atos-rank-ladder">
+              {CAREER_RANKS.map((r) => {
+                const reached = careerProfile.xp >= r.minXp;
+                const isCurrent = r.id === careerProgress.currentRank.id;
+                return (
+                  <div
+                    key={r.id}
+                    className={`atos-rank-step${reached ? ' is-reached' : ''}${isCurrent ? ' is-current' : ''}`}
+                    style={isCurrent ? { borderColor: r.badgeColor } : undefined}
+                  >
+                    <span className="atos-rank-step-label" style={reached ? { color: r.badgeColor } : undefined}>
+                      {r.shortLabel}
+                    </span>
+                    <span className="atos-rank-step-xp tabular">{r.minXp.toLocaleString('ja-JP')}</span>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="atos-result-kpis">
+              <div className="atos-result-kpi">
+                <span>総勤務 / 完走</span>
+                <span>{careerProfile.totalShifts} / {careerProfile.totalCompleted}</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>累計スコア</span>
+                <span style={{ color: 'var(--atos-info-soft)' }}>
+                  {careerProfile.totalScorePoints.toLocaleString('ja-JP')}
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>累計解消障害</span>
+                <span>{careerProfile.totalIncidentsResolved}件</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>現場効果検証達成</span>
+                <span style={{ color: 'var(--atos-ok-soft)' }}>
+                  {careerProfile.totalSettlementsAchieved}回
+                </span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>エンドレス最長</span>
+                <span>{formatMmSs(careerProfile.endlessBestSec)}</span>
+              </div>
+              <div className="atos-result-kpi">
+                <span>獲得表彰メダル</span>
+                <span style={{ color: 'var(--atos-warn-soft)' }}>
+                  {careerProfile.unlockedMedalIds.length} / {CAREER_MEDALS.length}
+                </span>
+              </div>
+            </div>
+
+            <div className="atos-console-section">
+              <div className="atos-section-label">表彰メダル（全{CAREER_MEDALS.length}種）</div>
+              <div className="atos-medal-grid">
+                {CAREER_MEDALS.map((m) => {
+                  const unlocked = careerProfile.unlockedMedalIds.includes(m.id);
+                  return (
+                    <div
+                      key={m.id}
+                      className={`atos-medal-card tone-${m.tone}${unlocked ? ' is-unlocked' : ''}`}
+                    >
+                      <div className="atos-medal-title">
+                        <span>{unlocked ? '★' : '☆'}</span>
+                        <span>{m.titleJa}</span>
+                      </div>
+                      <div className="atos-medal-desc">{m.description}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="atos-console-section">
+              <div className="atos-section-label">直近の勤務履歴（最新{careerProfile.recentHistory.length}件）</div>
+              {careerProfile.recentHistory.length === 0 ? (
+                <div style={{ fontSize: 10.5, color: 'var(--atos-text-muted)', padding: '6px 0' }}>
+                  まだ勤務履歴がありません。シナリオ・デイリー・エンドレスのいずれかを完了すると記録されます。
+                </div>
+              ) : (
+                <div className="atos-report-event-list">
+                  {careerProfile.recentHistory.map((h) => (
+                    <div key={h.id} className={`atos-report-event-item${h.failed ? ' tone-BAD' : ' tone-GOOD'}`}>
+                      <span className="atos-report-event-time tabular">
+                        {h.playedAtIso.slice(5, 16).replace('T', ' ')}
+                      </span>
+                      <span className={`atos-record-grade ${h.failed ? 'grade-FAIL' : gradeClassName(h.grade)}`}>
+                        {h.failed ? '!' : h.grade}
+                      </span>
+                      <span className="atos-report-event-body">
+                        <strong>{h.title}</strong>
+                        <span>
+                          {h.shiftKind} · {h.scorePoints.toLocaleString('ja-JP')}pt
+                          {h.shiftKind === 'ENDLESS' ? ` · ${formatMmSs(h.elapsedSec)} (Lv.${h.threatLevel ?? 1})` : ''}
+                          {h.randomFrequency ? ` · ランダム:${RANDOM_FREQUENCY_META[h.randomFrequency].shortLabel}` : ''}
+                        </span>
+                      </span>
+                      <span className="atos-report-event-tag tabular">+{h.xpEarned} XP</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {onResetCareer && (
+              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                {confirmResetCareer ? (
+                  <>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--xs atos-btn--ghost"
+                      onClick={() => setConfirmResetCareer(false)}
+                    >
+                      キャンセル
+                    </button>
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--xs atos-btn--danger"
+                      onClick={() => {
+                        onResetCareer();
+                        setConfirmResetCareer(false);
+                      }}
+                    >
+                      本当に初期化する
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--xs atos-btn--ghost"
+                    onClick={() => setConfirmResetCareer(true)}
+                  >
+                    キャリアデータを初期化
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

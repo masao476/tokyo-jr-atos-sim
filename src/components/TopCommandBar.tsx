@@ -8,15 +8,19 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { SoundCategory, SoundSettings } from '../audio/soundEngine';
 import type {
+  EndlessStatus,
   IncidentState,
   KpiSnapshot,
   LightingOverride,
+  RandomIncidentStatus,
   SafetyGuardLevel,
   ScenarioDef,
+  ShiftKind,
   TimeOfDayPhase,
   WeatherCondition,
   WeatherState,
 } from '../sim/types';
+import { RANDOM_FREQUENCY_META } from '../sim/randomIncidents';
 
 export const SPEED_STEPS = [0.5, 1, 2, 5, 10, 20] as const;
 
@@ -28,7 +32,10 @@ export interface VoiceSettingsView {
 }
 
 export interface TopCommandBarProps {
-  mode: 'SCENARIO' | 'FREE';
+  mode: 'SCENARIO' | 'FREE' | 'ENDLESS';
+  shiftKind?: ShiftKind;
+  endless?: EndlessStatus | null;
+  randomIncidents?: RandomIncidentStatus;
   scenario: ScenarioDef | null;
   timestampStr: string;
   paused: boolean;
@@ -85,6 +92,9 @@ const LIGHTING_OPTIONS: Array<{ value: LightingOverride; label: string }> = [
 
 export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   mode,
+  shiftKind,
+  endless,
+  randomIncidents,
   scenario,
   timestampStr,
   paused,
@@ -181,12 +191,40 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
         ? 'is-warn'
         : '';
 
-  const scenarioBadgeText = scenario
-    ? `${scenario.code} ${scenario.title}`
-    : '全11路線 フリー運行';
-  const scenarioBadgeTooltip = scenario
-    ? `${scenario.code} ${scenario.title} — ${scenario.subtitle}`
-    : 'クリックしてシナリオ・フリーモードを切替';
+  const endlessElapsed = endless?.elapsedSec ?? 0;
+  const endlessClock = `${String(Math.floor(endlessElapsed / 60)).padStart(2, '0')}:${String(endlessElapsed % 60).padStart(2, '0')}`;
+  const randomFreq = randomIncidents?.config.frequency ?? 'OFF';
+
+  const scenarioBadgeText =
+    mode === 'ENDLESS'
+      ? `Lv.${endless?.threatLevel ?? 1} · ${endlessClock}`
+      : scenario
+        ? `${scenario.code} ${scenario.title}`
+        : randomFreq !== 'OFF'
+          ? `全11路線 (ランダム:${RANDOM_FREQUENCY_META[randomFreq].shortLabel})`
+          : '全11路線 フリー運行';
+  const scenarioBadgeTooltip =
+    mode === 'ENDLESS'
+      ? 'エンドレスシフト（耐久運行管理） — クリックしてモード切替'
+      : scenario
+        ? `${scenario.code} ${scenario.title} — ${scenario.subtitle}`
+        : 'クリックしてシナリオ・デイリー・エンドレス・フリーモードを切替';
+  const diffLabel =
+    mode === 'ENDLESS'
+      ? 'エンドレス'
+      : shiftKind === 'DAILY' || scenario?.isDaily
+        ? 'デイリー'
+        : mode === 'SCENARIO'
+          ? scenario?.difficulty ?? '業務'
+          : 'フリー';
+  const diffChipClass =
+    mode === 'ENDLESS'
+      ? 'is-endless'
+      : shiftKind === 'DAILY' || scenario?.isDaily
+        ? 'is-daily'
+        : mode === 'FREE'
+          ? 'is-free'
+          : '';
 
   return (
     <div className="atos-topbar-wrap">
@@ -204,8 +242,8 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
             onClick={onOpenScenarioModal}
             title={scenarioBadgeTooltip}
           >
-            <span className={`atos-scenario-diff ${mode === 'FREE' ? 'is-free' : ''}`}>
-              {mode === 'SCENARIO' ? scenario?.difficulty ?? '業務' : 'フリー'}
+            <span className={`atos-scenario-diff ${diffChipClass}`}>
+              {diffLabel}
             </span>
             <span className="atos-scenario-title-clip">{scenarioBadgeText}</span>
           </button>

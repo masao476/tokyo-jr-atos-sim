@@ -606,18 +606,34 @@ export class IncidentManager {
         break;
     }
 
+    if (input.severityOverride) {
+      severity = input.severityOverride;
+    }
+    if (input.suspendsTrackOverride !== undefined) {
+      suspendsTrack = input.suspendsTrackOverride;
+      if (suspendsTrack) {
+        tsrSpeedKmh = null;
+      }
+    }
+
     const incident = this.spawnIncident(
       {
         type: input.type,
         severity,
-        title: `${lineName} ${sectionLabel} ${INCIDENT_TYPE_LABEL[input.type]}`,
-        description: template?.description ?? `${sectionLabel}で${INCIDENT_TYPE_LABEL[input.type]}が発生。`,
+        title: input.titleOverride ?? `${lineName} ${sectionLabel} ${INCIDENT_TYPE_LABEL[input.type]}`,
+        description:
+          input.descriptionOverride ??
+          template?.description ??
+          `${sectionLabel}で${INCIDENT_TYPE_LABEL[input.type]}が発生。`,
         lineId: input.lineId,
         stationId: input.stationId,
         toStationId: input.toStationId ?? null,
         durationSec,
         tsrSpeedKmh,
         suspendsTrack,
+        ...(input.activatesProtectionRadioOverride !== undefined
+          ? { activatesProtectionRadio: input.activatesProtectionRadioOverride }
+          : {}),
       },
       network,
       trainsById,
@@ -665,6 +681,7 @@ export class IncidentManager {
       durationSec: number;
       tsrSpeedKmh: number | null;
       suspendsTrack: boolean;
+      activatesProtectionRadio?: boolean;
     },
     network: TrackNetwork,
     trainsById: Record<string, TrainState>,
@@ -684,10 +701,12 @@ export class IncidentManager {
     );
 
     const activatesProtectionRadio =
-      spec.type === 'TRESPASS' ||
-      spec.type === 'HUMAN_ACCIDENT' ||
-      spec.type === 'OVERHEAD_WIRE' ||
-      spec.type === 'VEHICLE_FAULT';
+      spec.activatesProtectionRadio !== undefined
+        ? spec.activatesProtectionRadio
+        : spec.type === 'TRESPASS' ||
+          spec.type === 'HUMAN_ACCIDENT' ||
+          spec.type === 'OVERHEAD_WIRE' ||
+          spec.type === 'VEHICLE_FAULT';
 
     const matchedTrain = this.findAffectedTrain(
       spec.type,
@@ -698,7 +717,10 @@ export class IncidentManager {
       spec.direction,
     );
 
-    const needsClearance = requiresClearance(spec.type);
+    const needsClearance =
+      spec.activatesProtectionRadio === false && !spec.suspendsTrack
+        ? false
+        : requiresClearance(spec.type);
 
     const incident: IncidentState = {
       id,

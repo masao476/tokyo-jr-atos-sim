@@ -973,6 +973,12 @@ export interface ScenarioDef {
   careerStage?: number;
   /** シナリオ内スクリプト指令要請ミッション（Upgrade v2） */
   scriptedMissions?: ScriptedMissionDef[];
+  /** デイリーシフト識別子（Phase 3） */
+  isDaily?: boolean;
+  dailyDateKey?: string;
+  dailyModifierLabel?: string;
+  /** 推奨キャリア階級（表示のみ・ロックしない・Phase 3） */
+  recommendedRankId?: CareerRankId;
 }
 
 /** シナリオ終了時リザルト */
@@ -998,6 +1004,13 @@ export interface ScenarioResult {
   fatalViolation?: FatalSafetyViolation | null;
   /** シフト因果タイムライン・振り返りレポート（Phase 2） */
   causalReport?: ShiftCausalReport;
+  /** シフト種別・ランダム障害・エンドレス統計（Phase 3） */
+  shiftKind?: ShiftKind;
+  elapsedSec?: number;
+  endlessThreatLevel?: number;
+  dailyDateKey?: string;
+  randomFrequencyUsed?: RandomIncidentFrequency;
+  randomIncidentsTriggered?: number;
 }
 
 /** 運行推移タイムラインサンプル（Phase 2） */
@@ -1186,7 +1199,8 @@ export interface DepotSnapshotEntry {
 
 /** React UI層向け低頻度スナップショット */
 export interface SimulationSnapshot {
-  mode: 'SCENARIO' | 'FREE';
+  mode: 'SCENARIO' | 'FREE' | 'ENDLESS';
+  shiftKind?: ShiftKind;
   scenario: ScenarioDef | null;
   scenarioCompleted: boolean;
   scenarioResult: ScenarioResult | null;
@@ -1219,6 +1233,127 @@ export interface SimulationSnapshot {
   gameOver: boolean;
   /** 一発アウト重大保安事故の原因情報（Upgrade v4） */
   fatalViolation?: FatalSafetyViolation | null;
+  /** ランダム障害ジェネレータ状態（Phase 3） */
+  randomIncidents?: RandomIncidentStatus;
+  /** エンドレスシフト進行状況（Phase 3） */
+  endless?: EndlessStatus | null;
+}
+
+/** シフト種別（Phase 3） */
+export type ShiftKind = 'SCENARIO' | 'DAILY' | 'ENDLESS' | 'FREE';
+
+/** ランダム障害発生頻度（Phase 3） */
+export type RandomIncidentFrequency = 'OFF' | 'LOW' | 'MEDIUM' | 'HIGH' | 'CHAOS';
+
+/** ランダム障害影響度合い（Phase 3） */
+export type RandomIncidentImpact = 'MINOR' | 'MODERATE' | 'SEVERE' | 'MIXED';
+
+/** ランダム障害設定（Phase 3） */
+export interface RandomIncidentConfig {
+  frequency: RandomIncidentFrequency;
+  impact: RandomIncidentImpact;
+  lineScope: 'ALL' | LineId;
+  seed?: number;
+}
+
+/** ランダム障害ランタイム状態（Phase 3） */
+export interface RandomIncidentStatus {
+  config: RandomIncidentConfig;
+  nextInSec: number | null;
+  triggeredCount: number;
+  lastTriggeredTitle: string | null;
+}
+
+/** エンドレスシフト起動設定（Phase 3） */
+export interface EndlessConfig {
+  period: TimePeriod;
+  weather: WeatherCondition;
+  windSpeedMs: number;
+  lightingOverride: LightingOverride;
+  randomIncidents: RandomIncidentConfig;
+}
+
+/** エンドレスシフト進行状態（Phase 3） */
+export interface EndlessStatus {
+  active: boolean;
+  elapsedSec: number;
+  threatLevel: number;
+  incidentsResolved: number;
+}
+
+/** キャリア階級ID（Phase 3） */
+export type CareerRankId =
+  | 'TRAINEE'
+  | 'ASSISTANT'
+  | 'DISPATCHER'
+  | 'SENIOR'
+  | 'CHIEF'
+  | 'DIRECTOR';
+
+/** キャリア階級定義（Phase 3） */
+export interface CareerRankDef {
+  id: CareerRankId;
+  titleJa: string;
+  shortLabel: string;
+  minXp: number;
+  description: string;
+  badgeColor: string;
+}
+
+/** 表彰メダル定義（Phase 3） */
+export interface CareerMedalDef {
+  id: string;
+  titleJa: string;
+  shortLabel: string;
+  description: string;
+  tone: 'emerald' | 'amber' | 'sky';
+}
+
+/** キャリア勤務履歴エントリ（Phase 3） */
+export interface CareerHistoryEntry {
+  id: string;
+  playedAtIso: string;
+  shiftKind: ShiftKind;
+  scenarioId: string;
+  title: string;
+  grade: ScenarioGrade;
+  scorePoints: number;
+  xpEarned: number;
+  failed: boolean;
+  elapsedSec: number;
+  threatLevel?: number;
+  randomFrequency?: RandomIncidentFrequency;
+}
+
+/** 永続キャリアプロファイル（Phase 3） */
+export interface CareerProfile {
+  version: 1;
+  xp: number;
+  totalShifts: number;
+  totalCompleted: number;
+  totalScorePoints: number;
+  totalIncidentsResolved: number;
+  totalSettlementsAchieved: number;
+  scenarioBests: Record<string, ScenarioBestRecord>;
+  dailyBests: Record<string, ScenarioBestRecord>;
+  endlessBestSec: number;
+  endlessBestScore: number;
+  endlessBestThreatLevel: number;
+  unlockedMedalIds: string[];
+  recentHistory: CareerHistoryEntry[];
+}
+
+/** シフト終了時キャリア査定結果（Phase 3） */
+export interface CareerShiftOutcome {
+  xpEarned: number;
+  xpBreakdown: Array<{ label: string; xp: number }>;
+  previousXp: number;
+  newXp: number;
+  previousRank: CareerRankDef;
+  newRank: CareerRankDef;
+  promoted: boolean;
+  newlyUnlockedMedals: CareerMedalDef[];
+  isNewBest: boolean;
 }
 
 /** フリーモード初期設定 */
@@ -1227,6 +1362,8 @@ export interface FreeModeConfig {
   weather: WeatherCondition;
   windSpeedMs: number;
   lightingOverride: LightingOverride;
+  /** ランダム障害設定（任意・Phase 3） */
+  randomIncidents?: RandomIncidentConfig;
 }
 
 /** フリーモード手動障害発生入力 */
@@ -1237,6 +1374,11 @@ export interface ManualIncidentInput {
   toStationId?: string;
   durationSec?: number;
   tsrSpeedKmh?: number | null;
+  severityOverride?: IncidentSeverity;
+  suspendsTrackOverride?: boolean;
+  activatesProtectionRadioOverride?: boolean;
+  titleOverride?: string;
+  descriptionOverride?: string;
 }
 
 /** 画面上の選択対象状態 */

@@ -36,9 +36,25 @@ import { FREE_MODE_PRESETS } from './sim/data/scenarios';
 import { LINES } from './sim/data/lines';
 import { STATIONS } from './sim/data/stations';
 import { AtosSimulationEngine } from './sim/engine';
+import {
+  applyShiftResultToCareer,
+  CAREER_STORAGE_KEY,
+  createDefaultCareerProfile,
+  getRankForXp,
+  parseCareerProfile,
+  serializeCareerProfile,
+} from './sim/career';
+import {
+  buildDailyScenario,
+  RANDOM_FREQUENCY_META,
+  RANDOM_IMPACT_META,
+} from './sim/randomIncidents';
 import type {
+  CareerProfile,
+  CareerShiftOutcome,
   DispatchCommand,
   DispatchResult,
+  EndlessConfig,
   FreeModeConfig,
   IncidentState,
   LightingOverride,
@@ -46,6 +62,7 @@ import type {
   ManualIncidentInput,
   RadioCategory,
   RadioLogEntry,
+  RandomIncidentConfig,
   SafetyGuardLevel,
   ScenarioBestRecord,
   ScenarioGrade,
@@ -109,6 +126,23 @@ function loadBestRecords(): Record<string, ScenarioBestRecord> {
 function saveBestRecords(records: Record<string, ScenarioBestRecord>): void {
   try {
     window.localStorage.setItem(BEST_RECORDS_STORAGE_KEY, JSON.stringify(records));
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
+function loadCareerProfile(legacyRecords?: Record<string, ScenarioBestRecord>): CareerProfile {
+  try {
+    const raw = window.localStorage.getItem(CAREER_STORAGE_KEY);
+    return parseCareerProfile(raw, legacyRecords);
+  } catch {
+    return createDefaultCareerProfile();
+  }
+}
+
+function saveCareerProfile(profile: CareerProfile): void {
+  try {
+    window.localStorage.setItem(CAREER_STORAGE_KEY, serializeCareerProfile(profile));
   } catch {
     // Ignore storage quota or sandbox errors
   }
@@ -214,10 +248,29 @@ export function App(): React.ReactElement {
   const [bestRecords, setBestRecords] = useState<Record<string, ScenarioBestRecord>>(() =>
     loadBestRecords(),
   );
+  const [careerProfile, setCareerProfile] = useState<CareerProfile>(() =>
+    loadCareerProfile(loadBestRecords()),
+  );
+  const careerProfileRef = useRef<CareerProfile>(careerProfile);
+  careerProfileRef.current = careerProfile;
+  const [lastCareerOutcome, setLastCareerOutcome] = useState<CareerShiftOutcome | null>(null);
+  const careerRankInfo = useMemo(() => getRankForXp(careerProfile.xp), [careerProfile.xp]);
+  const dailyScenarioPreview = useMemo(() => buildDailyScenario(), []);
 
   const [modalMode, setModalMode] = useState<IncidentModalMode | null>(null);
   const [runKey, setRunKey] = useState(0);
   const lastFreeConfigRef = useRef<FreeModeConfig>(FREE_MODE_PRESETS[0].config);
+  const lastEndlessConfigRef = useRef<EndlessConfig>({
+    period: 'MORNING_RUSH',
+    weather: 'CLEAR',
+    windSpeedMs: 4,
+    lightingOverride: 'AUTO',
+    randomIncidents: {
+      frequency: 'MEDIUM',
+      impact: 'MIXED',
+      lineScope: 'ALL',
+    },
+  });
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState<boolean>(() => !loadOnboarded());
   const [onboardingStep, setOnboardingStep] = useState(0);
@@ -284,15 +337,32 @@ export function App(): React.ReactElement {
   }, [selection, snapshot.trains]);
 
   const recordBestIfImproved = useCallback((next: SimulationSnapshot) => {
-    if (
-      !next.scenarioCompleted ||
-      !next.scenarioResult ||
-      next.scenarioResult.failed ||
-      !next.scenario
-    ) {
+    if (!next.scenarioCompleted || !next.scenarioResult) {
       return;
     }
     const res = next.scenarioResult;
+    const shiftTitle =
+      next.scenario?.title ??
+      (next.mode === 'ENDLESS' ? 'エンドレスシフト' : 'フリーモード');
+
+    const prevCareer = careerProfileRef.current;
+    const { profile: updatedCareer, outcome } = applyShiftResultToCareer(
+      prevCareer,
+      res,
+      shiftTitle,
+    );
+    careerProfileRef.current = updatedCareer;
+    saveCareerProfile(updatedCareer);
+    setCareerProfile(updatedCareer);
+    setLastCareerOutcome(outcome);
+    if (updatedCareer.scenarioBests !== prevCareer.scenarioBests) {
+      setBestRecords(updatedCareer.scenarioBests);
+      saveBestRecords(updatedCareer.scenarioBests);
+    }
+
+    if (res.failed || !next.scenario) {
+      return;
+    }
     const scenarioId = next.scenario.id;
     setBestRecords((prev) => {
       const existing = prev[scenarioId];
@@ -476,12 +546,15 @@ export function App(): React.ReactElement {
       drainAndPlayAudio();
       syncSnapshot();
       if (res.soundCue === 'FATAL_ACCIDENT') {
-        resultShownRef.current = true;
+        if (!resultShownRef.current) {
+          resultShownRef.current = true;
+          recordBestIfImproved(engine.getSnapshot());
+        }
         setModalMode('SCENARIO_RESULT');
       }
       showToast(res);
     },
-    [drainAndPlayAudio, showToast, syncSnapshot],
+    [drainAndPlayAudio, recordBestIfImproved, showToast, syncSnapshot],
   );
 
   // Mission choice handler
@@ -495,12 +568,15 @@ export function App(): React.ReactElement {
       drainAndPlayAudio();
       syncSnapshot();
       if (res.soundCue === 'FATAL_ACCIDENT') {
-        resultShownRef.current = true;
+        if (!resultShownRef.current) {
+          resultShownRef.current = true;
+          recordBestIfImproved(engine.getSnapshot());
+        }
         setModalMode('SCENARIO_RESULT');
       }
       showToast(res);
     },
-    [drainAndPlayAudio, showToast, syncSnapshot],
+    [drainAndPlayAudio, recordBestIfImproved, showToast, syncSnapshot],
   );
 
   const handleTogglePause = useCallback(() => {
@@ -841,6 +917,7 @@ export function App(): React.ReactElement {
     setCenterMode('NETWORK');
     setMissionCollapsed(false);
     setLastResult(null);
+    setLastCareerOutcome(null);
     setRunKey((k) => k + 1);
   }, []);
 
@@ -861,6 +938,105 @@ export function App(): React.ReactElement {
     },
     [resetRunUiState],
   );
+
+  const handleStartDailyShift = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    soundRef.current?.unlock();
+    voiceRef.current?.cancelAll();
+    resultShownRef.current = false;
+    const sc = engine.loadDailyShift(dailyScenarioPreview.dailyDateKey);
+    const next = engine.getSnapshot();
+    setSnapshot(next);
+    resetRunUiState();
+    setSelectedStationId(sc.focusStationId ?? 'tokyo');
+    soundRef.current?.play('ATOS_CHIME');
+  }, [dailyScenarioPreview.dailyDateKey, resetRunUiState]);
+
+  const handleStartEndlessMode = useCallback(
+    (config: EndlessConfig) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      lastEndlessConfigRef.current = config;
+      soundRef.current?.unlock();
+      voiceRef.current?.cancelAll();
+      resultShownRef.current = false;
+      engine.loadEndlessMode(config);
+      setSnapshot(engine.getSnapshot());
+      resetRunUiState();
+      setSelectedStationId('tokyo');
+      soundRef.current?.play('ATOS_CHIME');
+    },
+    [resetRunUiState],
+  );
+
+  const handleRestartEndless = useCallback(() => {
+    handleStartEndlessMode(lastEndlessConfigRef.current);
+  }, [handleStartEndlessMode]);
+
+  const handleFinishEndlessShift = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    soundRef.current?.unlock();
+    const res = engine.finishEndlessShift();
+    drainAndPlayAudio();
+    syncSnapshot();
+    if (res) {
+      setModalMode('SCENARIO_RESULT');
+    }
+  }, [drainAndPlayAudio, syncSnapshot]);
+
+  const handleUpdateRandomIncidents = useCallback(
+    (config: RandomIncidentConfig) => {
+      const engine = engineRef.current;
+      if (!engine) return;
+      engine.setRandomIncidentConfig(config);
+      syncSnapshot();
+      showToast(
+        {
+          ok: true,
+          code: 'RANDOM_CONFIG_UPDATED',
+          message:
+            config.frequency === 'OFF'
+              ? '自動ランダム障害を停止しました。'
+              : `自動ランダム障害を更新：${RANDOM_FREQUENCY_META[config.frequency].shortLabel} / 影響:${RANDOM_IMPACT_META[config.impact].shortLabel}`,
+          soundCue: 'CLICK_OK',
+        },
+        'info',
+      );
+    },
+    [showToast, syncSnapshot],
+  );
+
+  const handleTriggerRandomIncidentNow = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+    soundRef.current?.unlock();
+    const res = engine.triggerRandomIncidentNow();
+    drainAndPlayAudio();
+    syncSnapshot();
+    showToast(res);
+    setModalMode(null);
+  }, [drainAndPlayAudio, showToast, syncSnapshot]);
+
+  const handleResetCareer = useCallback(() => {
+    const fresh = createDefaultCareerProfile();
+    careerProfileRef.current = fresh;
+    setCareerProfile(fresh);
+    setBestRecords({});
+    saveBestRecords({});
+    saveCareerProfile(fresh);
+    setLastCareerOutcome(null);
+    showToast(
+      {
+        ok: true,
+        code: 'CAREER_RESET',
+        message: 'キャリアデータを初期化しました。',
+        soundCue: 'CLICK_OK',
+      },
+      'info',
+    );
+  }, [showToast]);
 
   const handleStartFreeMode = useCallback(
     (config: FreeModeConfig) => {
@@ -1055,6 +1231,9 @@ export function App(): React.ReactElement {
     <div className="atos-app-shell">
       <TopCommandBar
         mode={snapshot.mode}
+        shiftKind={snapshot.shiftKind}
+        endless={snapshot.endless}
+        randomIncidents={snapshot.randomIncidents}
         scenario={snapshot.scenario}
         timestampStr={snapshot.timestampStr}
         paused={snapshot.paused}
@@ -1166,6 +1345,34 @@ export function App(): React.ReactElement {
             </div>
 
             <div className="atos-center-bar-group">
+              {snapshot.randomIncidents && snapshot.randomIncidents.config.frequency !== 'OFF' && (
+                <button
+                  type="button"
+                  className={`atos-random-pill${snapshot.randomIncidents.config.frequency === 'CHAOS' || snapshot.randomIncidents.config.impact === 'SEVERE' ? ' is-severe' : ''}`}
+                  onClick={() => setModalMode('MANUAL_INCIDENT')}
+                  title="ランダム障害設定を開く（クリックで頻度・影響度合い変更）"
+                >
+                  ランダム: {RANDOM_FREQUENCY_META[snapshot.randomIncidents.config.frequency].shortLabel}/{RANDOM_IMPACT_META[snapshot.randomIncidents.config.impact].shortLabel}
+                </button>
+              )}
+              {snapshot.mode === 'ENDLESS' && !snapshot.scenarioCompleted && (
+                <button
+                  type="button"
+                  className="atos-btn atos-btn--xs atos-btn--warn"
+                  onClick={handleFinishEndlessShift}
+                  title="エンドレス勤務を終了して評価とキャリアXPを確定"
+                >
+                  勤務交代
+                </button>
+              )}
+              <button
+                type="button"
+                className="atos-btn atos-btn--xs"
+                onClick={() => setModalMode('CAREER')}
+                title={`総合指令キャリア・表彰メダル（現在 ${careerRankInfo.titleJa}）`}
+              >
+                キャリア ({careerRankInfo.shortLabel})
+              </button>
               <button
                 type="button"
                 className="atos-btn atos-btn--xs"
@@ -1432,11 +1639,25 @@ export function App(): React.ReactElement {
           modalMode === 'SHIFT_REPORT' ? engineRef.current!.getLiveShiftReport() : null
         }
         liveKpi={snapshot.kpi}
-        currentScenarioTitle={snapshot.scenario?.title ?? null}
+        currentScenarioTitle={
+          snapshot.scenario?.title ??
+          (snapshot.mode === 'ENDLESS' ? 'エンドレスシフト' : 'フリーモード')
+        }
+        careerProfile={careerProfile}
+        lastCareerOutcome={lastCareerOutcome}
+        randomIncidents={snapshot.randomIncidents}
+        dailyScenario={dailyScenarioPreview}
         onClose={() => setModalMode(null)}
         onSelectScenario={handleSelectScenario}
         onStartFreeMode={handleStartFreeMode}
         onRestartFreeMode={handleRestartFreeMode}
+        onStartDailyShift={handleStartDailyShift}
+        onStartEndlessMode={handleStartEndlessMode}
+        onRestartEndless={handleRestartEndless}
+        onUpdateRandomIncidents={handleUpdateRandomIncidents}
+        onTriggerRandomIncidentNow={handleTriggerRandomIncidentNow}
+        onOpenCareer={() => setModalMode('CAREER')}
+        onResetCareer={handleResetCareer}
         onTriggerIncident={handleTriggerIncident}
         onApplyWeather={handleApplyWeather}
       />
