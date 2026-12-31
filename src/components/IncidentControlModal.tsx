@@ -15,18 +15,24 @@ import { formatClockHHMM } from '../sim/engine';
 import type {
   FreeModeConfig,
   IncidentType,
+  KpiSnapshot,
   LightingOverride,
   LineId,
   ManualIncidentInput,
   ScenarioBestRecord,
   ScenarioGrade,
   ScenarioResult,
+  ShiftCausalReport,
   TimePeriod,
   WeatherCondition,
   WeatherState,
 } from '../sim/types';
 
-export type IncidentModalMode = 'SCENARIO_SELECT' | 'MANUAL_INCIDENT' | 'SCENARIO_RESULT';
+export type IncidentModalMode =
+  | 'SCENARIO_SELECT'
+  | 'MANUAL_INCIDENT'
+  | 'SCENARIO_RESULT'
+  | 'SHIFT_REPORT';
 
 export interface IncidentControlModalProps {
   mode: IncidentModalMode | null;
@@ -35,6 +41,9 @@ export interface IncidentControlModalProps {
   currentWeather: WeatherState;
   bestRecords?: Record<string, ScenarioBestRecord>;
   doorReopenCount?: number;
+  liveShiftReport?: ShiftCausalReport | null;
+  liveKpi?: KpiSnapshot;
+  currentScenarioTitle?: string | null;
   onClose: () => void;
   onSelectScenario: (scenarioId: string) => void;
   onStartFreeMode: (config: FreeModeConfig) => void;
@@ -42,6 +51,183 @@ export interface IncidentControlModalProps {
   onTriggerIncident: (input: ManualIncidentInput) => void;
   onApplyWeather: (condition: WeatherCondition, windSpeedMs: number) => void;
 }
+
+const CAUSAL_TONE_COLOR = {
+  INFO: '#38BDF8',
+  GOOD: '#34D399',
+  WARN: '#F59E0B',
+  BAD: '#EF4444',
+} as const;
+
+const CausalTimelineReportSection: React.FC<{ report: ShiftCausalReport }> = ({ report }) => {
+  const { samples, events, turningPoints, nextRunTips } = report;
+  const W = 640;
+  const H = 132;
+  const padL = 32;
+  const padR = 16;
+  const padT = 14;
+  const padB = 22;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+
+  const minSec = samples.length > 0 ? samples[0].simTimeSec : 0;
+  const maxSec =
+    samples.length > 1
+      ? Math.max(minSec + 60, samples[samples.length - 1].simTimeSec)
+      : minSec + 60;
+  const span = Math.max(1, maxSec - minSec);
+  const toX = (sec: number) => padL + ((sec - minSec) / span) * plotW;
+  const toY = (pct: number) => padT + (1 - Math.max(0, Math.min(100, pct)) / 100) * plotH;
+
+  const linePath = (getter: (s: ShiftCausalReport['samples'][number]) => number) => {
+    if (samples.length === 0) return '';
+    if (samples.length === 1) {
+      const y = toY(getter(samples[0]));
+      return `M ${padL} ${y.toFixed(1)} L ${W - padR} ${y.toFixed(1)}`;
+    }
+    return samples
+      .map((s, idx) => `${idx === 0 ? 'M' : 'L'} ${toX(s.simTimeSec).toFixed(1)} ${toY(getter(s)).toFixed(1)}`)
+      .join(' ');
+  };
+
+  const recentEvents = events.slice(-16).reverse();
+  const midSec = minSec + span * 0.5;
+  const startLabel = samples[0]?.timestampStr.slice(0, 5) ?? '--:--';
+  const endLabel = samples[samples.length - 1]?.timestampStr.slice(0, 5) ?? '--:--';
+
+  return (
+    <div className="atos-report-wrap">
+      <div className="atos-report-header">
+        <span className="atos-section-label" style={{ margin: 0 }}>
+          運行推移・因果タイムライン
+        </span>
+        <div className="atos-report-legend">
+          <span><i style={{ backgroundColor: '#34D399' }} />定時率</span>
+          <span><i style={{ backgroundColor: '#38BDF8' }} />信頼度</span>
+          <span><i style={{ backgroundColor: '#F59E0B' }} />最大混雑</span>
+        </div>
+      </div>
+
+      <div className="atos-report-chart-wrap">
+        <svg viewBox={`0 0 ${W} ${H}`} className="atos-report-svg" role="img" aria-label="定時率・信頼度・混雑推移グラフ">
+          {/* Grid lines */}
+          {[0, 50, 80, 100].map((val) => {
+            const y = toY(val);
+            const isDanger = val === 80;
+            return (
+              <g key={val}>
+                <line
+                  x1={padL}
+                  y1={y}
+                  x2={W - padR}
+                  y2={y}
+                  stroke={isDanger ? 'rgba(239, 68, 68, 0.5)' : '#1E293B'}
+                  strokeDasharray={isDanger ? '4 3' : undefined}
+                  strokeWidth={1}
+                />
+                <text
+                  x={padL - 4}
+                  y={y + 3}
+                  textAnchor="end"
+                  fill={isDanger ? '#FCA5A5' : '#64748B'}
+                  fontSize="9"
+                  fontFamily="ui-monospace, Consolas, monospace"
+                >
+                  {val}%
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Series paths */}
+          <path d={linePath((s) => s.peakActiveCrowdPct)} fill="none" stroke="#F59E0B" strokeWidth="1.6" />
+          <path d={linePath((s) => s.trustScore)} fill="none" stroke="#38BDF8" strokeWidth="1.8" />
+          <path d={linePath((s) => s.onTimeRatePct)} fill="none" stroke="#34D399" strokeWidth="2.0" />
+
+          {/* Causal event markers */}
+          {events.slice(-24).map((ev) => {
+            const cx = toX(Math.max(minSec, Math.min(maxSec, ev.simTimeSec)));
+            const cy = ev.tone === 'BAD' ? padT + 6 : ev.tone === 'GOOD' ? H - padB - 6 : padT + plotH * 0.5;
+            return (
+              <circle
+                key={ev.id}
+                cx={cx}
+                cy={cy}
+                r={ev.kind === 'FATAL_VIOLATION' ? 4.5 : 3.2}
+                fill={CAUSAL_TONE_COLOR[ev.tone]}
+                stroke="#0B1016"
+                strokeWidth="1"
+              >
+                <title>{`${ev.timestampStr} ${ev.title} — ${ev.detail}`}</title>
+              </circle>
+            );
+          })}
+
+          {/* Time labels */}
+          <text x={padL} y={H - 5} fill="#64748B" fontSize="9" fontFamily="ui-monospace, Consolas, monospace">
+            {startLabel}
+          </text>
+          <text x={toX(midSec)} y={H - 5} textAnchor="middle" fill="#64748B" fontSize="9" fontFamily="ui-monospace, Consolas, monospace">
+            {formatClockHHMM(midSec)}
+          </text>
+          <text x={W - padR} y={H - 5} textAnchor="end" fill="#64748B" fontSize="9" fontFamily="ui-monospace, Consolas, monospace">
+            {endLabel}
+          </text>
+        </svg>
+      </div>
+
+      {/* Diagnosis 2-column box */}
+      <div className="atos-report-diagnosis">
+        <div className="atos-report-diag-box">
+          <div className="atos-report-diag-title">ターニングポイント</div>
+          <ul>
+            {turningPoints.map((t, i) => (
+              <li key={i}>{t}</li>
+            ))}
+          </ul>
+        </div>
+        <div className="atos-report-diag-box is-tips">
+          <div className="atos-report-diag-title">次回ランクアップ提案</div>
+          <ul>
+            {nextRunTips.map((t, i) => (
+              <li key={i}>{t}</li>
+            ))}
+          </ul>
+        </div>
+      </div>
+
+      {/* Causal Event Timeline */}
+      <div className="atos-report-events">
+        <div className="atos-section-label" style={{ marginBottom: 4 }}>
+          主要イベントログ ({events.length}件)
+        </div>
+        {recentEvents.length === 0 ? (
+          <div style={{ fontSize: 10.5, color: 'var(--atos-text-muted)', padding: '6px 0' }}>
+            まだ主要イベントは記録されていません。
+          </div>
+        ) : (
+          <div className="atos-report-event-list">
+            {recentEvents.map((ev) => (
+              <div key={ev.id} className={`atos-report-event-item tone-${ev.tone}`}>
+                <span className="atos-report-event-time tabular">{ev.timestampStr}</span>
+                <span
+                  className="atos-report-event-dot"
+                  style={{ backgroundColor: CAUSAL_TONE_COLOR[ev.tone] }}
+                  aria-hidden="true"
+                />
+                <span className="atos-report-event-body">
+                  <strong>{ev.title}</strong>
+                  <span>{ev.detail}</span>
+                </span>
+                {ev.impactTag && <span className="atos-report-event-tag">{ev.impactTag}</span>}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};
 
 const TSR_DISABLED_INCIDENT_TYPES = new Set<IncidentType>([
   'HUMAN_ACCIDENT',
@@ -91,6 +277,9 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
   currentWeather,
   bestRecords,
   doorReopenCount,
+  liveShiftReport = null,
+  liveKpi,
+  currentScenarioTitle = null,
   onClose,
   onSelectScenario,
   onStartFreeMode,
@@ -166,6 +355,7 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
 
   if (!mode) return null;
   if (mode === 'SCENARIO_RESULT' && !scenarioResult) return null;
+  if (mode === 'SHIFT_REPORT' && !liveShiftReport) return null;
 
   const handleTemplateSelect = (type: IncidentType) => {
     setIncType(type);
@@ -211,18 +401,25 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
           ? 'シナリオ・フリーモード選択'
           : mode === 'MANUAL_INCIDENT'
             ? '手動障害・気象インジェクタ'
-            : 'シナリオ評価レポート'
+            : mode === 'SHIFT_REPORT'
+              ? '運行推移・因果レポート'
+              : 'シナリオ評価レポート'
       }
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`atos-modal${mode === 'SCENARIO_RESULT' ? ' atos-modal--narrow' : ''}`}>
+      <div
+        className={`atos-modal${
+          mode === 'SCENARIO_RESULT' || mode === 'SHIFT_REPORT' ? ' atos-modal--report' : ''
+        }`}
+      >
         <div className="atos-modal-header">
           <div className="atos-modal-title">
             {mode === 'SCENARIO_SELECT' && 'シナリオ選択 / フリーモード起動'}
             {mode === 'MANUAL_INCIDENT' && '輸送障害・気象コントロール（手動投入）'}
             {mode === 'SCENARIO_RESULT' && 'シナリオ運行評価レポート'}
+            {mode === 'SHIFT_REPORT' && `運行推移・因果レポート${currentScenarioTitle ? ` — ${currentScenarioTitle}` : ''}`}
           </div>
           <button type="button" className="atos-btn atos-btn--xs" onClick={onClose}>
             閉じる (Esc)
@@ -773,7 +970,19 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                   </span>
                 </div>
               )}
+              {scenarioResult.causalReport && scenarioResult.causalReport.settlementsTotal > 0 && (
+                <div className="atos-result-kpi" style={{ gridColumn: '1 / -1', flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', padding: '5px 10px' }}>
+                  <span>現場効果検証（2段階決着）</span>
+                  <span style={{ fontSize: 12, color: 'var(--atos-ok-soft)' }}>
+                    {scenarioResult.causalReport.settlementsAchieved} / {scenarioResult.causalReport.settlementsTotal} 達成
+                  </span>
+                </div>
+              )}
             </div>
+
+            {scenarioResult.causalReport && (
+              <CausalTimelineReportSection report={scenarioResult.causalReport} />
+            )}
 
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'flex-end', gap: 8 }}>
               <button
@@ -810,6 +1019,39 @@ export const IncidentControlModal: React.FC<IncidentControlModalProps> = ({
                 フリーモードへ
               </button>
             </div>
+          </div>
+        )}
+
+        {/* LIVE SHIFT REPORT */}
+        {mode === 'SHIFT_REPORT' && liveShiftReport && (
+          <div className="atos-modal-body">
+            {liveKpi && (
+              <div className="atos-result-kpis">
+                <div className="atos-result-kpi">
+                  <span>指令スコア</span>
+                  <span style={{ color: 'var(--atos-info-soft)' }}>
+                    {liveKpi.scorePoints.toLocaleString('ja-JP')}
+                  </span>
+                </div>
+                <div className="atos-result-kpi">
+                  <span>定時運行率</span>
+                  <span>{liveKpi.onTimeRatePct.toFixed(1)}%</span>
+                </div>
+                <div className="atos-result-kpi">
+                  <span>信頼度</span>
+                  <span style={{ color: liveKpi.trustScore < 40 ? 'var(--atos-danger-soft)' : 'var(--atos-ok-soft)' }}>
+                    {liveKpi.trustScore}
+                  </span>
+                </div>
+                <div className="atos-result-kpi">
+                  <span>現場効果検証</span>
+                  <span style={{ color: 'var(--atos-ok-soft)' }}>
+                    {liveShiftReport.settlementsAchieved} / {liveShiftReport.settlementsTotal} 達成
+                  </span>
+                </div>
+              </div>
+            )}
+            <CausalTimelineReportSection report={liveShiftReport} />
           </div>
         )}
 

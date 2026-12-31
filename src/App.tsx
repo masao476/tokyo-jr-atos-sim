@@ -23,6 +23,7 @@ import {
   type IncidentModalMode,
 } from './components/IncidentControlModal';
 import { InterlockingView } from './components/InterlockingView';
+import { MiniDiagramView } from './components/MiniDiagramView';
 import { MissionOverlay } from './components/MissionOverlay';
 import { NetworkMapView } from './components/NetworkMapView';
 import { OnboardingTour } from './components/OnboardingTour';
@@ -55,7 +56,7 @@ import type {
   WeatherCondition,
 } from './sim/types';
 
-type CenterViewMode = 'NETWORK' | 'LINE_STRIP' | 'INTERLOCKING' | 'SPLIT';
+type CenterViewMode = 'NETWORK' | 'LINE_STRIP' | 'DIAGRAM' | 'INTERLOCKING' | 'SPLIT';
 type RightBottomTab = 'RADIO' | 'BOARD';
 type ToastTone = 'ok' | 'err' | 'warn' | 'info' | 'fatal';
 
@@ -969,6 +970,10 @@ export function App(): React.ReactElement {
       } else if (lower === 'l') {
         setCenterMode('LINE_STRIP');
         if (selectedLineId === 'ALL') setSelectedLineId('JY');
+      } else if (lower === 'g') {
+        setCenterMode('DIAGRAM');
+        if (selectedLineId === 'ALL') setSelectedLineId('JY');
+        setMissionCollapsed(true);
       } else if (lower === 'f') {
         e.preventDefault();
         handleSkipToNextEvent();
@@ -1078,6 +1083,7 @@ export function App(): React.ReactElement {
         onOpenScenarioModal={() => setModalMode('SCENARIO_SELECT')}
         onOpenManualIncident={() => setModalMode('MANUAL_INCIDENT')}
         onOpenTutorial={() => setTutorialOpen(true)}
+        onOpenShiftReport={() => setModalMode('SHIFT_REPORT')}
         onFocusIncident={handleFocusIncident}
       />
 
@@ -1128,6 +1134,17 @@ export function App(): React.ReactElement {
               </button>
               <button
                 type="button"
+                className={`atos-view-tab ${centerMode === 'DIAGRAM' ? 'is-active' : ''}`}
+                onClick={() => {
+                  if (selectedLineId === 'ALL') setSelectedLineId('JY');
+                  setCenterMode('DIAGRAM');
+                  setMissionCollapsed(true);
+                }}
+              >
+                ミニダイヤ <span className="atos-kbd">G</span>
+              </button>
+              <button
+                type="button"
                 className={`atos-view-tab ${centerMode === 'INTERLOCKING' ? 'is-active' : ''}`}
                 onClick={() => {
                   setCenterMode('INTERLOCKING');
@@ -1149,6 +1166,14 @@ export function App(): React.ReactElement {
             </div>
 
             <div className="atos-center-bar-group">
+              <button
+                type="button"
+                className="atos-btn atos-btn--xs"
+                onClick={() => setModalMode('SHIFT_REPORT')}
+                title="運行推移・因果タイムラインレポートを表示"
+              >
+                推移レポート
+              </button>
               <span className="atos-sel-crumb">{selectionBreadcrumb}</span>
               {rightCollapsed && (
                 <button
@@ -1183,6 +1208,22 @@ export function App(): React.ReactElement {
                   network={engineRef.current!.getNetwork()}
                   safetyGuardLevel={safetyGuardLevel}
                   onSafetyBlockedNotice={handleSafetyBlockedNotice}
+                />
+              </div>
+            )}
+
+            {centerMode === 'DIAGRAM' && (
+              <div className="atos-stage-full">
+                <MiniDiagramView
+                  lineId={selectedLineId === 'ALL' ? 'JY' : selectedLineId}
+                  onSelectLine={setSelectedLineId}
+                  getDiagramData={(lid, past, fut) =>
+                    engineRef.current!.getLineDiagramData(lid, past, fut)
+                  }
+                  selection={selection}
+                  onSelect={handleSelect}
+                  onOpenInterlocking={handleOpenInterlocking}
+                  onSwitchView={(m) => setCenterMode(m)}
                 />
               </div>
             )}
@@ -1276,7 +1317,11 @@ export function App(): React.ReactElement {
               voiceEnabled={voiceSettings.enabled && !soundSettings.muted}
               depots={snapshot.depots}
               collapsed={missionCollapsed}
-              hideNavBar={centerMode === 'INTERLOCKING' || centerMode === 'SPLIT'}
+              hideNavBar={
+                centerMode === 'INTERLOCKING' ||
+                centerMode === 'SPLIT' ||
+                centerMode === 'DIAGRAM'
+              }
               onToggleCollapsed={() => setMissionCollapsed((prev) => !prev)}
               crowdGuidanceRemaining={snapshot.crowdGuidanceRemaining}
               crowdGuidanceCooldownSec={snapshot.crowdGuidanceCooldownSec}
@@ -1383,6 +1428,11 @@ export function App(): React.ReactElement {
         currentWeather={snapshot.weather}
         bestRecords={bestRecords}
         doorReopenCount={snapshot.kpi.doorReopenCount}
+        liveShiftReport={
+          modalMode === 'SHIFT_REPORT' ? engineRef.current!.getLiveShiftReport() : null
+        }
+        liveKpi={snapshot.kpi}
+        currentScenarioTitle={snapshot.scenario?.title ?? null}
         onClose={() => setModalMode(null)}
         onSelectScenario={handleSelectScenario}
         onStartFreeMode={handleStartFreeMode}

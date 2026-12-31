@@ -24,6 +24,7 @@ export interface SafetyActionButtonProps {
   title?: string;
   ariaLabel?: string;
   dataSafetyRole?: string;
+  prefixLabel?: string;
   onMouseEnter?: React.MouseEventHandler<HTMLButtonElement>;
   onMouseLeave?: React.MouseEventHandler<HTMLButtonElement>;
   children: React.ReactNode;
@@ -43,6 +44,7 @@ export const SafetyActionButton: React.FC<SafetyActionButtonProps> = ({
   title,
   ariaLabel,
   dataSafetyRole,
+  prefixLabel,
   onMouseEnter,
   onMouseLeave,
   children,
@@ -146,7 +148,7 @@ export const SafetyActionButton: React.FC<SafetyActionButtonProps> = ({
         }}
       >
         <span className="atos-safety-label">
-          🔒 安全確認中{etaLabel}
+          🔒 {prefixLabel ? `${prefixLabel} · ` : ''}安全確認中{etaLabel}
         </span>
       </button>
     );
@@ -199,7 +201,9 @@ export const SafetyActionButton: React.FC<SafetyActionButtonProps> = ({
           aria-hidden="true"
         />
         <span className="atos-safety-label">
-          {holdPct > 0 ? `強行中 ${Math.round(holdPct)}%` : '長押し0.8秒で強行'}
+          {holdPct > 0
+            ? `${prefixLabel ? `${prefixLabel} ` : ''}強行中 ${Math.round(holdPct)}%`
+            : `${prefixLabel ? `${prefixLabel} · ` : ''}長押し0.8秒で強行`}
         </span>
       </button>
     );

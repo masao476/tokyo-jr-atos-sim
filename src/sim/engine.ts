@@ -19,6 +19,7 @@ import type {
   DepotId,
   DepotSnapshotEntry,
   DepartureStatus,
+  DiagramPoint,
   DirectionId,
   DispatchCommand,
   DispatchResult,
@@ -27,6 +28,7 @@ import type {
   IncidentState,
   KpiSnapshot,
   LightingOverride,
+  LineDiagramSnapshot,
   LineId,
   LineSummary,
   LiveRenderFrame,
@@ -40,6 +42,10 @@ import type {
   ScheduledTrain,
   ScorePopupEvent,
   SectionKeyEntry,
+  ShiftCausalEvent,
+  ShiftCausalEventKind,
+  ShiftCausalReport,
+  ShiftTimelineSample,
   SimulationSnapshot,
   SpeechQueueItem,
   StationDepartureEntry,
@@ -58,6 +64,7 @@ import { getScenarioById, SCENARIOS } from './data/scenarios';
 import { STATIONS } from './data/stations';
 import { buildTrackNetwork, getSegmentBlocks } from './data/tracks';
 import { generateTimetable } from './data/timetables';
+import { buildLineDiagramSnapshot, computeTrainLinePosIdx } from './diagram';
 import { CrowdManager, CROWD_THRESHOLDS } from './crowding';
 import {
   DEFAULT_THROUGH_SERVICES,
@@ -362,6 +369,18 @@ export class AtosSimulationEngine {
   private lastSmoothOpsAwardSec = 0;
   private lastProactiveBonusByKey = new Map<string, number>();
 
+  // Phase 2: 2段階決着カウント・ミニダイヤ履歴・因果タイムラインレポート
+  private stationPassCounts = new Map<string, number>();
+  private stationExtraArrivalCounts = new Map<string, number>();
+  private trainHistory = new Map<string, DiagramPoint[]>();
+  private lastDiagramSampleSec = -Infinity;
+  private timelineSamples: ShiftTimelineSample[] = [];
+  private causalEvents: ShiftCausalEvent[] = [];
+  private lastTimelineSampleSec = -Infinity;
+  private causalEventSeq = 1;
+  private lastKeyDispatchCausalSecByType = new Map<string, number>();
+  private prevActiveIncidentsById = new Map<string, IncidentState>();
+
   private logSeq = 1;
   private extraSeq = 1;
   private turnbackSeq = 1;
@@ -607,11 +626,112 @@ export class AtosSimulationEngine {
     this.prevActiveIncidentCount = 0;
     this.lastSmoothOpsAwardSec = startTimeSec;
     this.lastProactiveBonusByKey.clear();
+    this.stationPassCounts.clear();
+    this.stationExtraArrivalCounts.clear();
+    this.trainHistory.clear();
+    this.lastDiagramSampleSec = -Infinity;
+    this.timelineSamples = [];
+    this.causalEvents = [];
+    this.lastTimelineSampleSec = -Infinity;
+    this.causalEventSeq = 1;
+    this.lastKeyDispatchCausalSecByType.clear();
+    this.prevActiveIncidentsById.clear();
     this.logSeq = 1;
     this.extraSeq = 1;
     this.turnbackSeq = 1;
     this.speechSeq = 1;
     this.popupSeq = 1;
+  }
+
+  private getSettlementCtx() {
+    return {
+      stationPassCounts: this.stationPassCounts,
+      stationExtraArrivalCounts: this.stationExtraArrivalCounts,
+      safetyViolations: this.safetyViolations,
+    };
+  }
+
+  private recordCausalEvent(
+    kind: ShiftCausalEventKind,
+    tone: ShiftCausalEvent['tone'],
+    title: string,
+    detail: string,
+    opts?: { lineId?: LineId | null; stationId?: string | null; impactTag?: string },
+  ): void {
+    const id = `cev-${this.causalEventSeq}`;
+    this.causalEventSeq += 1;
+    this.causalEvents.push({
+      id,
+      simTimeSec: this.simTimeSec,
+      timestampStr: formatClockHHMMSS(this.simTimeSec),
+      kind,
+      tone,
+      title,
+      detail,
+      lineId: opts?.lineId ?? null,
+      stationId: opts?.stationId ?? null,
+      impactTag: opts?.impactTag,
+    });
+    if (this.causalEvents.length > 80) {
+      this.causalEvents.splice(0, this.causalEvents.length - 80);
+    }
+  }
+
+  private sampleDiagramHistory(force = false): void {
+    if (!force && this.simTimeSec - this.lastDiagramSampleSec < 10) return;
+    this.lastDiagramSampleSec = this.simTimeSec;
+    const cutoff = this.simTimeSec - 1500;
+    const activeIds = new Set<string>();
+    for (const tr of this.trainsListCache) {
+      activeIds.add(tr.id);
+      const posIdx = computeTrainLinePosIdx(tr, tr.lineId, this.network.blocks);
+      if (posIdx === null) continue;
+      let hist = this.trainHistory.get(tr.id);
+      if (!hist) {
+        hist = [];
+        this.trainHistory.set(tr.id, hist);
+      }
+      hist.push({
+        simTimeSec: this.simTimeSec,
+        posIdx,
+        held: tr.state === 'HELD' || tr.heldByDispatcher || tr.state === 'FAULTED',
+        delayed: tr.delaySec >= 180,
+      });
+      while (hist.length > 0 && hist[0].simTimeSec < cutoff) {
+        hist.shift();
+      }
+    }
+    for (const tid of this.trainHistory.keys()) {
+      if (!activeIds.has(tid)) {
+        const hist = this.trainHistory.get(tid);
+        if (!hist || hist.length === 0 || hist[hist.length - 1].simTimeSec < cutoff) {
+          this.trainHistory.delete(tid);
+        }
+      }
+    }
+  }
+
+  private sampleTimeline(force = false): void {
+    if (!force && this.simTimeSec - this.lastTimelineSampleSec < 30) return;
+    this.lastTimelineSampleSec = this.simTimeSec;
+    const kpi = this.computeKpi();
+    let peakActiveCrowdPct = 0;
+    for (const cs of Object.values(this.crowdManager.getStates())) {
+      if (cs.crowdPct > peakActiveCrowdPct) peakActiveCrowdPct = cs.crowdPct;
+    }
+    this.timelineSamples.push({
+      simTimeSec: this.simTimeSec,
+      timestampStr: formatClockHHMMSS(this.simTimeSec),
+      onTimeRatePct: kpi.onTimeRatePct,
+      avgDelayMin: kpi.avgDelayMin,
+      trustScore: kpi.trustScore,
+      peakActiveCrowdPct: Math.round(peakActiveCrowdPct),
+      activeIncidentCount: kpi.activeIncidents,
+      scorePoints: kpi.scorePoints,
+    });
+    if (this.timelineSamples.length > 160) {
+      this.timelineSamples.splice(0, this.timelineSamples.length - 160);
+    }
   }
 
   // --------------------------------------------------------------------------
@@ -642,6 +762,8 @@ export class AtosSimulationEngine {
       this.incidentManager.getActiveIncidents(),
       this.scopedStationHolds,
     );
+    this.sampleDiagramHistory(true);
+    this.sampleTimeline(true);
 
     this.addLog(
       'ATOS',
@@ -684,6 +806,8 @@ export class AtosSimulationEngine {
       this.incidentManager.getActiveIncidents(),
       this.scopedStationHolds,
     );
+    this.sampleDiagramHistory(true);
+    this.sampleTimeline(true);
 
     this.addLog(
       'ATOS',
@@ -851,6 +975,13 @@ export class AtosSimulationEngine {
       this.scenarioCompleted = true;
       this.safetyViolations += 1;
       this.trustScore = 0;
+      this.recordCausalEvent(
+        'FATAL_VIOLATION',
+        'BAD',
+        `重大保安事故: ${violation.title}`,
+        violation.detail,
+        { lineId: violation.lineId ?? null, stationId: violation.stationId ?? null, impactTag: '即業務停止' },
+      );
       this.scenarioResult = this.buildScenarioResult(true);
       this.emitAudio('FATAL_ACCIDENT');
       this.appendLog(
@@ -917,12 +1048,57 @@ export class AtosSimulationEngine {
       }
     }
 
+    const keyDispatchTypes = new Set<DispatchCommand['type']>([
+      'SHORT_TURN',
+      'DISPATCH_EXTRA',
+      'SET_THROUGH_SERVICE',
+      'SUSPEND_SECTION',
+      'RESUME_SECTION',
+      'SET_TSR',
+      'SET_JUNCTION_PRIORITY',
+    ]);
+    if (keyDispatchTypes.has(cmd.type)) {
+      const keyThrottle = `${cmd.type}:${'stationId' in cmd ? cmd.stationId ?? '' : 'lineId' in cmd ? cmd.lineId ?? '' : ''}`;
+      const lastSec = this.lastKeyDispatchCausalSecByType.get(keyThrottle) ?? -Infinity;
+      if (this.simTimeSec - lastSec >= 15) {
+        this.lastKeyDispatchCausalSecByType.set(keyThrottle, this.simTimeSec);
+        const labelMap: Partial<Record<DispatchCommand['type'], string>> = {
+          SHORT_TURN: '途中打切り折返し手配',
+          DISPATCH_EXTRA: '臨時特発出区',
+          SET_THROUGH_SERVICE: '直通運転・系統切替',
+          SUSPEND_SECTION: '区間運転見合わせ',
+          RESUME_SECTION: '区間運転再開',
+          SET_TSR: cmd.type === 'SET_TSR' && cmd.speedKmh === null ? '徐行規制(TSR)解除' : '徐行規制(TSR)設定',
+          SET_JUNCTION_PRIORITY: '平面交差優先切替',
+        };
+        this.recordCausalEvent(
+          'DISPATCH_KEY',
+          'INFO',
+          labelMap[cmd.type] ?? '重要指令実行',
+          result.message,
+          {
+            lineId: 'lineId' in cmd ? (cmd.lineId ?? null) : null,
+            stationId:
+              'stationId' in cmd
+                ? (cmd.stationId ?? null)
+                : 'turnStationId' in cmd
+                  ? cmd.turnStationId
+                  : 'fromStationId' in cmd
+                    ? cmd.fromStationId
+                    : null,
+          },
+        );
+      }
+    }
+
     const mRes = this.missionManager.onManualDispatch(
       cmd,
       result,
       this.simTimeSec,
       this.combo,
       this.trainsById,
+      this.crowdManager,
+      this.getSettlementCtx(),
     );
     if (mRes) {
       const lineId = 'lineId' in cmd ? (cmd.lineId ?? null) : null;
@@ -940,6 +1116,13 @@ export class AtosSimulationEngine {
         };
       }
       this.applyMissionOutcome(mRes, lineId, stationId);
+      this.recordCausalEvent(
+        'MISSION_RESOLVED',
+        'GOOD',
+        '手動指令で要請解決',
+        mRes.message,
+        { lineId, stationId, impactTag: `+${mRes.scoreDelta}pt` },
+      );
       return {
         ok: true,
         code: mRes.code,
@@ -1044,6 +1227,8 @@ export class AtosSimulationEngine {
       this.combo,
       (cmd) => this.dispatchInternal(cmd),
       this.network,
+      this.crowdManager,
+      this.getSettlementCtx(),
     );
 
     if (!mRes.ok) {
@@ -1091,6 +1276,17 @@ export class AtosSimulationEngine {
     }
 
     this.applyMissionOutcome(mRes, mission?.lineId ?? null, mission?.stationId ?? null);
+    this.recordCausalEvent(
+      'MISSION_RESOLVED',
+      mRes.trustDelta < 0 ? 'WARN' : 'GOOD',
+      `要請対応: ${mission?.title ?? '指令要請'}`,
+      mRes.message,
+      {
+        lineId: mission?.lineId ?? null,
+        stationId: mission?.stationId ?? null,
+        impactTag: `+${mRes.scoreDelta}pt / 信頼${mRes.trustDelta >= 0 ? '+' : ''}${mRes.trustDelta}`,
+      },
+    );
     return {
       ok: true,
       code: mRes.code,
@@ -1760,6 +1956,13 @@ export class AtosSimulationEngine {
     for (const inc of activeIncidents) {
       currentActiveIds.add(inc.id);
       if (!this.prevActiveIncidentIds.has(inc.id)) {
+        this.recordCausalEvent(
+          'INCIDENT_START',
+          inc.severity === 'CRITICAL' || inc.severity === 'HIGH' ? 'BAD' : 'WARN',
+          `障害発生: ${inc.title}`,
+          inc.protectionRadioActive ? '防護無線発報中・安全確認完了まで進行厳禁' : '現場対応および抑止・折返し判断が必要',
+          { lineId: inc.lineId, stationId: inc.stationId, impactTag: inc.severity },
+        );
         if (inc.stationId) {
           const spike = inc.severity === 'CRITICAL' ? 22 : inc.severity === 'HIGH' ? 16 : 10;
           this.crowdManager.applyCrowdSpike(inc.stationId, spike);
@@ -1774,6 +1977,21 @@ export class AtosSimulationEngine {
           autoSlowdownReason = `新規障害発生：${inc.title}`;
         }
       }
+    }
+    for (const [prevId, prevInc] of this.prevActiveIncidentsById.entries()) {
+      if (!currentActiveIds.has(prevId)) {
+        this.recordCausalEvent(
+          'INCIDENT_CLEAR',
+          'GOOD',
+          `障害解消: ${prevInc.title}`,
+          '現場の安全確認が完了し、運転再開可能になりました。',
+          { lineId: prevInc.lineId, stationId: prevInc.stationId, impactTag: '復旧' },
+        );
+      }
+    }
+    this.prevActiveIncidentsById.clear();
+    for (const inc of activeIncidents) {
+      this.prevActiveIncidentsById.set(inc.id, inc);
     }
     this.prevActiveIncidentIds = currentActiveIds;
 
@@ -1794,6 +2012,16 @@ export class AtosSimulationEngine {
         if (train) {
           if (train.trainType === 'OUT_OF_SERVICE') {
             return;
+          }
+          this.stationPassCounts.set(
+            evt.stationId,
+            (this.stationPassCounts.get(evt.stationId) ?? 0) + 1,
+          );
+          if (train.isExtra) {
+            this.stationExtraArrivalCounts.set(
+              evt.stationId,
+              (this.stationExtraArrivalCounts.get(evt.stationId) ?? 0) + 1,
+            );
           }
           const isFinalTerminus = train.routeStationIndex >= train.routeStations.length - 1;
           const preArrivalCrowdPct = this.crowdManager.getState(evt.stationId)?.crowdPct ?? 0;
@@ -2029,6 +2257,16 @@ export class AtosSimulationEngine {
     if (crowdRes.newlyRestrictedStationIds.length > 0) {
       const firstId = crowdRes.newlyRestrictedStationIds[0];
       const stName = STATIONS[firstId]?.nameJa ?? firstId;
+      for (const sid of crowdRes.newlyRestrictedStationIds) {
+        const sName = STATIONS[sid]?.nameJa ?? sid;
+        this.recordCausalEvent(
+          'ENTRY_RESTRICTION',
+          'BAD',
+          `入場規制発動: ${sName}駅`,
+          'ホーム混雑上限に達し改札で入場規制を実施しました。',
+          { stationId: sid, impactTag: '信頼度低下' },
+        );
+      }
       const reason = `入場規制発生：${stName}駅`;
       if (!skipStopReason) skipStopReason = reason;
       if (!autoSlowdownReason) autoSlowdownReason = reason;
@@ -2042,6 +2280,13 @@ export class AtosSimulationEngine {
       const stName = st ? `${st.nameJa}駅` : sid;
       this.scorePoints += 30;
       this.emitAudio('RECOVERY_CHIME');
+      this.recordCausalEvent(
+        'RESTRICTION_CLEAR',
+        'GOOD',
+        `入場規制解除: ${stName}`,
+        'ホーム滞留が緩和され入場規制を解除しました。',
+        { stationId: sid, impactTag: '+30pt' },
+      );
       this.appendLog(
         'STATION',
         null,
@@ -2107,7 +2352,7 @@ export class AtosSimulationEngine {
       }
     }
 
-    // 指令要請ミッション進行・期限判定
+    // 指令要請ミッション進行・期限判定・第2段階効果検証
     const missionRes = this.missionManager.step(
       dt,
       this.simTimeSec,
@@ -2115,6 +2360,7 @@ export class AtosSimulationEngine {
       this.trainsById,
       activeIncidents,
       this.network,
+      this.getSettlementCtx(),
     );
     for (const cue of missionRes.audioEvents) {
       this.emitAudio(cue);
@@ -2126,7 +2372,24 @@ export class AtosSimulationEngine {
       this.pushPopup(p);
     }
     for (const lg of missionRes.logs) {
-      this.appendLog(lg.category, lg.lineId, lg.stationId, null, lg.text, false);
+      this.appendLog(lg.category, lg.lineId, lg.stationId, null, lg.text, false, lg.tone);
+    }
+    for (const sm of missionRes.achievedSettlements) {
+      const st = STATIONS[sm.stationId];
+      if (st) {
+        this.pushRecoveryWave(st.x, st.y, '#10B981', '現場効果達成', 2.2);
+      }
+      this.recordCausalEvent(
+        'SETTLEMENT_ACHIEVED',
+        'GOOD',
+        `現場効果達成: ${sm.title}`,
+        sm.settlement?.resultSummary ?? '検証目標を達成しました。',
+        {
+          lineId: sm.lineId,
+          stationId: sm.stationId,
+          impactTag: `+${sm.settlement?.bonusScore ?? 0}pt / 信頼+${sm.settlement?.bonusTrust ?? 0}`,
+        },
+      );
     }
     if (missionRes.newMissions.length > 0) {
       const reason = `新規指令要請：${missionRes.newMissions[0].title}`;
@@ -2135,6 +2398,15 @@ export class AtosSimulationEngine {
     }
     if (missionRes.expiredMissions.length > 0) {
       this.combo = 0;
+      for (const em of missionRes.expiredMissions) {
+        this.recordCausalEvent(
+          'MISSION_EXPIRED',
+          'BAD',
+          `要請期限超過: ${em.title}`,
+          '期限切れにより信頼度低下とホーム混雑悪化が発生しました。',
+          { lineId: em.lineId, stationId: em.stationId, impactTag: 'コンボ断絶' },
+        );
+      }
     }
     if (missionRes.trustDelta !== 0) {
       this.trustScore = Math.max(0, Math.min(100, this.trustScore + missionRes.trustDelta));
@@ -2142,6 +2414,10 @@ export class AtosSimulationEngine {
     if (missionRes.scoreDelta !== 0) {
       this.scorePoints += missionRes.scoreDelta;
     }
+
+    // ミニダイヤ履歴・因果レポート時系列サンプル
+    this.sampleDiagramHistory();
+    this.sampleTimeline();
 
     // 健全運行時の緩やかな信頼度回復（失効後に放置したままの自然回復は抑止）
     if (
@@ -2351,6 +2627,7 @@ export class AtosSimulationEngine {
       totalEvaluated > 0 ? Math.round((totalDelaySec / totalEvaluated / 60) * 10) / 10 : 0;
 
     const missionStats = this.missionManager.getStats();
+    const settlementStats = this.missionManager.getSettlementStats();
     const roundedTrust = Math.round(this.trustScore);
 
     let crowdedStations = 0;
@@ -2397,6 +2674,8 @@ export class AtosSimulationEngine {
       crowdedStations,
       entryRestrictedStations,
       doorReopenCount: this.doorReopenCount,
+      settlementsAchieved: settlementStats.achieved,
+      settlementsTotal: settlementStats.total,
     };
   }
 
@@ -2445,6 +2724,114 @@ export class AtosSimulationEngine {
         avgDelayMin: list.length > 0 ? Math.round((delaySum / list.length / 60) * 10) / 10 : 0,
         suspendedSections: suspPairsByLine.get(lineId)?.size ?? 0,
       };
+    });
+  }
+
+  private buildShiftCausalReport(failed: boolean): ShiftCausalReport {
+    const kpi = this.computeKpi();
+    const settlementStats = this.missionManager.getSettlementStats();
+    const entryRestrictionCount = this.crowdManager.getEntryRestrictionCount();
+    const peakCrowdPct = this.crowdManager.getPeakCrowdPct();
+
+    const samples = this.timelineSamples.map((s) => ({ ...s }));
+    if (
+      samples.length === 0 ||
+      this.simTimeSec - samples[samples.length - 1].simTimeSec >= 5
+    ) {
+      let peakActiveCrowdPct = 0;
+      for (const cs of Object.values(this.crowdManager.getStates())) {
+        if (cs.crowdPct > peakActiveCrowdPct) peakActiveCrowdPct = cs.crowdPct;
+      }
+      samples.push({
+        simTimeSec: this.simTimeSec,
+        timestampStr: formatClockHHMMSS(this.simTimeSec),
+        onTimeRatePct: kpi.onTimeRatePct,
+        avgDelayMin: kpi.avgDelayMin,
+        trustScore: kpi.trustScore,
+        peakActiveCrowdPct: Math.round(peakActiveCrowdPct),
+        activeIncidentCount: kpi.activeIncidents,
+        scorePoints: kpi.scorePoints,
+      });
+    }
+
+    const turningPoints: string[] = [];
+    if (this.fatalViolation) {
+      turningPoints.push(`重大保安事故（${this.fatalViolation.title}）により即時業務停止となりました。`);
+    }
+    const worstCrowdEvent = this.causalEvents.find((e) => e.kind === 'ENTRY_RESTRICTION');
+    if (worstCrowdEvent) {
+      turningPoints.push(`${worstCrowdEvent.timestampStr} に${worstCrowdEvent.title}が発生し、信頼度と停車時間に波及しました。`);
+    }
+    const firstExpired = this.causalEvents.find((e) => e.kind === 'MISSION_EXPIRED');
+    if (firstExpired && turningPoints.length < 2) {
+      turningPoints.push(`${firstExpired.timestampStr} の「${firstExpired.title}」でコンボが途切れ信頼度が低下しました。`);
+    }
+    const firstAchieved = this.causalEvents.find((e) => e.kind === 'SETTLEMENT_ACHIEVED');
+    if (firstAchieved && turningPoints.length < 2) {
+      turningPoints.push(`${firstAchieved.timestampStr} に${firstAchieved.title}を達成し、現場の回復が軌道に乗りました。`);
+    }
+    if (turningPoints.length === 0) {
+      turningPoints.push(
+        failed
+          ? '障害や混雑への対応遅延が重なり信頼度が低下しました。'
+          : `定時率 ${kpi.onTimeRatePct.toFixed(1)}%・最大混雑 ${Math.round(peakCrowdPct)}% で安定した運行を維持しました。`,
+      );
+    }
+
+    const nextRunTips: string[] = [];
+    if (this.fatalViolation) {
+      nextRunTips.push('安全確認未完了の間は上部ガードを「見習い」または「標準」に保ち、現場報告（安全確認完了）を待ってから再開しましょう。');
+    }
+    if (entryRestrictionCount > 0 || peakCrowdPct >= 78) {
+      nextRunTips.push('主要駅の混雑が70%付近に達したら「ミニダイヤ」で列車の間隔乱れを確認し、臨時特発や先回り折返しを早めに手配しましょう。');
+    }
+    if (kpi.missionsExpired > 0 && nextRunTips.length < 2) {
+      nextRunTips.push('倍速運用時は「自動減速」をONにし、要請発生と同時に「次事象」から余裕を持って1次対応を行いましょう。');
+    }
+    if (
+      settlementStats.total > 0 &&
+      settlementStats.achieved < settlementStats.total &&
+      nextRunTips.length < 2
+    ) {
+      nextRunTips.push('要請の1次解決後も右上ドックの「現場効果 検証中」ゲージを確認し、追加の混雑緩和や列車通過をフォローするとボーナスを回収できます。');
+    }
+    if (kpi.avgDelayMin >= 2.0 && nextRunTips.length < 2) {
+      nextRunTips.push('徐行規制（TSR）の解除忘れや団子運転が遅延を押し上げます。「ミニダイヤ」の赤帯・団子予測を確認して整理しましょう。');
+    }
+    if (nextRunTips.length === 0) {
+      nextRunTips.push('非常に高い安定度です！次は「標準」ガードやより難度の高いシナリオ（SC-04/SC-05）で S+ 評価に挑戦しましょう。');
+    }
+
+    return {
+      samples,
+      events: this.causalEvents.map((e) => ({ ...e })),
+      turningPoints: turningPoints.slice(0, 2),
+      nextRunTips: nextRunTips.slice(0, 2),
+      settlementsAchieved: settlementStats.achieved,
+      settlementsTotal: settlementStats.total,
+    };
+  }
+
+  getLiveShiftReport(): ShiftCausalReport {
+    return this.buildShiftCausalReport(this.gameOver);
+  }
+
+  getLineDiagramData(
+    lineId: LineId,
+    horizonPastSec = 600,
+    horizonFutureSec = 1500,
+  ): LineDiagramSnapshot {
+    return buildLineDiagramSnapshot({
+      lineId,
+      simTimeSec: this.simTimeSec,
+      horizonPastSec,
+      horizonFutureSec,
+      network: this.network,
+      trains: this.trainsListCache,
+      incidents: this.incidentManager.getActiveIncidents(),
+      stationCrowds: this.crowdManager.getStates(),
+      stationHeld: this.stationHeld,
+      trainHistory: this.trainHistory,
     });
   }
 
@@ -2518,6 +2905,7 @@ export class AtosSimulationEngine {
       entryRestrictionCount,
       peakCrowdPct,
       fatalViolation: this.fatalViolation,
+      causalReport: this.buildShiftCausalReport(failed),
     };
   }
 

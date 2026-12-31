@@ -259,6 +259,45 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
     }
   }, [activeIdsKey]);
 
+  const [dismissedAchievedIds, setDismissedAchievedIds] = useState<Set<string>>(() => new Set());
+  const achievedIdsKey = missions
+    .filter((m) => m.status === 'RESOLVED' && m.settlement?.status === 'ACHIEVED')
+    .map((m) => m.id)
+    .join(',');
+  useEffect(() => {
+    if (!achievedIdsKey) return;
+    const ids = achievedIdsKey.split(',').filter(Boolean);
+    const timers: number[] = [];
+    for (const id of ids) {
+      if (dismissedAchievedIds.has(id)) continue;
+      timers.push(
+        window.setTimeout(() => {
+          setDismissedAchievedIds((prev) => {
+            if (prev.has(id)) return prev;
+            const next = new Set(prev);
+            next.add(id);
+            return next;
+          });
+        }, 6000),
+      );
+    }
+    return () => {
+      for (const t of timers) window.clearTimeout(t);
+    };
+  }, [achievedIdsKey, dismissedAchievedIds]);
+
+  const verifyingMissions = missions.filter(
+    (m) => m.status === 'RESOLVED' && m.settlement?.status === 'VERIFYING',
+  );
+  const recentAchievedMissions = missions.filter(
+    (m) =>
+      m.status === 'RESOLVED' &&
+      m.settlement?.status === 'ACHIEVED' &&
+      !dismissedAchievedIds.has(m.id),
+  );
+  const settlementCards = [...recentAchievedMissions, ...verifyingMissions].slice(0, 2);
+  const hasAnyDockContent = activeMissions.length > 0 || settlementCards.length > 0;
+
   const visibleMissions = showAllMissions ? activeMissions : activeMissions.slice(0, 2);
   const overflowCount = Math.max(0, activeMissions.length - 2);
   const topUrgency: MissionUrgency = activeMissions[0]?.urgency ?? 'NORMAL';
@@ -281,7 +320,7 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
     >
       <style>{MISSION_URGENT_STYLES}</style>
       {/* 1. Mission Dock (Top-Right, below map toolbar) */}
-      {activeMissions.length > 0 && (
+      {hasAnyDockContent && (
         <aside
           className={`atos-mission-dock ${isCollapsed ? 'is-collapsed' : 'is-expanded'}`}
           data-tour="mission-dock"
@@ -336,7 +375,9 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                 className="atos-mission-collapsed-label"
                 style={{ fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' }}
               >
-                要請 {activeMissions.length}件
+                {activeMissions.length > 0
+                  ? `要請 ${activeMissions.length}件${verifyingMissions.length > 0 ? ` / 検証 ${verifyingMissions.length}` : ''}`
+                  : `検証 ${verifyingMissions.length}件`}
               </span>
               {overflowCount > 0 && (
                 <span
@@ -1262,6 +1303,59 @@ export const MissionOverlay: React.FC<MissionOverlayProps> = ({
                           })}
                         </div>
                       )}
+                    </section>
+                  );
+                })}
+
+                {/* Stage 2 Settlement Verification Cards */}
+                {settlementCards.map((m) => {
+                  const s = m.settlement;
+                  if (!s) return null;
+                  const isAchieved = s.status === 'ACHIEVED';
+                  const stDef = STATIONS[m.stationId];
+                  return (
+                    <section
+                      key={`settle-${m.id}`}
+                      className={`atos-settlement-card ${isAchieved ? 'is-achieved' : 'is-verifying'}`}
+                      aria-label={isAchieved ? '現場効果達成' : '現場効果 検証中'}
+                    >
+                      <div className="atos-settlement-head">
+                        <span className="atos-settlement-badge">
+                          {isAchieved ? '✓ 現場効果達成' : '現場効果 検証中'}
+                        </span>
+                        <span className="atos-settlement-title">{m.title}</span>
+                        {!isAchieved && (
+                          <span className="atos-settlement-timer tabular">
+                            {formatRemaining(s.remainingSec)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="atos-settlement-goal">
+                        <span>{s.goalLabel}</span>
+                        {stDef && (
+                          <button
+                            type="button"
+                            className="atos-settlement-station-btn"
+                            onClick={() => onFocusStation(m.stationId)}
+                          >
+                            {stDef.nameJa}
+                          </button>
+                        )}
+                      </div>
+                      <div className="atos-settlement-track" aria-hidden="true">
+                        <div
+                          className="atos-settlement-fill"
+                          style={{ width: `${Math.max(0, Math.min(100, s.progressPct))}%` }}
+                        />
+                      </div>
+                      <div className="atos-settlement-foot tabular">
+                        <span>{isAchieved ? s.resultSummary : s.currentValueLabel}</span>
+                        <span className="atos-settlement-bonus">
+                          {isAchieved
+                            ? `+${s.bonusScore}pt 獲得済`
+                            : `達成で +${s.bonusScore}pt / 信頼+${s.bonusTrust}`}
+                        </span>
+                      </div>
                     </section>
                   );
                 })}

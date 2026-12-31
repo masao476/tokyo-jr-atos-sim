@@ -57,6 +57,7 @@ export interface TopCommandBarProps {
   onOpenScenarioModal: () => void;
   onOpenManualIncident: () => void;
   onOpenTutorial: () => void;
+  onOpenShiftReport?: () => void;
   onFocusIncident: (incident: IncidentState) => void;
 }
 
@@ -112,6 +113,7 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
   onOpenScenarioModal,
   onOpenManualIncident,
   onOpenTutorial,
+  onOpenShiftReport,
   onFocusIncident,
 }) => {
   const [soundOpen, setSoundOpen] = useState(false);
@@ -325,7 +327,20 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
               <span className="atos-kpi-label">本数</span>
               <span className="atos-kpi-value">{kpi.activeTrains}</span>
             </div>
-            <div className="atos-kpi-item atos-kpi-score" title={`指令スコア / 最大コンボ ×${kpi.maxCombo}`}>
+            <div
+              className="atos-kpi-item atos-kpi-score"
+              role={onOpenShiftReport ? 'button' : undefined}
+              tabIndex={onOpenShiftReport ? 0 : undefined}
+              style={onOpenShiftReport ? { cursor: 'pointer' } : undefined}
+              title={`指令スコア / 最大コンボ ×${kpi.maxCombo}（クリックで運行推移・因果レポートを表示）`}
+              onClick={() => onOpenShiftReport?.()}
+              onKeyDown={(e) => {
+                if (onOpenShiftReport && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  onOpenShiftReport();
+                }
+              }}
+            >
               <span className="atos-kpi-label">スコア</span>
               <span className="atos-kpi-value atos-score-combo-line">
                 <span>{kpi.scorePoints.toLocaleString('ja-JP')}</span>

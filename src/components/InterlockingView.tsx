@@ -2344,6 +2344,7 @@ export function InterlockingView({
                     remainingSec={getBlockerRemainingSec(resumeBlockers[0])}
                     onBlockedNotice={onSafetyBlockedNotice}
                     dataSafetyRole="il-resume-train"
+                    prefixLabel={targetTrain.trainNumber}
                     className="atos-il-action-btn"
                     title={
                       hasFatalBlocker
@@ -2695,6 +2696,7 @@ export function InterlockingView({
                   remainingSec={getBlockerRemainingSec(routeBlocker)}
                   onBlockedNotice={onSafetyBlockedNotice}
                   dataSafetyRole="il-manual-route"
+                  prefixLabel={r.label}
                   className="atos-il-route-btn atos-il-route-btn--hazard"
                   title={`${r.label} (${r.id}) | ⛔ ${routeBlocker.title}`}
                   onExecute={() =>

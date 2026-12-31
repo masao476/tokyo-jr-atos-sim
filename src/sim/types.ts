@@ -828,6 +828,34 @@ export interface ScriptedMissionDef {
   manualSteps?: ManualMissionStep[];
 }
 
+/** 2段階決着ミッション（Stage 2 現場効果検証）目標種別（Phase 2） */
+export type SettlementGoalKind =
+  | 'EXTRA_ARRIVAL'
+  | 'CROWD_DROP'
+  | 'FLOW_RECOVERY'
+  | 'CONTAINMENT';
+
+/** 2段階決着ミッションの現場効果検証状態（Phase 2） */
+export interface MissionSettlement {
+  goalKind: SettlementGoalKind;
+  goalLabel: string;
+  status: 'VERIFYING' | 'ACHIEVED' | 'PARTIAL';
+  startedAtSec: number;
+  durationSec: number;
+  remainingSec: number;
+  progressPct: number;
+  currentValueLabel: string;
+  bonusScore: number;
+  bonusTrust: number;
+  baselineCrowdPct?: number;
+  targetCrowdPct?: number;
+  baselineTrainPassCount?: number;
+  targetTrainPassCount?: number;
+  baselineSafetyViolations?: number;
+  completedAtSec?: number;
+  resultSummary?: string;
+}
+
 /** 実行中・履歴の指令要請ミッション */
 export interface DispatchMission {
   id: string;
@@ -849,6 +877,7 @@ export interface DispatchMission {
   manualMatchCommands?: Array<DispatchCommand['type']>;
   manualSteps?: ManualMissionStep[];
   outcomeText?: string;
+  settlement?: MissionSettlement;
 }
 
 /** マップ上スコア・信頼度ポップアップ表示イベント */
@@ -967,6 +996,118 @@ export interface ScenarioResult {
   peakCrowdPct: number;
   /** 一発アウト重大保安事故の原因情報（Upgrade v4） */
   fatalViolation?: FatalSafetyViolation | null;
+  /** シフト因果タイムライン・振り返りレポート（Phase 2） */
+  causalReport?: ShiftCausalReport;
+}
+
+/** 運行推移タイムラインサンプル（Phase 2） */
+export interface ShiftTimelineSample {
+  simTimeSec: number;
+  timestampStr: string;
+  onTimeRatePct: number;
+  avgDelayMin: number;
+  trustScore: number;
+  peakActiveCrowdPct: number;
+  activeIncidentCount: number;
+  scorePoints: number;
+}
+
+/** 因果イベント種別（Phase 2） */
+export type ShiftCausalEventKind =
+  | 'INCIDENT_START'
+  | 'INCIDENT_CLEAR'
+  | 'DISPATCH_KEY'
+  | 'MISSION_RESOLVED'
+  | 'MISSION_EXPIRED'
+  | 'SETTLEMENT_ACHIEVED'
+  | 'ENTRY_RESTRICTION'
+  | 'RESTRICTION_CLEAR'
+  | 'FATAL_VIOLATION';
+
+/** 因果タイムラインイベント（Phase 2） */
+export interface ShiftCausalEvent {
+  id: string;
+  simTimeSec: number;
+  timestampStr: string;
+  kind: ShiftCausalEventKind;
+  tone: 'INFO' | 'GOOD' | 'WARN' | 'BAD';
+  title: string;
+  detail: string;
+  lineId?: LineId | null;
+  stationId?: string | null;
+  impactTag?: string;
+}
+
+/** シフト因果タイムライン＆診断レポート（Phase 2） */
+export interface ShiftCausalReport {
+  samples: ShiftTimelineSample[];
+  events: ShiftCausalEvent[];
+  turningPoints: string[];
+  nextRunTips: string[];
+  settlementsAchieved: number;
+  settlementsTotal: number;
+}
+
+/** 1路線ミニダイヤ図 座標点（Phase 2） */
+export interface DiagramPoint {
+  simTimeSec: number;
+  posIdx: number;
+  held?: boolean;
+  delayed?: boolean;
+}
+
+/** 1路線ミニダイヤ図 列車スジ（Phase 2） */
+export interface DiagramTrainTrack {
+  trainId: string;
+  trainNumber: string;
+  lineId: LineId;
+  direction: DirectionId;
+  trainType: TrainType;
+  delayMin: number;
+  state: TrainRunState;
+  isExtra: boolean;
+  shortTurnStationId: string | null;
+  yieldForOvertake: boolean;
+  currentPosIdx: number;
+  history: DiagramPoint[];
+  projected: DiagramPoint[];
+}
+
+/** 1路線ミニダイヤ図 障害帯（Phase 2） */
+export interface DiagramIncidentBand {
+  incidentId: string;
+  title: string;
+  fromPosIdx: number;
+  toPosIdx: number;
+  startSec: number;
+  endSec: number;
+  severity: IncidentSeverity;
+  protectionRadio: boolean;
+}
+
+/** 1路線ミニダイヤ図 団子運転予測マーカー（Phase 2） */
+export interface DiagramBunchingAlert {
+  stationId: string;
+  posIdx: number;
+  simTimeSec: number;
+  direction: DirectionId;
+  trainNumbers: [string, string];
+  headwaySec: number;
+}
+
+/** 1路線ミニダイヤ図スナップショット（Phase 2） */
+export interface LineDiagramSnapshot {
+  lineId: LineId;
+  isLoop: boolean;
+  simTimeSec: number;
+  windowStartSec: number;
+  windowEndSec: number;
+  stationIds: string[];
+  tracks: DiagramTrainTrack[];
+  incidentBands: DiagramIncidentBand[];
+  bunchingAlerts: DiagramBunchingAlert[];
+  stationCrowds: Record<string, StationCrowdState>;
+  stationHeld: Record<string, boolean>;
 }
 
 /** 運行KPI集計スナップショット */
@@ -992,6 +1133,10 @@ export interface KpiSnapshot {
   entryRestrictedStations: number;
   /** 混雑によるドア再開閉の累計回数（Upgrade v4） */
   doorReopenCount?: number;
+  /** 2段階決着ミッション 現場効果検証達成数（Phase 2） */
+  settlementsAchieved?: number;
+  /** 2段階決着ミッション 現場効果検証総数（Phase 2） */
+  settlementsTotal?: number;
 }
 
 /** 路線別サマリー */

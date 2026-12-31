@@ -21,11 +21,13 @@ import type {
   ManualMissionStep,
   MissionChoice,
   MissionKind,
+  MissionSettlement,
   MissionUrgency,
   RadioCategory,
   ScenarioDef,
   ScorePopupEvent,
   ScriptedMissionDef,
+  SettlementGoalKind,
   SpeechQueueItem,
   ThroughServiceKey,
   TrackNetwork,
@@ -40,9 +42,16 @@ import { getValidDirectionsForDepot, resolveDepotSpawnStationId } from './dispat
 // 1. Exported Result Types & Tuning Constants
 // ============================================================================
 
+export interface SettlementEvalContext {
+  stationPassCounts: ReadonlyMap<string, number>;
+  stationExtraArrivalCounts: ReadonlyMap<string, number>;
+  safetyViolations: number;
+}
+
 export interface MissionStepResult {
   newMissions: DispatchMission[];
   expiredMissions: DispatchMission[];
+  achievedSettlements: DispatchMission[];
   trustDelta: number;
   scoreDelta: number;
   audioEvents: AudioEvent[];
@@ -53,6 +62,7 @@ export interface MissionStepResult {
     lineId: LineId | null;
     stationId: string | null;
     text: string;
+    tone?: 'NORMAL' | 'POSITIVE' | 'CRITICAL';
   }>;
 }
 
@@ -291,6 +301,7 @@ function cloneMission(mission: DispatchMission): DispatchMission {
       ? [...mission.manualMatchCommands]
       : undefined,
     manualSteps: mission.manualSteps?.map(cloneManualStep),
+    settlement: mission.settlement ? { ...mission.settlement } : undefined,
   };
 }
 
@@ -598,24 +609,160 @@ export class MissionManager {
     };
   }
 
-  /** 1ステップ分のスクリプト要請発火・期限減算・失効・動的混雑要請生成を行う */
+  getSettlementStats(): { achieved: number; total: number; verifying: number } {
+    let achieved = 0;
+    let total = 0;
+    let verifying = 0;
+    for (const mission of this.missions) {
+      const s = mission.settlement;
+      if (!s) continue;
+      total += 1;
+      if (s.status === 'ACHIEVED') achieved += 1;
+      else if (s.status === 'VERIFYING') verifying += 1;
+    }
+    return { achieved, total, verifying };
+  }
+
+  private createSettlement(
+    mission: DispatchMission,
+    choice: MissionChoice | undefined,
+    simTimeSec: number,
+    crowdManager?: CrowdManager,
+    settlementCtx?: SettlementEvalContext,
+  ): MissionSettlement | undefined {
+    // 消極・信頼低下の選択には第2段階ボーナス検証を付けない
+    if (choice && choice.trustDelta < 0) return undefined;
+
+    const cmdTypes = new Set<DispatchCommand['type']>();
+    if (choice) {
+      for (const c of choice.commands) cmdTypes.add(c.type);
+    } else if (mission.manualSteps && mission.manualSteps.length > 0) {
+      for (const st of mission.manualSteps) {
+        for (const ct of st.commandTypes) cmdTypes.add(ct);
+      }
+    } else if (mission.manualMatchCommands) {
+      for (const ct of mission.manualMatchCommands) cmdTypes.add(ct);
+    }
+
+    const baseCrowd = Math.round(crowdManager?.getState(mission.stationId)?.crowdPct ?? 55);
+    const basePass = settlementCtx?.stationPassCounts.get(mission.stationId) ?? 0;
+    const baseViolations = settlementCtx?.safetyViolations ?? 0;
+
+    let goalKind: SettlementGoalKind = 'CONTAINMENT';
+    if (cmdTypes.has('DISPATCH_EXTRA') || choice?.id === 'extra-dispatch') {
+      goalKind = 'EXTRA_ARRIVAL';
+    } else if (
+      mission.kind === 'CROWD_RELIEF' ||
+      choice?.id === 'crowd-guidance' ||
+      cmdTypes.has('CHANGE_PLATFORM') ||
+      cmdTypes.has('SHORT_TURN')
+    ) {
+      goalKind = 'CROWD_DROP';
+    } else if (
+      cmdTypes.has('RESUME_STATION') ||
+      cmdTypes.has('RESUME_SECTION') ||
+      cmdTypes.has('RESUME_TRAIN') ||
+      (choice?.commands.some((c) => c.type === 'SET_TSR' && c.speedKmh === null) ?? false)
+    ) {
+      goalKind = 'FLOW_RECOVERY';
+    }
+
+    if (goalKind === 'EXTRA_ARRIVAL') {
+      const targetCrowd = Math.min(72, Math.max(45, baseCrowd - 8));
+      const baseExtra = settlementCtx?.stationExtraArrivalCounts.get(mission.stationId) ?? 0;
+      return {
+        goalKind,
+        goalLabel: `臨時列車到着 または 混雑 ${targetCrowd}% 以下へ緩和`,
+        status: 'VERIFYING',
+        startedAtSec: simTimeSec,
+        durationSec: 150,
+        remainingSec: 150,
+        progressPct: 0,
+        currentValueLabel: `現在混雑 ${baseCrowd}% / 臨時着 ${0}本`,
+        bonusScore: 150,
+        bonusTrust: 4,
+        baselineCrowdPct: baseCrowd,
+        targetCrowdPct: targetCrowd,
+        baselineTrainPassCount: baseExtra,
+        targetTrainPassCount: baseExtra + 1,
+        baselineSafetyViolations: baseViolations,
+      };
+    }
+
+    if (goalKind === 'CROWD_DROP') {
+      const targetCrowd = Math.min(72, Math.max(42, baseCrowd - 6));
+      return {
+        goalKind,
+        goalLabel: baseCrowd < 60
+          ? '規制なし・混雑 60% 未満を60秒維持'
+          : `入場規制なし・混雑 ${targetCrowd}% 以下へ緩和`,
+        status: 'VERIFYING',
+        startedAtSec: simTimeSec,
+        durationSec: baseCrowd < 60 ? 60 : 120,
+        remainingSec: baseCrowd < 60 ? 60 : 120,
+        progressPct: 0,
+        currentValueLabel: `現在混雑 ${baseCrowd}%（目標 ${targetCrowd}%以下）`,
+        bonusScore: 130,
+        bonusTrust: 3,
+        baselineCrowdPct: baseCrowd,
+        targetCrowdPct: targetCrowd,
+        baselineSafetyViolations: baseViolations,
+      };
+    }
+
+    if (goalKind === 'FLOW_RECOVERY') {
+      return {
+        goalKind,
+        goalLabel: '無事故で列車 2 本以上の通過・到着を確認',
+        status: 'VERIFYING',
+        startedAtSec: simTimeSec,
+        durationSec: 120,
+        remainingSec: 120,
+        progressPct: 0,
+        currentValueLabel: '再開後通過 0 / 2本',
+        bonusScore: 140,
+        bonusTrust: 4,
+        baselineTrainPassCount: basePass,
+        targetTrainPassCount: basePass + 2,
+        baselineSafetyViolations: baseViolations,
+      };
+    }
+
+    return {
+      goalKind: 'CONTAINMENT',
+      goalLabel: '90秒間 入場規制ゼロ・保安違反ゼロを維持',
+      status: 'VERIFYING',
+      startedAtSec: simTimeSec,
+      durationSec: 90,
+      remainingSec: 90,
+      progressPct: 0,
+      currentValueLabel: '安定維持 0 / 90秒',
+      bonusScore: 120,
+      bonusTrust: 3,
+      baselineSafetyViolations: baseViolations,
+    };
+  }
+
+  /** 1ステップ分のスクリプト要請発火・期限減算・失効・第2段階検証・動的混雑要請生成を行う */
   step(
     dtSec: number,
     simTimeSec: number,
     crowdManager: CrowdManager,
     trainsById: Record<string, TrainState>,
     activeIncidents: IncidentState[],
-    network?: TrackNetwork
+    network?: TrackNetwork,
+    settlementCtx?: SettlementEvalContext,
   ): MissionStepResult {
     const newMissions: DispatchMission[] = [];
     const expiredMissions: DispatchMission[] = [];
+    const achievedSettlements: DispatchMission[] = [];
     const audioEvents: AudioEvent[] = [];
     const speechItems: SpeechQueueItem[] = [];
     const popups: ScorePopupEvent[] = [];
     const logs: MissionStepResult['logs'] = [];
 
     let trustDelta = 0;
-    const scoreDelta = 0;
+    let scoreDelta = 0;
     const validDt = Number.isFinite(dtSec) && dtSec > 0 ? dtSec : 0;
 
     // 1) 既存アクティブミッションの残り時間を減算し、期限超過を処理
@@ -660,7 +807,123 @@ export class MissionManager {
           lineId: mission.lineId,
           stationId: mission.stationId,
           text: `【期限超過】${mission.title}（${stationLabel}）が時間切れとなり、ホーム混雑が+${EXPIRED_CROWD_SPIKE_PCT}%悪化しました。`,
+          tone: 'CRITICAL',
         });
+      }
+    }
+
+    // 1.5) 2段階決着ミッション（Stage 2 現場効果検証）進行評価
+    if (validDt > 0) {
+      for (const mission of this.missions) {
+        const s = mission.settlement;
+        if (mission.status !== 'RESOLVED' || !s || s.status !== 'VERIFYING') continue;
+
+        s.remainingSec = Math.max(0, s.remainingSec - validDt);
+        const elapsedSec = Math.max(0, s.durationSec - s.remainingSec);
+        const crowdState = crowdManager.getState(mission.stationId);
+        const curCrowd = Math.round(crowdState?.crowdPct ?? 0);
+        const entryRestricted = Boolean(crowdState?.entryRestricted);
+        const curViolations = settlementCtx?.safetyViolations ?? 0;
+        const violatedSinceStart = curViolations > (s.baselineSafetyViolations ?? 0);
+
+        let achieved = false;
+        let failedEarly = false;
+
+        if (s.goalKind === 'EXTRA_ARRIVAL') {
+          const curExtra = settlementCtx?.stationExtraArrivalCounts.get(mission.stationId) ?? 0;
+          const extraArrived = Math.max(0, curExtra - (s.baselineTrainPassCount ?? 0));
+          const targetCrowd = s.targetCrowdPct ?? 70;
+          const baseCrowd = s.baselineCrowdPct ?? Math.max(targetCrowd + 8, curCrowd);
+          const dropDenom = Math.max(1, baseCrowd - targetCrowd);
+          const dropPct = Math.max(0, Math.min(100, ((baseCrowd - curCrowd) / dropDenom) * 100));
+          s.progressPct = extraArrived >= 1 || curCrowd <= targetCrowd ? 100 : Math.round(dropPct);
+          s.currentValueLabel = `現在混雑 ${curCrowd}%（目標 ${targetCrowd}%以下）/ 臨時着 ${extraArrived}本`;
+          achieved = s.progressPct >= 100 && !entryRestricted;
+        } else if (s.goalKind === 'CROWD_DROP') {
+          const baseCrowd = s.baselineCrowdPct ?? 70;
+          const targetCrowd = s.targetCrowdPct ?? 60;
+          if (baseCrowd < 60) {
+            const pct = curCrowd < 60 && !entryRestricted
+              ? Math.round((elapsedSec / Math.max(1, s.durationSec)) * 100)
+              : 0;
+            s.progressPct = Math.min(100, pct);
+            s.currentValueLabel = `現在混雑 ${curCrowd}%（60%未満維持 ${Math.round(elapsedSec)}/${s.durationSec}秒）`;
+            achieved = s.remainingSec <= 0 && curCrowd < 60 && !entryRestricted;
+          } else {
+            const denom = Math.max(1, baseCrowd - targetCrowd);
+            const dropPct = Math.max(0, Math.min(100, ((baseCrowd - curCrowd) / denom) * 100));
+            s.progressPct = Math.round(dropPct);
+            s.currentValueLabel = `現在混雑 ${curCrowd}%（目標 ${targetCrowd}%以下）`;
+            achieved = !entryRestricted && curCrowd <= targetCrowd;
+          }
+        } else if (s.goalKind === 'FLOW_RECOVERY') {
+          const curPass = settlementCtx?.stationPassCounts.get(mission.stationId) ?? 0;
+          const passed = Math.max(0, curPass - (s.baselineTrainPassCount ?? 0));
+          const needed = Math.max(1, (s.targetTrainPassCount ?? 2) - (s.baselineTrainPassCount ?? 0));
+          s.progressPct = Math.min(100, Math.round((passed / needed) * 100));
+          s.currentValueLabel = `再開後通過 ${Math.min(passed, needed)} / ${needed}本`;
+          if (violatedSinceStart) failedEarly = true;
+          else achieved = passed >= needed;
+        } else {
+          // CONTAINMENT
+          if (violatedSinceStart || entryRestricted) {
+            failedEarly = true;
+          }
+          s.progressPct = Math.min(100, Math.round((elapsedSec / Math.max(1, s.durationSec)) * 100));
+          s.currentValueLabel = `安定維持 ${Math.round(elapsedSec)} / ${s.durationSec}秒`;
+          achieved = !failedEarly && s.remainingSec <= 0;
+        }
+
+        const stationLabel = formatStationLabel(mission.stationId);
+        const coords = getStationCoords(mission.stationId);
+
+        if (achieved) {
+          s.status = 'ACHIEVED';
+          s.progressPct = 100;
+          s.completedAtSec = simTimeSec;
+          s.resultSummary = `${stationLabel}で現場効果を確認しました（+${s.bonusScore}pt / 信頼+${s.bonusTrust}）`;
+          scoreDelta += s.bonusScore;
+          trustDelta += s.bonusTrust;
+          achievedSettlements.push(mission);
+
+          audioEvents.push('RECOVERY_CHIME');
+          popups.push({
+            id: this.nextId('popup'),
+            x: coords.x,
+            y: coords.y - 28,
+            text: `+${s.bonusScore} 現場効果達成`,
+            tone: 'GOOD',
+            createdAtSimSec: simTimeSec,
+            durationRealSec: POPUP_DURATION_REAL_SEC,
+          });
+          logs.push({
+            category: 'STATION',
+            lineId: mission.lineId,
+            stationId: mission.stationId,
+            text: `【現場効果達成】${mission.title}（${stationLabel}）の検証目標を達成！ボーナス +${s.bonusScore}pt / 信頼+${s.bonusTrust}`,
+            tone: 'POSITIVE',
+          });
+          speechItems.push({
+            id: this.nextId('speech'),
+            category: 'STATION',
+            priority: 'NORMAL',
+            speakerRole: inferSpeakerRole(mission.requester, mission.kind, 'NORMAL'),
+            text: `${stationLabel}より報告。先ほどの手配で現場の改善を確認しました。ありがとうございました。`,
+            simTimeSec,
+          });
+        } else if (failedEarly || s.remainingSec <= 0) {
+          s.status = 'PARTIAL';
+          s.completedAtSec = simTimeSec;
+          s.resultSummary = failedEarly
+            ? '検証期間中に規制・違反が発生したため部分評価で終了しました。'
+            : '検証期間内に目標値へ届かず部分評価で終了しました。';
+          logs.push({
+            category: 'ATOS',
+            lineId: mission.lineId,
+            stationId: mission.stationId,
+            text: `【効果検証終了】${mission.title}（${stationLabel}）：${s.resultSummary}`,
+          });
+        }
       }
     }
 
@@ -769,6 +1032,7 @@ export class MissionManager {
     return {
       newMissions,
       expiredMissions,
+      achievedSettlements,
       trustDelta,
       scoreDelta,
       audioEvents,
@@ -992,7 +1256,9 @@ export class MissionManager {
     simTimeSec: number,
     comboBefore: number,
     dispatchFn: (cmd: DispatchCommand) => DispatchResult,
-    network: TrackNetwork
+    network: TrackNetwork,
+    crowdManager?: CrowdManager,
+    settlementCtx?: SettlementEvalContext,
   ): MissionResolveResult {
     const mission = this.missions.find((m) => m.id === missionId);
     if (!mission || (mission.status !== 'ACTIVE' && mission.status !== 'MANUAL_TRACKING')) {
@@ -1191,6 +1457,13 @@ export class MissionManager {
 
     mission.status = 'RESOLVED';
     mission.selectedChoiceId = choice.id;
+    mission.settlement = this.createSettlement(
+      mission,
+      choice,
+      simTimeSec,
+      crowdManager,
+      settlementCtx,
+    );
 
     const scoreDelta = Math.round(choice.rewardScore * (1 + comboBefore * COMBO_SCORE_STEP));
     const trustDelta = choice.trustDelta;
@@ -1288,7 +1561,9 @@ export class MissionManager {
     matched: DispatchMission,
     simTimeSec: number,
     comboBefore: number,
-    fromManualSteps: boolean
+    fromManualSteps: boolean,
+    crowdManager?: CrowdManager,
+    settlementCtx?: SettlementEvalContext,
   ): MissionResolveResult {
     const manualChoice = matched.choices.find((c) => c.isManualMode);
     const baseReward = manualChoice ? manualChoice.rewardScore : 200;
@@ -1299,6 +1574,13 @@ export class MissionManager {
 
     matched.status = 'RESOLVED';
     matched.outcomeText = fromManualSteps ? '手動全手順達成！' : '手動指令成功！';
+    matched.settlement = this.createSettlement(
+      matched,
+      undefined,
+      simTimeSec,
+      crowdManager,
+      settlementCtx,
+    );
 
     const crowdReliefs: Array<{ stationId: string; pct: number }> =
       matched.kind === 'CROWD_RELIEF'
@@ -1356,7 +1638,9 @@ export class MissionManager {
     result: DispatchResult,
     simTimeSec: number,
     comboBefore: number,
-    trainsById?: Record<string, TrainState>
+    trainsById?: Record<string, TrainState>,
+    crowdManager?: CrowdManager,
+    settlementCtx?: SettlementEvalContext,
   ): MissionResolveResult | null {
     if (!result.ok) return null;
 
@@ -1406,11 +1690,25 @@ export class MissionManager {
           };
         }
 
-        return this.finalizeManualResolution(mission, simTimeSec, comboBefore, true);
+        return this.finalizeManualResolution(
+          mission,
+          simTimeSec,
+          comboBefore,
+          true,
+          crowdManager,
+          settlementCtx,
+        );
       }
 
       if (doesCommandMatchMission(cmd, mission, trainsById)) {
-        return this.finalizeManualResolution(mission, simTimeSec, comboBefore, false);
+        return this.finalizeManualResolution(
+          mission,
+          simTimeSec,
+          comboBefore,
+          false,
+          crowdManager,
+          settlementCtx,
+        );
       }
     }
 
