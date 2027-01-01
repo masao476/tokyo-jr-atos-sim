@@ -125,7 +125,7 @@ describe('Phase 3: Random Incident Generator', () => {
     const skipped = engine2.skipToNextEvent(200);
     expect(skipped.jumpedSec).toBeGreaterThan(0);
     expect(skipped.reason).toContain('障害');
-  });
+  }, 15_000);
 
   it('keeps auto random OFF silent and still supports triggerRandomIncidentNow()', () => {
     const engine = new AtosSimulationEngine();

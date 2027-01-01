@@ -587,6 +587,16 @@
   white-space: nowrap;
 }
 
+@media (max-width: 1360px) {
+  .atos-view-tab {
+    padding: 3px 6px;
+    gap: 3px;
+  }
+  .atos-view-tab .atos-kbd {
+    display: none;
+  }
+}
+
 /* ==========================================================================
    4. Left Dock: Train List Panel
    ========================================================================== */

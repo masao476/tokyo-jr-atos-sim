@@ -7,7 +7,8 @@ import { createRoot } from 'react-dom/client';
 import './styles/tokens.css';
 import './styles/layout.css';
 import './styles/panels.css';
-import { App } from './App';
+import './styles/lite.css';
+import { RootShell } from './RootShell';
 
 const rootEl = document.getElementById('root');
 if (!rootEl) {
@@ -16,6 +17,6 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <RootShell />
   </StrictMode>,
 );

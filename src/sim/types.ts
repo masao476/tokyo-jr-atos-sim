@@ -164,7 +164,10 @@ export type AudioEvent =
   | 'MISSION_URGENT_PULSE'
   | 'FATAL_ACCIDENT'
   | 'RECOVERY_CHIME'
-  | 'ALL_CLEAR_JINGLE';
+  | 'ALL_CLEAR_JINGLE'
+  | 'DEPARTURE_MELODY'
+  | 'DOOR_CLOSE'
+  | 'RADIO_ROGER_BEEP';
 
 /** 無線・運行ログカテゴリ */
 export type RadioCategory =

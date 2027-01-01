@@ -23,6 +23,7 @@ export interface TrainListPanelProps {
   onSelectLine: (lineId: LineId | 'ALL') => void;
   onSelectTrain: (train: TrainState) => void;
   onCollapse?: () => void;
+  onSwitchToLite?: () => void;
 }
 
 type SortMode = 'PRIORITY' | 'LINE' | 'NUMBER';
@@ -70,6 +71,7 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
   onSelectLine,
   onSelectTrain,
   onCollapse,
+  onSwitchToLite,
 }) => {
   const [query, setQuery] = useState('');
   const [sortMode, setSortMode] = useState<SortMode>('PRIORITY');
@@ -135,16 +137,28 @@ export const TrainListPanel: React.FC<TrainListPanelProps> = ({
           <span>路線・在線一覧</span>
           <span className="atos-panel-count tabular">{filteredTrains.length}本</span>
         </div>
-        {onCollapse && (
-          <button
-            type="button"
-            className="atos-btn atos-btn--xs atos-btn--ghost"
-            onClick={onCollapse}
-            title="左パネルを閉じる"
-          >
-            ◀
-          </button>
-        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {onSwitchToLite && (
+            <button
+              type="button"
+              className="atos-btn atos-btn--xs"
+              onClick={onSwitchToLite}
+              title="初心者向け「ぼくは鉄道指令員（かんたん版）」へ切り替え"
+            >
+              かんたん版
+            </button>
+          )}
+          {onCollapse && (
+            <button
+              type="button"
+              className="atos-btn atos-btn--xs atos-btn--ghost"
+              onClick={onCollapse}
+              title="左パネルを閉じる"
+            >
+              ◀
+            </button>
+          )}
+        </div>
       </div>
 
       {/* All 11 Line Summary Chips */}

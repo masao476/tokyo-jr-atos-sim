@@ -201,7 +201,11 @@ function categoryToSpeakerRole(category: RadioCategory): SpeechQueueItem['speake
   }
 }
 
-export function App(): React.ReactElement {
+export interface AppProps {
+  onSwitchToLite?: () => void;
+}
+
+export function App({ onSwitchToLite }: AppProps = {}): React.ReactElement {
   const engineRef = useRef<AtosSimulationEngine | null>(null);
   const soundRef = useRef<AtosSoundEngine | null>(null);
   const voiceRef = useRef<AtosRadioVoice | null>(null);
@@ -299,9 +303,15 @@ export function App(): React.ReactElement {
     if (!voice) return;
     voice.setStateListener((st) => {
       setActiveSpeechText(st.speaking ? st.currentText : null);
+      if (st.speaking) {
+        soundRef.current?.startRadioCarrierBed();
+      } else {
+        soundRef.current?.stopRadioCarrierBed();
+      }
     });
     return () => {
       voice.setStateListener(null);
+      soundRef.current?.stopRadioCarrierBed();
     };
   }, []);
 
@@ -1277,6 +1287,7 @@ export function App(): React.ReactElement {
             onSelectLine={setSelectedLineId}
             onSelectTrain={handleSelectTrainObj}
             onCollapse={() => setLeftCollapsed(true)}
+            onSwitchToLite={onSwitchToLite}
           />
         )}
 
@@ -1285,14 +1296,26 @@ export function App(): React.ReactElement {
           <div className="atos-center-bar">
             <div className="atos-center-bar-group">
               {leftCollapsed && (
-                <button
-                  type="button"
-                  className="atos-btn atos-btn--xs"
-                  onClick={() => setLeftCollapsed(false)}
-                  title="左パネル（在線一覧）を開く"
-                >
-                  ▶ 一覧
-                </button>
+                <>
+                  <button
+                    type="button"
+                    className="atos-btn atos-btn--xs"
+                    onClick={() => setLeftCollapsed(false)}
+                    title="左パネル（在線一覧）を開く"
+                  >
+                    ▶ 一覧
+                  </button>
+                  {onSwitchToLite && (
+                    <button
+                      type="button"
+                      className="atos-btn atos-btn--xs"
+                      onClick={onSwitchToLite}
+                      title="初心者向け「ぼくは鉄道指令員（かんたん版）」へ切り替え"
+                    >
+                      かんたん版
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"

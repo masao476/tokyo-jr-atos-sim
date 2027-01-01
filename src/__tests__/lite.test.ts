@@ -1,0 +1,333 @@
+/**
+ * TOKYO ATOS LITE & Japanese Radio TTS Unit/Integration Tests
+ * (src/__tests__/lite.test.ts)
+ */
+
+import { describe, expect, it } from 'vitest';
+import {
+  castVoicesByRole,
+  formatJapaneseRailSpeech,
+  formatTrainCallsignJa,
+  scoreJapaneseVoiceQuality,
+  type VoiceDescriptor,
+} from '../audio/jpRailSpeech';
+import { LiteController } from '../lite/liteController';
+import { LITE_STAGES, buildLiteCustomRandomStage } from '../lite/liteStages';
+
+function advanceLiteSim(
+  ctrl: LiteController,
+  targetSimSec: number,
+  options?: { keepAlive?: boolean },
+): void {
+  const startElapsed = ctrl.getSnapshot().elapsedSec;
+  ctrl.setSpeedMultiplier(8);
+  for (let i = 0; i < Math.ceil(targetSimSec / 2) + 20; i += 1) {
+    const snap = ctrl.getSnapshot();
+    if (snap.status !== 'RUNNING') break;
+    if (snap.elapsedSec - startElapsed >= targetSimSec) break;
+    if (options?.keepAlive) {
+      for (const s of snap.strips) {
+        if (s.stressPct >= 55 && s.phase !== 'SAFETY_WAIT') {
+          const act = s.actions.find(
+            (a) =>
+              a.kind === 'EXTEND_HOLD' ||
+              a.kind === 'CLEAR_APPROACH' ||
+              a.kind === 'PRECLEAR_DEPART',
+          );
+          if (act) ctrl.executeAction(act);
+        }
+      }
+    }
+    ctrl.tick(0.25);
+  }
+}
+
+describe('jpRailSpeech — Japanese Railway TTS Formatter & Voice Casting', () => {
+  it('converts JR train numbers into authentic phonetic callsigns', () => {
+    expect(formatTrainCallsignJa('104', 'G')).toBe('ひとまるよん、ジー');
+    expect(formatTrainCallsignJa('1803', 'T')).toBe('ひとはちまるさん、ティー');
+
+    const speech = formatJapaneseRailSpeech('104G、新宿14番線、出発進行！');
+    expect(speech).toContain('ひとまるよん、ジー');
+    expect(speech).toContain('しゅっぱつ しんこう');
+    expect(speech).toContain('ばんせん');
+    expect(speech).not.toContain('104G');
+  });
+
+  it('normalizes railway units (km/h and m/s) and tricky Tokyo station kanji/acronyms', () => {
+    expect(formatJapaneseRailSpeech('規制速度 25km/h、風速 22m/s')).toBe(
+      '規制速度 にじゅうごキロ、風速22メートル',
+    );
+    expect(formatJapaneseRailSpeech('瞬間最大 21.8m/s')).toBe('瞬間最大 風速21.8メートル');
+    expect(formatJapaneseRailSpeech('D-ATC作動、ATS-P確認')).toContain('デジタル エーティーシー');
+    expect(formatJapaneseRailSpeech('D-ATC作動、ATS-P確認')).toContain('エーティーエス ピー');
+
+    const stations = formatJapaneseRailSpeech('蛇窪信号場〜御茶ノ水・鶯谷で防護無線発報');
+    expect(stations).toContain('へびくぼ しんごうじょう');
+    expect(stations).toContain('おちゃのみず');
+    expect(stations).toContain('うぐいすだに');
+    expect(stations).toContain('ぼうごむせん');
+    expect(stations).not.toContain('〜');
+    expect(stations).not.toContain('・');
+  });
+
+  it('ranks Natural/Neural/Google ja-JP voices above legacy and non-Japanese voices', () => {
+    const enVoice: VoiceDescriptor = {
+      voiceURI: 'en-1',
+      name: 'Google US English Natural',
+      lang: 'en-US',
+    };
+    const legacyJa: VoiceDescriptor = {
+      voiceURI: 'ja-legacy',
+      name: 'Kyoko',
+      lang: 'ja-JP',
+      localService: true,
+    };
+    const googleJa: VoiceDescriptor = {
+      voiceURI: 'ja-google',
+      name: 'Google 日本語',
+      lang: 'ja-JP',
+    };
+    const naturalJa: VoiceDescriptor = {
+      voiceURI: 'ja-natural',
+      name: 'Microsoft Nanami Online (Natural) - Japanese (Japan)',
+      lang: 'ja-JP',
+    };
+
+    expect(scoreJapaneseVoiceQuality(enVoice)).toBe(0);
+    expect(scoreJapaneseVoiceQuality(naturalJa)).toBeGreaterThan(scoreJapaneseVoiceQuality(googleJa));
+    expect(scoreJapaneseVoiceQuality(googleJa)).toBeGreaterThan(scoreJapaneseVoiceQuality(legacyJa));
+  });
+
+  it('casts distinct female/male Japanese voices across speaker roles', () => {
+    const voices: VoiceDescriptor[] = [
+      {
+        voiceURI: 'nanami',
+        name: 'Microsoft Nanami Online (Natural)',
+        lang: 'ja-JP',
+      },
+      {
+        voiceURI: 'keita',
+        name: 'Microsoft Keita Online (Natural)',
+        lang: 'ja-JP',
+      },
+      {
+        voiceURI: 'kyoko',
+        name: 'Kyoko Enhanced',
+        lang: 'ja-JP',
+      },
+      {
+        voiceURI: 'otoya',
+        name: 'Otoya',
+        lang: 'ja-JP',
+      },
+      {
+        voiceURI: 'en-us',
+        name: 'Alex',
+        lang: 'en-US',
+      },
+    ];
+
+    const cast = castVoicesByRole(voices);
+    expect(cast.ATOS).toBe('nanami');
+    expect(cast.STATION).toBe('kyoko');
+    expect(cast.DISPATCH).toBe('keita');
+    expect(cast.DRIVER).toBe('otoya');
+    expect(cast.DISPATCH).not.toBe(cast.ATOS);
+    expect(cast.DRIVER).not.toBe(cast.DISPATCH);
+  });
+});
+
+describe('LiteController — Beginner ATC-Style Gameplay Loop', () => {
+  it('supports live HYBRID vs FULL_MANUAL control scope switching on Stage 1', () => {
+    const stage1 = LITE_STAGES[0];
+    const ctrl = new LiteController(stage1, 'HYBRID');
+    advanceLiteSim(ctrl, 64);
+
+    const hybridSnap = ctrl.getSnapshot();
+    expect(hybridSnap.controlScope).toBe('HYBRID');
+    expect(hybridSnap.strips.length).toBeGreaterThan(0);
+    expect(hybridSnap.strips.every((s) => stage1.focusLineIds.includes(s.lineId))).toBe(true);
+
+    const assertNoRawPlatformOrJyOvertake = (snap: ReturnType<LiteController['getSnapshot']>) => {
+      for (const s of snap.strips) {
+        expect(s.assignedPlatformLabel).not.toMatch(/[A-Z]{2}_\d+/);
+        for (const a of s.actions) {
+          expect(a.label).not.toMatch(/[A-Z]{2}_\d+/);
+          if (s.lineId === 'JY') {
+            expect(a.kind).not.toBe('YIELD_OVERTAKE');
+          }
+        }
+      }
+    };
+    assertNoRawPlatformOrJyOvertake(hybridSnap);
+
+    ctrl.setControlScope('FULL_MANUAL');
+    const manualSnap = ctrl.getSnapshot();
+    expect(manualSnap.controlScope).toBe('FULL_MANUAL');
+    expect(manualSnap.strips.length).toBeGreaterThanOrEqual(hybridSnap.strips.length);
+    assertNoRawPlatformOrJyOvertake(manualSnap);
+  }, 15_000);
+
+  it('executes approach/preclear/depart actions, increments counters, and queues 2-turn call & response', () => {
+    const stage1 = LITE_STAGES[0];
+    const ctrl = new LiteController(stage1, 'FULL_MANUAL');
+    ctrl.drainDialogues(); // clear opening ATOS greeting
+
+    let foundAction = false;
+    let sawDepartDialogue = false;
+    let sawApproachOrPreclear = false;
+
+    for (let i = 0; i < 45; i += 1) {
+      ctrl.tick(0.5);
+      const snap = ctrl.getSnapshot();
+      for (const strip of snap.strips) {
+        const departAction = strip.actions.find((a) => a.kind === 'CLEAR_DEPART');
+        if (departAction) {
+          const beforeScore = ctrl.getSnapshot().score;
+          const beforeDisp = ctrl.getSnapshot().dispatchedCount;
+          const res = ctrl.executeAction(departAction);
+          if (res.ok) {
+            foundAction = true;
+            expect(ctrl.getSnapshot().dispatchedCount).toBe(beforeDisp + 1);
+            expect(ctrl.getSnapshot().score).toBeGreaterThan(beforeScore);
+            const dialogues = ctrl.drainDialogues();
+            const twoWay = dialogues.find((d) => d.length >= 2);
+            if (twoWay && twoWay[0].speakerRole === 'DISPATCH' && twoWay[1].speakerRole === 'DRIVER') {
+              sawDepartDialogue = true;
+            }
+          }
+          continue;
+        }
+        const earlyAction = strip.actions.find(
+          (a) => a.kind === 'CLEAR_APPROACH' || a.kind === 'PRECLEAR_DEPART',
+        );
+        if (earlyAction) {
+          const res = ctrl.executeAction(earlyAction);
+          if (res.ok) {
+            foundAction = true;
+            const dialogues = ctrl.drainDialogues();
+            const twoWay = dialogues.find((d) => d.length >= 2);
+            if (twoWay && twoWay[0].speakerRole === 'DISPATCH') {
+              sawApproachOrPreclear = true;
+            }
+          }
+        }
+      }
+      if (sawDepartDialogue && sawApproachOrPreclear) break;
+    }
+
+    expect(foundAction).toBe(true);
+    expect(sawApproachOrPreclear || sawDepartDialogue).toBe(true);
+  }, 15_000);
+
+  it('politely blocks CLEAR_DEPART during a safety-locked incident without instant Game Over', () => {
+    const stage5 = LITE_STAGES[4]; // TRESPASS with protection radio fires at t=140s
+    const ctrl = new LiteController(stage5, 'FULL_MANUAL');
+    advanceLiteSim(ctrl, 152, { keepAlive: true });
+
+    const snap = ctrl.getSnapshot();
+    expect(snap.status).toBe('RUNNING');
+    expect(snap.activeIncidentTitle).not.toBeNull();
+    expect(snap.activeIncidentSafetyLocked).toBe(true);
+
+    const lockedStrip = snap.strips.find((s) => s.phase === 'SAFETY_WAIT');
+    if (lockedStrip) {
+      const waitAction = lockedStrip.actions.find((a) => a.kind === 'WAIT_SAFETY');
+      expect(waitAction).toBeDefined();
+      const forcedDepart = ctrl.executeAction({
+        id: 'force-depart-test',
+        kind: 'CLEAR_DEPART',
+        trainId: lockedStrip.trainId,
+        label: '発車許可',
+        tone: 'emerald',
+      });
+      expect(forcedDepart.ok).toBe(false);
+      expect(forcedDepart.message).toContain('発車できません');
+      expect(ctrl.getSnapshot().status).toBe('RUNNING');
+    } else {
+      // Even if no managed train happens to be dwelling at exact tick, confirm non-fatal state
+      const anyStrip = snap.strips[0];
+      expect(anyStrip).toBeDefined();
+      const forcedDepart = ctrl.executeAction({
+        id: 'force-depart-test',
+        kind: 'CLEAR_DEPART',
+        trainId: anyStrip.trainId,
+        label: '発車許可',
+        tone: 'emerald',
+      });
+      expect(forcedDepart.ok).toBe(false);
+      expect(ctrl.getSnapshot().status).toBe('RUNNING');
+    }
+  }, 20_000);
+
+  it('loads all 5 LITE_STAGES and buildLiteCustomRandomStage and advances 60 sim seconds with zero NaNs', () => {
+    const custom = buildLiteCustomRandomStage({
+      stationId: 'ikebukuro',
+      period: 'EVENING_RUSH',
+      weather: 'RAIN',
+      windSpeedMs: 10,
+      randomIncidents: {
+        frequency: 'HIGH',
+        impact: 'MIXED',
+        lineScope: 'ALL',
+      },
+    });
+    const allStages = [...LITE_STAGES, custom];
+    for (const stage of allStages) {
+      const ctrl = new LiteController(stage, 'HYBRID');
+      advanceLiteSim(ctrl, 60);
+      const snap = ctrl.getSnapshot();
+      expect(Number.isFinite(snap.simTimeSec)).toBe(true);
+      expect(Number.isFinite(snap.safetyMeter)).toBe(true);
+      expect(Number.isFinite(snap.score)).toBe(true);
+      expect(Number.isFinite(snap.focusStationCrowdPct)).toBe(true);
+      expect(snap.strips.every((s) => Number.isFinite(s.stressPct) && Number.isFinite(s.progressRatio))).toBe(true);
+    }
+  }, 30_000);
+
+  it('counts PRECLEAR_DEPART trains exactly once when they leave focusStationId', () => {
+    const stage1 = LITE_STAGES[0];
+    const ctrl = new LiteController(stage1, 'FULL_MANUAL');
+    ctrl.setSpeedMultiplier(2);
+
+    let preclearedTrainId: string | null = null;
+    let dispAtPreclear = 0;
+
+    // Wait up to 90 sim seconds for a boarding train offering PRECLEAR_DEPART
+    for (let i = 0; i < 180; i += 1) {
+      ctrl.tick(0.25);
+      const snap = ctrl.getSnapshot();
+      for (const s of snap.strips) {
+        const preclear = s.actions.find((a) => a.kind === 'PRECLEAR_DEPART');
+        if (preclear) {
+          dispAtPreclear = snap.dispatchedCount;
+          const res = ctrl.executeAction(preclear);
+          expect(res.ok).toBe(true);
+          preclearedTrainId = s.trainId;
+          break;
+        }
+      }
+      if (preclearedTrainId) break;
+    }
+
+    expect(preclearedTrainId).not.toBeNull();
+    // Should not increment immediately upon pre-clearing while still boarding
+    expect(ctrl.getSnapshot().dispatchedCount).toBe(dispAtPreclear);
+
+    // Advance up to 120 sim seconds until the pre-cleared train departs focusSt
+    // (avoiding clicking CLEAR_DEPART on other trains so we isolate this train's count)
+    ctrl.setSpeedMultiplier(4);
+    for (let i = 0; i < 120; i += 1) {
+      ctrl.tick(0.25);
+      if (ctrl.getSnapshot().dispatchedCount >= dispAtPreclear + 1) break;
+    }
+    expect(ctrl.getSnapshot().dispatchedCount).toBe(dispAtPreclear + 1);
+
+    // Advance further to confirm it is never double-counted
+    for (let i = 0; i < 30; i += 1) {
+      ctrl.tick(0.25);
+    }
+    expect(ctrl.getSnapshot().dispatchedCount).toBe(dispAtPreclear + 1);
+  }, 20_000);
+});

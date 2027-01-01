@@ -34,6 +34,9 @@ const EVENT_CATEGORY: Record<AudioEvent, SoundCategory> = {
   FATAL_ACCIDENT: 'alarms',
   RECOVERY_CHIME: 'atos',
   ALL_CLEAR_JINGLE: 'atos',
+  DEPARTURE_MELODY: 'atos',
+  DOOR_CLOSE: 'operations',
+  RADIO_ROGER_BEEP: 'atos',
 };
 
 const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
@@ -55,6 +58,9 @@ const EVENT_MIN_COOLDOWN_MS: Record<AudioEvent, number> = {
   FATAL_ACCIDENT: 1200,
   RECOVERY_CHIME: 350,
   ALL_CLEAR_JINGLE: 1200,
+  DEPARTURE_MELODY: 600,
+  DOOR_CLOSE: 350,
+  RADIO_ROGER_BEEP: 120,
 };
 
 const MISSION_CLEAR_COMBO_PITCH = [1, 1.06, 1.12, 1.19, 1.26] as const;
@@ -68,6 +74,9 @@ export class AtosSoundEngine {
   private ctx: AudioContext | null = null;
   private masterGain: GainNode | null = null;
   private noiseBuffer: AudioBuffer | null = null;
+  private carrierSource: AudioBufferSourceNode | null = null;
+  private carrierGain: GainNode | null = null;
+  private melodyIdx = 0;
   private muted = false;
   private volume = 0.55;
   private categories: Record<SoundCategory, boolean> = {
@@ -127,6 +136,9 @@ export class AtosSoundEngine {
 
   setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.stopRadioCarrierBed();
+    }
     if (this.masterGain && this.ctx) {
       this.masterGain.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.015);
     }
@@ -220,6 +232,15 @@ export class AtosSoundEngine {
         break;
       case 'ALL_CLEAR_JINGLE':
         this.playAllClearJingle(ctx, this.masterGain, t0);
+        break;
+      case 'DEPARTURE_MELODY':
+        this.playDepartureMelody(ctx, this.masterGain, t0);
+        break;
+      case 'DOOR_CLOSE':
+        this.playDoorClose(ctx, this.masterGain, t0);
+        break;
+      case 'RADIO_ROGER_BEEP':
+        this.playRadioRogerBeep(ctx, this.masterGain, t0);
         break;
     }
   }
@@ -465,5 +486,103 @@ export class AtosSoundEngine {
       this.scheduleTone(ctx, dest, freq, 'sine', start, 0.48, 0.14, 0.012, 0.22);
       this.scheduleTone(ctx, dest, freq * 2, 'triangle', start + 0.01, 0.36, 0.04, 0.01, 0.18);
     });
+  }
+
+  /** Original JR-East-inspired rotating station departure melodies */
+  private playDepartureMelody(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    const patterns: ReadonlyArray<ReadonlyArray<[number, number]>> = [
+      // Bright Shinjuku-inspired ascending phrase
+      [[523.25, 0.14], [659.25, 0.14], [783.99, 0.16], [1046.5, 0.28], [987.77, 0.14], [783.99, 0.34]],
+      // Crisp Tokyo-inspired chime phrase
+      [[659.25, 0.13], [783.99, 0.13], [880.0, 0.18], [659.25, 0.14], [1046.5, 0.36]],
+      // Warm gentle chime phrase
+      [[587.33, 0.15], [739.99, 0.15], [880.0, 0.18], [1174.66, 0.32], [880.0, 0.28]],
+    ];
+    const seq = patterns[this.melodyIdx % patterns.length];
+    this.melodyIdx += 1;
+    let cursor = t0;
+    for (const [freq, dur] of seq) {
+      this.scheduleTone(ctx, dest, freq, 'sine', cursor, dur + 0.08, 0.13, 0.012, 0.09);
+      this.scheduleTone(ctx, dest, freq * 2, 'triangle', cursor, dur, 0.03, 0.01, 0.06);
+      cursor += dur;
+    }
+  }
+
+  /** Classic Japanese 2-tone door chime + subtle pneumatic door hiss */
+  private playDoorClose(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 1046.5, 'sine', t0, 0.08, 0.09, 0.004, 0.02);
+    this.scheduleTone(ctx, dest, 880.0, 'sine', t0 + 0.09, 0.1, 0.09, 0.004, 0.025);
+    this.scheduleFilteredNoise(ctx, dest, t0 + 0.22, 0.15, 1150, 1.2, 0.04);
+  }
+
+  /** Subtle digital radio handover chirp ("roger beep") */
+  private playRadioRogerBeep(ctx: AudioContext, dest: AudioNode, t0: number): void {
+    this.scheduleTone(ctx, dest, 1320, 'sine', t0, 0.038, 0.05, 0.003, 0.012);
+    this.scheduleTone(ctx, dest, 1760, 'sine', t0 + 0.04, 0.042, 0.042, 0.003, 0.014);
+  }
+
+  /** Subtle VHF carrier noise bed played while voice radio is transmitting */
+  startRadioCarrierBed(): void {
+    if (this.muted || !this.categories.atos) return;
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    this.stopRadioCarrierBed();
+    try {
+      const len = Math.floor(ctx.sampleRate * 0.8);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < len; i += 1) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+
+      const hp = ctx.createBiquadFilter();
+      hp.type = 'highpass';
+      hp.frequency.value = 350;
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 2800;
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+      gain.gain.linearRampToValueAtTime(0.014, ctx.currentTime + 0.04);
+
+      src.connect(hp);
+      hp.connect(lp);
+      lp.connect(gain);
+      gain.connect(this.masterGain);
+      src.start();
+
+      this.carrierSource = src;
+      this.carrierGain = gain;
+    } catch {
+      this.carrierSource = null;
+      this.carrierGain = null;
+    }
+  }
+
+  /** Cleanly fades out and stops active VHF carrier bed */
+  stopRadioCarrierBed(): void {
+    const src = this.carrierSource;
+    const gain = this.carrierGain;
+    this.carrierSource = null;
+    this.carrierGain = null;
+    if (!src) return;
+    try {
+      if (gain && this.ctx) {
+        const now = this.ctx.currentTime;
+        gain.gain.cancelScheduledValues(now);
+        gain.gain.setValueAtTime(Math.max(0.0001, gain.gain.value), now);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+        src.stop(now + 0.05);
+      } else {
+        src.stop();
+      }
+    } catch {
+      // Safe no-op if already stopped
+    }
   }
 }
