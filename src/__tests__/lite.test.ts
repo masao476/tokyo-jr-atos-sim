@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   castVoicesByRole,
+  classifyVoiceQualityTier,
   formatJapaneseRailSpeech,
   formatTrainCallsignJa,
   scoreJapaneseVoiceQuality,
@@ -42,44 +43,51 @@ function advanceLiteSim(
   }
 }
 
-describe('jpRailSpeech — Japanese Railway TTS Formatter & Voice Casting', () => {
-  it('converts JR train numbers into authentic phonetic callsigns', () => {
-    expect(formatTrainCallsignJa('104', 'G')).toBe('ひとまるよん、ジー');
-    expect(formatTrainCallsignJa('1803', 'T')).toBe('ひとはちまるさん、ティー');
+describe('jpRailSpeech — Natural Japanese Railway TTS Formatter & Voice Tier Gating', () => {
+  it('formats JR train callsigns with native digits and preserves natural kanji pitch accent', () => {
+    expect(formatTrainCallsignJa('104', 'G')).toBe('104ジー');
+    expect(formatTrainCallsignJa('1803', 'T')).toBe('1803ティー');
+    expect(formatTrainCallsignJa('1220', 'G')).toBe('1220ジー');
 
-    const speech = formatJapaneseRailSpeech('104G、新宿14番線、出発進行！');
-    expect(speech).toContain('ひとまるよん、ジー');
-    expect(speech).toContain('しゅっぱつ しんこう');
-    expect(speech).toContain('ばんせん');
-    expect(speech).not.toContain('104G');
+    const speech = formatJapaneseRailSpeech('104G、新宿14番線、出発進行！発車よろしいです。');
+    expect(speech).toBe('104ジー、新宿14番線、出発進行。発車よろしいです。');
+    expect(formatJapaneseRailSpeech('104G了解、出発進行。')).toBe('104ジー、了解、出発進行。');
+    expect(formatJapaneseRailSpeech('104G車掌了解')).toBe('104ジー、車掌了解');
   });
 
-  it('normalizes railway units (km/h and m/s) and tricky Tokyo station kanji/acronyms', () => {
-    expect(formatJapaneseRailSpeech('規制速度 25km/h、風速 22m/s')).toBe(
-      '規制速度 にじゅうごキロ、風速22メートル',
+  it('overrides only rare station kanji/acronyms with zero internal ASCII spaces and preserves common kanji', () => {
+    const preserved = formatJapaneseRailSpeech('御茶ノ水駅・防護無線発報、D-ATC作動、ATS-P確認');
+    expect(preserved).toContain('御茶ノ水駅');
+    expect(preserved).toContain('防護無線');
+    expect(preserved).toContain('デジタルエーティーシー');
+    expect(preserved).toContain('エーティーエスピー');
+    expect(preserved).not.toMatch(/[\u3040-\u9FFF]\s+[\u3040-\u9FFF]/);
+
+    const rare = formatJapaneseRailSpeech('蛇窪信号場、鶯谷、尾久で折返し');
+    expect(rare).toBe('へびくぼ信号場、うぐいすだに、おくで折り返し');
+    expect(rare).not.toContain(' ');
+  });
+
+  it('strips UI parentheticals, normalizes X〜Y間 ranges, alert brackets, and wind/speed units', () => {
+    expect(
+      formatJapaneseRailSpeech('1220G、新宿14番線 (山手 内回り)、発車よろしいです。'),
+    ).toBe('1220ジー、新宿14番線、発車よろしいです。');
+
+    expect(formatJapaneseRailSpeech('【風速警報】新宿〜中野間で規制速度 25km/h、瞬間風速 21.8m/s')).toBe(
+      '風速警報。新宿から中野の間で規制速度25キロ、瞬間風速21.8メートル',
     );
-    expect(formatJapaneseRailSpeech('瞬間最大 21.8m/s')).toBe('瞬間最大 風速21.8メートル');
-    expect(formatJapaneseRailSpeech('D-ATC作動、ATS-P確認')).toContain('デジタル エーティーシー');
-    expect(formatJapaneseRailSpeech('D-ATC作動、ATS-P確認')).toContain('エーティーエス ピー');
-
-    const stations = formatJapaneseRailSpeech('蛇窪信号場〜御茶ノ水・鶯谷で防護無線発報');
-    expect(stations).toContain('へびくぼ しんごうじょう');
-    expect(stations).toContain('おちゃのみず');
-    expect(stations).toContain('うぐいすだに');
-    expect(stations).toContain('ぼうごむせん');
-    expect(stations).not.toContain('〜');
-    expect(stations).not.toContain('・');
+    expect(formatJapaneseRailSpeech('風速 22m/s')).toBe('風速22メートル');
   });
 
-  it('ranks Natural/Neural/Google ja-JP voices above legacy and non-Japanese voices', () => {
+  it('ranks Neural/Google voices above legacy SAPI5 voices and classifies tiers accurately', () => {
     const enVoice: VoiceDescriptor = {
       voiceURI: 'en-1',
       name: 'Google US English Natural',
       lang: 'en-US',
     };
-    const legacyJa: VoiceDescriptor = {
-      voiceURI: 'ja-legacy',
-      name: 'Kyoko',
+    const haruka: VoiceDescriptor = {
+      voiceURI: 'haruka',
+      name: 'Microsoft Haruka - Japanese (Japan)',
       lang: 'ja-JP',
       localService: true,
     };
@@ -96,45 +104,46 @@ describe('jpRailSpeech — Japanese Railway TTS Formatter & Voice Casting', () =
 
     expect(scoreJapaneseVoiceQuality(enVoice)).toBe(0);
     expect(scoreJapaneseVoiceQuality(naturalJa)).toBeGreaterThan(scoreJapaneseVoiceQuality(googleJa));
-    expect(scoreJapaneseVoiceQuality(googleJa)).toBeGreaterThan(scoreJapaneseVoiceQuality(legacyJa));
+    expect(scoreJapaneseVoiceQuality(googleJa)).toBeGreaterThan(scoreJapaneseVoiceQuality(haruka));
+    expect(classifyVoiceQualityTier(naturalJa)).toBe('NEURAL');
+    expect(classifyVoiceQualityTier(googleJa)).toBe('HIGH');
+    expect(classifyVoiceQualityTier(haruka)).toBe('STANDARD');
   });
 
-  it('casts distinct female/male Japanese voices across speaker roles', () => {
-    const voices: VoiceDescriptor[] = [
-      {
-        voiceURI: 'nanami',
-        name: 'Microsoft Nanami Online (Natural)',
-        lang: 'ja-JP',
-      },
-      {
-        voiceURI: 'keita',
-        name: 'Microsoft Keita Online (Natural)',
-        lang: 'ja-JP',
-      },
-      {
-        voiceURI: 'kyoko',
-        name: 'Kyoko Enhanced',
-        lang: 'ja-JP',
-      },
-      {
-        voiceURI: 'otoya',
-        name: 'Otoya',
-        lang: 'ja-JP',
-      },
-      {
-        voiceURI: 'en-us',
-        name: 'Alex',
-        lang: 'en-US',
-      },
+  it('enforces strict quality-tier gating in castVoicesByRole', () => {
+    // Windows Chrome: Google 日本語 + legacy Haruka/Ichiro -> MUST use Google 日本語 for ALL roles
+    const chromeVoices: VoiceDescriptor[] = [
+      { voiceURI: 'google-ja', name: 'Google 日本語', lang: 'ja-JP' },
+      { voiceURI: 'haruka', name: 'Microsoft Haruka - Japanese (Japan)', lang: 'ja-JP' },
+      { voiceURI: 'ichiro', name: 'Microsoft Ichiro - Japanese (Japan)', lang: 'ja-JP' },
     ];
+    const chromeCast = castVoicesByRole(chromeVoices);
+    expect(Object.values(chromeCast).every((uri) => uri === 'google-ja')).toBe(true);
 
-    const cast = castVoicesByRole(voices);
-    expect(cast.ATOS).toBe('nanami');
-    expect(cast.STATION).toBe('kyoko');
-    expect(cast.DISPATCH).toBe('keita');
-    expect(cast.DRIVER).toBe('otoya');
-    expect(cast.DISPATCH).not.toBe(cast.ATOS);
-    expect(cast.DRIVER).not.toBe(cast.DISPATCH);
+    // Windows Edge: Nanami + Keita (Natural) + legacy Haruka/Ichiro -> MUST use ONLY Nanami & Keita
+    const edgeVoices: VoiceDescriptor[] = [
+      { voiceURI: 'nanami', name: 'Microsoft Nanami Online (Natural)', lang: 'ja-JP' },
+      { voiceURI: 'keita', name: 'Microsoft Keita Online (Natural)', lang: 'ja-JP' },
+      { voiceURI: 'haruka', name: 'Microsoft Haruka - Japanese (Japan)', lang: 'ja-JP' },
+      { voiceURI: 'ichiro', name: 'Microsoft Ichiro - Japanese (Japan)', lang: 'ja-JP' },
+    ];
+    const edgeCast = castVoicesByRole(edgeVoices);
+    expect(edgeCast.ATOS).toBe('nanami');
+    expect(edgeCast.DISPATCH).toBe('keita');
+    expect(Object.values(edgeCast).every((uri) => uri === 'nanami' || uri === 'keita')).toBe(true);
+
+    // Multi-neural voices: casts 4 distinct neural voices across roles
+    const multiNeuralVoices: VoiceDescriptor[] = [
+      { voiceURI: 'nanami', name: 'Microsoft Nanami Online (Natural)', lang: 'ja-JP' },
+      { voiceURI: 'shiori', name: 'Microsoft Shiori Online (Natural)', lang: 'ja-JP' },
+      { voiceURI: 'keita', name: 'Microsoft Keita Online (Natural)', lang: 'ja-JP' },
+      { voiceURI: 'daichi', name: 'Microsoft Daichi Online (Natural)', lang: 'ja-JP' },
+    ];
+    const multiCast = castVoicesByRole(multiNeuralVoices);
+    expect(multiCast.ATOS).toBe('nanami');
+    expect(multiCast.STATION).toBe('shiori');
+    expect(multiCast.DISPATCH).toBe('keita');
+    expect(multiCast.DRIVER).toBe('daichi');
   });
 });
 

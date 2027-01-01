@@ -2,19 +2,22 @@
  * TOKYO ATOS-23 — Upgraded Japanese Radio Speech Synthesizer (src/audio/radioVoice.ts)
  *
  * Features:
- * - Authentic JR phonetic callsigns & station kanji dictionary via jpRailSpeech.ts
- * - Quality-ranked voice selection (Natural/Neural/Online/Google/Enhanced)
- * - Automatic multi-voice casting across DISPATCH / DRIVER / CONDUCTOR / STATION / ATOS / EMERGENCY
+ * - Natural kanji-preserving railway speech formatter & strict voice tier gating via jpRailSpeech.ts
+ * - Zero pitch-warping on Neural/High or distinct multi-cast voices (fixes robotic Web Speech intonation)
+ * - 65ms PTT squelch lead-in before synthesis so squelch noise never clips the opening syllable
+ * - Multi-voice casting across DISPATCH / DRIVER / CONDUCTOR / STATION / ATOS / EMERGENCY
  * - Clean 2-way Call & Response dialogue queue (`enqueueDialogue`) with handover pauses
- * - Optional opt-in local VOICEVOX engine bridge (OFF by default; zero unsolicited network calls)
- * - Safe no-op in Node/Vitest or unsupported browsers
+ * - Optional opt-in local VOICEVOX / AivisSpeech engine bridge (OFF by default; zero unsolicited network calls)
+ * - Persistent voice preferences via localStorage (safe no-op in Node/Vitest)
  */
 
 import type { AudioEvent, SpeechQueueItem } from '../sim/types';
 import {
   castVoicesByRole,
+  classifyVoiceQualityTier,
   formatJapaneseRailSpeech,
   scoreJapaneseVoiceQuality,
+  type VoiceQualityTier,
 } from './jpRailSpeech';
 
 export interface RadioVoiceSettings {
@@ -25,7 +28,9 @@ export interface RadioVoiceSettings {
   multiVoiceCasting: boolean;
   voicevoxEnabled: boolean;
   voicevoxBaseUrl: string;
+  voicevoxRadioFilter: boolean;
   selectedVoiceName: string | null;
+  selectedVoiceTier: VoiceQualityTier | null;
 }
 
 export interface RadioVoiceState {
@@ -44,6 +49,13 @@ export interface RadioDialogueTurn {
   onAfterSpeak?: () => void;
 }
 
+export interface VoicevoxTestResult {
+  ok: boolean;
+  speakerCount: number;
+  sampleNames: string[];
+  error?: string;
+}
+
 interface QueuedSpeech {
   item: SpeechQueueItem;
   pauseAfterMs?: number;
@@ -52,24 +64,37 @@ interface QueuedSpeech {
 }
 
 interface RoleProsody {
-  pitch: number;
+  /** Ultra-gentle pitch offset used ONLY when falling back to a single STANDARD voice */
+  standardFallbackPitch: number;
   rateFactor: number;
   voicevoxSpeakerId: number;
 }
 
+interface PersistedVoicePrefs {
+  enabled?: boolean;
+  rate?: number;
+  multiVoiceCasting?: boolean;
+  roleVoiceOverrides?: Partial<Record<SpeechQueueItem['speakerRole'], string>>;
+  voicevoxEnabled?: boolean;
+  voicevoxBaseUrl?: string;
+  voicevoxRadioFilter?: boolean;
+}
+
+const VOICE_PREFS_STORAGE_KEY = 'tokyo-atos-23-voice-settings-v1';
 const MAX_QUEUE_SIZE = 6;
 const MIN_RATE = 0.8;
 const MAX_RATE = 1.5;
 const UTTERANCE_MIN_RATE = 0.5;
 const UTTERANCE_MAX_RATE = 2.0;
+const PTT_LEAD_IN_MS = 65;
 
 const ROLE_PROSODY: Record<SpeechQueueItem['speakerRole'], RoleProsody> = {
-  EMERGENCY: { pitch: 1.08, rateFactor: 1.08, voicevoxSpeakerId: 2 },
-  STATION: { pitch: 1.02, rateFactor: 1.0, voicevoxSpeakerId: 8 },
-  DRIVER: { pitch: 0.9, rateFactor: 1.01, voicevoxSpeakerId: 13 },
-  CONDUCTOR: { pitch: 1.06, rateFactor: 1.02, voicevoxSpeakerId: 10 },
-  ATOS: { pitch: 1.04, rateFactor: 0.95, voicevoxSpeakerId: 2 },
-  DISPATCH: { pitch: 0.95, rateFactor: 1.0, voicevoxSpeakerId: 11 },
+  EMERGENCY: { standardFallbackPitch: 1.02, rateFactor: 1.04, voicevoxSpeakerId: 2 },
+  STATION: { standardFallbackPitch: 1.01, rateFactor: 1.0, voicevoxSpeakerId: 8 },
+  DRIVER: { standardFallbackPitch: 0.98, rateFactor: 1.01, voicevoxSpeakerId: 13 },
+  CONDUCTOR: { standardFallbackPitch: 1.02, rateFactor: 1.01, voicevoxSpeakerId: 10 },
+  ATOS: { standardFallbackPitch: 1.01, rateFactor: 0.97, voicevoxSpeakerId: 2 },
+  DISPATCH: { standardFallbackPitch: 0.99, rateFactor: 1.0, voicevoxSpeakerId: 11 },
 };
 
 const PRIORITY_RANK: Record<SpeechQueueItem['priority'], number> = {
@@ -102,10 +127,33 @@ function sanitizeText(text: string): string {
   return text.replace(/\s+/g, ' ').trim();
 }
 
+function loadVoicePrefs(): PersistedVoicePrefs {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(VOICE_PREFS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as PersistedVoicePrefs;
+  } catch {
+    return {};
+  }
+}
+
+function saveVoicePrefs(prefs: PersistedVoicePrefs): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(VOICE_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota or restricted environments
+  }
+}
+
 export class AtosRadioVoice {
   private synth: SpeechSynthesis | null = null;
   private voicesByUri = new Map<string, SpeechSynthesisVoice>();
   private selectedVoice: SpeechSynthesisVoice | null = null;
+  private selectedVoiceTier: VoiceQualityTier | null = null;
   private roleCastUris: Record<SpeechQueueItem['speakerRole'], string | null> = {
     DISPATCH: null,
     DRIVER: null,
@@ -119,6 +167,7 @@ export class AtosRadioVoice {
 
   private voicevoxEnabled = false;
   private voicevoxBaseUrl = 'http://127.0.0.1:50021';
+  private voicevoxRadioFilter = true;
   private audioCtx: AudioContext | null = null;
   private activeBufferSrc: AudioBufferSourceNode | null = null;
 
@@ -135,6 +184,7 @@ export class AtosRadioVoice {
   private activeToken = 0;
   private manualSeq = 0;
   private pauseTimer: ReturnType<typeof setTimeout> | null = null;
+  private leadInTimer: ReturnType<typeof setTimeout> | null = null;
   private voicesListenerAttached = false;
   private stateListener: ((s: RadioVoiceState) => void) | null = null;
 
@@ -143,7 +193,41 @@ export class AtosRadioVoice {
   };
 
   constructor() {
+    this.hydratePrefs();
     this.ensureSynth();
+  }
+
+  private hydratePrefs(): void {
+    const prefs = loadVoicePrefs();
+    if (typeof prefs.enabled === 'boolean') this.enabled = prefs.enabled;
+    if (typeof prefs.rate === 'number') this.rate = clamp(prefs.rate, MIN_RATE, MAX_RATE, 1.0);
+    if (typeof prefs.multiVoiceCasting === 'boolean') {
+      this.multiVoiceCasting = prefs.multiVoiceCasting;
+    }
+    if (prefs.roleVoiceOverrides && typeof prefs.roleVoiceOverrides === 'object') {
+      this.roleVoiceOverrides = { ...prefs.roleVoiceOverrides };
+    }
+    if (typeof prefs.voicevoxEnabled === 'boolean') {
+      this.voicevoxEnabled = prefs.voicevoxEnabled;
+    }
+    if (typeof prefs.voicevoxBaseUrl === 'string' && prefs.voicevoxBaseUrl.trim()) {
+      this.voicevoxBaseUrl = prefs.voicevoxBaseUrl.trim().replace(/\/+$/, '');
+    }
+    if (typeof prefs.voicevoxRadioFilter === 'boolean') {
+      this.voicevoxRadioFilter = prefs.voicevoxRadioFilter;
+    }
+  }
+
+  private persistPrefs(): void {
+    saveVoicePrefs({
+      enabled: this.enabled,
+      rate: this.rate,
+      multiVoiceCasting: this.multiVoiceCasting,
+      roleVoiceOverrides: this.roleVoiceOverrides,
+      voicevoxEnabled: this.voicevoxEnabled,
+      voicevoxBaseUrl: this.voicevoxBaseUrl,
+      voicevoxRadioFilter: this.voicevoxRadioFilter,
+    });
   }
 
   setStateListener(listener: ((s: RadioVoiceState) => void) | null): void {
@@ -169,6 +253,13 @@ export class AtosRadioVoice {
     if (this.pauseTimer !== null) {
       clearTimeout(this.pauseTimer);
       this.pauseTimer = null;
+    }
+  }
+
+  private clearLeadInTimer(): void {
+    if (this.leadInTimer !== null) {
+      clearTimeout(this.leadInTimer);
+      this.leadInTimer = null;
     }
   }
 
@@ -201,6 +292,7 @@ export class AtosRadioVoice {
     const synth = this.synth;
     if (!synth) {
       this.selectedVoice = null;
+      this.selectedVoiceTier = null;
       this.voicesByUri.clear();
       return;
     }
@@ -215,21 +307,25 @@ export class AtosRadioVoice {
     this.voicesByUri.clear();
     let best: SpeechSynthesisVoice | null = null;
     let bestScore = 0;
+    let bestTier: VoiceQualityTier | null = null;
     for (const v of voices) {
       this.voicesByUri.set(v.voiceURI, v);
-      const score = scoreJapaneseVoiceQuality({
+      const desc = {
         voiceURI: v.voiceURI,
         name: v.name,
         lang: v.lang,
         default: v.default,
         localService: v.localService,
-      });
+      };
+      const score = scoreJapaneseVoiceQuality(desc);
       if (score > bestScore) {
         best = v;
         bestScore = score;
+        bestTier = classifyVoiceQualityTier(desc);
       }
     }
     this.selectedVoice = best;
+    this.selectedVoiceTier = bestTier;
     this.roleCastUris = castVoicesByRole(
       voices.map((v) => ({
         voiceURI: v.voiceURI,
@@ -246,28 +342,55 @@ export class AtosRadioVoice {
     name: string;
     lang: string;
     qualityScore: number;
+    tier: VoiceQualityTier;
   }> {
     this.ensureSynth();
     this.refreshVoice();
-    const out: Array<{ voiceURI: string; name: string; lang: string; qualityScore: number }> = [];
+    const out: Array<{
+      voiceURI: string;
+      name: string;
+      lang: string;
+      qualityScore: number;
+      tier: VoiceQualityTier;
+    }> = [];
     for (const v of this.voicesByUri.values()) {
-      const q = scoreJapaneseVoiceQuality({
+      const desc = {
         voiceURI: v.voiceURI,
         name: v.name,
         lang: v.lang,
         default: v.default,
         localService: v.localService,
-      });
+      };
+      const q = scoreJapaneseVoiceQuality(desc);
       if (q > 0) {
-        out.push({ voiceURI: v.voiceURI, name: v.name, lang: v.lang, qualityScore: q });
+        out.push({
+          voiceURI: v.voiceURI,
+          name: v.name,
+          lang: v.lang,
+          qualityScore: q,
+          tier: classifyVoiceQualityTier(desc),
+        });
       }
     }
     out.sort((a, b) => b.qualityScore - a.qualityScore);
     return out;
   }
 
+  getResolvedRoleVoices(): Record<SpeechQueueItem['speakerRole'], string | null> {
+    this.ensureSynth();
+    return {
+      DISPATCH: this.resolveVoiceForRole('DISPATCH')?.voiceURI ?? null,
+      DRIVER: this.resolveVoiceForRole('DRIVER')?.voiceURI ?? null,
+      CONDUCTOR: this.resolveVoiceForRole('CONDUCTOR')?.voiceURI ?? null,
+      STATION: this.resolveVoiceForRole('STATION')?.voiceURI ?? null,
+      ATOS: this.resolveVoiceForRole('ATOS')?.voiceURI ?? null,
+      EMERGENCY: this.resolveVoiceForRole('EMERGENCY')?.voiceURI ?? null,
+    };
+  }
+
   setMultiVoiceCasting(enabled: boolean): void {
     this.multiVoiceCasting = enabled;
+    this.persistPrefs();
   }
 
   setRoleVoiceOverride(role: SpeechQueueItem['speakerRole'], voiceURI: string | null): void {
@@ -276,17 +399,73 @@ export class AtosRadioVoice {
     } else {
       this.roleVoiceOverrides[role] = voiceURI;
     }
+    this.persistPrefs();
   }
 
   getRoleVoiceOverrides(): Partial<Record<SpeechQueueItem['speakerRole'], string>> {
     return { ...this.roleVoiceOverrides };
   }
 
-  /** Opt-in local VOICEVOX synthesis bridge (OFF by default). */
-  setVoicevoxConfig(config: { enabled: boolean; baseUrl?: string }): void {
+  /** Opt-in local VOICEVOX / AivisSpeech synthesis bridge (OFF by default). */
+  setVoicevoxConfig(config: { enabled: boolean; baseUrl?: string; radioFilter?: boolean }): void {
     this.voicevoxEnabled = Boolean(config.enabled);
     if (config.baseUrl) {
-      this.voicevoxBaseUrl = config.baseUrl.replace(/\/+$/, '');
+      this.voicevoxBaseUrl = config.baseUrl.trim().replace(/\/+$/, '');
+    }
+    if (typeof config.radioFilter === 'boolean') {
+      this.voicevoxRadioFilter = config.radioFilter;
+    }
+    this.persistPrefs();
+  }
+
+  /** Explicitly tests connection to user-configured local VOICEVOX/AivisSpeech server. */
+  async testVoicevoxConnection(): Promise<VoicevoxTestResult> {
+    if (typeof fetch !== 'function') {
+      return { ok: false, speakerCount: 0, sampleNames: [], error: 'fetch非対応環境です。' };
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`${this.voicevoxBaseUrl}/speakers`, {
+        method: 'GET',
+        signal: controller.signal,
+      });
+      if (!res.ok) {
+        return {
+          ok: false,
+          speakerCount: 0,
+          sampleNames: [],
+          error: `応答エラー (HTTP ${res.status})`,
+        };
+      }
+      const data: unknown = await res.json();
+      if (!Array.isArray(data)) {
+        return {
+          ok: false,
+          speakerCount: 0,
+          sampleNames: [],
+          error: 'スピーカー一覧の形式が不正です。',
+        };
+      }
+      const sampleNames = data
+        .slice(0, 3)
+        .map((s) => (s && typeof s === 'object' && 'name' in s ? String((s as { name: unknown }).name) : ''))
+        .filter(Boolean);
+      return {
+        ok: true,
+        speakerCount: data.length,
+        sampleNames,
+      };
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        speakerCount: 0,
+        sampleNames: [],
+        error: isAbort ? 'タイムアウト（未起動）' : '接続できません（未起動またはCORS設定）',
+      };
+    } finally {
+      clearTimeout(timer);
     }
   }
 
@@ -302,6 +481,22 @@ export class AtosRadioVoice {
       }
     }
     return this.selectedVoice;
+  }
+
+  private isDistinctMultiCast(): boolean {
+    const uris = new Set<string>();
+    const roles: SpeechQueueItem['speakerRole'][] = [
+      'DISPATCH',
+      'DRIVER',
+      'CONDUCTOR',
+      'STATION',
+      'ATOS',
+    ];
+    for (const r of roles) {
+      const uri = this.resolveVoiceForRole(r)?.voiceURI;
+      if (uri) uris.add(uri);
+    }
+    return uris.size >= 2;
   }
 
   private stopVoicevoxBuffer(): void {
@@ -330,6 +525,9 @@ export class AtosRadioVoice {
       if (!qRes.ok || token !== this.activeToken) return false;
       const queryJson = (await qRes.json()) as Record<string, unknown>;
       queryJson.speedScale = clamp(this.rate * prosody.rateFactor, 0.7, 1.5, 1.0);
+      queryJson.intonationScale = 1.05;
+      queryJson.prePhonemeLength = 0.08;
+      queryJson.postPhonemeLength = 0.12;
 
       const synUrl = `${this.voicevoxBaseUrl}/synthesis?speaker=${prosody.voicevoxSpeakerId}`;
       const sRes = await fetch(synUrl, {
@@ -359,19 +557,23 @@ export class AtosRadioVoice {
         const src = ctx.createBufferSource();
         src.buffer = decoded;
 
-        // Authentic VHF radio bandpass EQ (320Hz - 3100Hz)
-        const hp = ctx.createBiquadFilter();
-        hp.type = 'highpass';
-        hp.frequency.value = 320;
-        const lp = ctx.createBiquadFilter();
-        lp.type = 'lowpass';
-        lp.frequency.value = 3100;
         const gain = ctx.createGain();
         gain.gain.value = clamp(this.volume, 0, 1, 0.85);
 
-        src.connect(hp);
-        hp.connect(lp);
-        lp.connect(gain);
+        if (this.voicevoxRadioFilter) {
+          // Authentic VHF radio bandpass EQ (320Hz - 3100Hz)
+          const hp = ctx.createBiquadFilter();
+          hp.type = 'highpass';
+          hp.frequency.value = 320;
+          const lp = ctx.createBiquadFilter();
+          lp.type = 'lowpass';
+          lp.frequency.value = 3100;
+          src.connect(hp);
+          hp.connect(lp);
+          lp.connect(gain);
+        } else {
+          src.connect(gain);
+        }
         gain.connect(ctx.destination);
 
         this.activeBufferSrc = src;
@@ -387,7 +589,13 @@ export class AtosRadioVoice {
   }
 
   private reconcileSpeakingState(synth: SpeechSynthesis): void {
-    if (this.speaking && !this.activeBufferSrc && !synth.speaking && !synth.pending) {
+    if (
+      this.speaking &&
+      !this.leadInTimer &&
+      !this.activeBufferSrc &&
+      !synth.speaking &&
+      !synth.pending
+    ) {
       this.speaking = false;
       this.currentPriority = null;
       this.currentId = null;
@@ -440,6 +648,7 @@ export class AtosRadioVoice {
 
   private preemptSynth(synth: SpeechSynthesis | null): void {
     this.clearPauseTimer();
+    this.clearLeadInTimer();
     this.activeToken += 1;
     this.stopVoicevoxBuffer();
     this.speaking = false;
@@ -519,26 +728,41 @@ export class AtosRadioVoice {
       }
     }
 
-    // Optional VOICEVOX path (only when user explicitly turned it on)
-    if (this.voicevoxEnabled) {
-      void this.trySpeakWithVoicevox(spokenText, entry.item.speakerRole, token).then((ok) => {
-        if (token !== this.activeToken || settled) return;
-        if (ok) {
-          handleComplete(true);
-        } else if (synth) {
-          this.speakViaWebSpeech(spokenText, entry.item.speakerRole, synth, handleComplete);
-        } else {
-          handleComplete(false);
-        }
-      });
-      return;
-    }
+    const beginSynthesis = (): void => {
+      if (token !== this.activeToken || settled) return;
 
-    if (!synth) {
-      handleComplete(false);
-      return;
+      // Optional VOICEVOX / AivisSpeech path (only when user explicitly turned it on)
+      if (this.voicevoxEnabled) {
+        void this.trySpeakWithVoicevox(spokenText, entry.item.speakerRole, token).then((ok) => {
+          if (token !== this.activeToken || settled) return;
+          if (ok) {
+            handleComplete(true);
+          } else if (synth) {
+            this.speakViaWebSpeech(spokenText, entry.item.speakerRole, synth, handleComplete);
+          } else {
+            handleComplete(false);
+          }
+        });
+        return;
+      }
+
+      if (!synth) {
+        handleComplete(false);
+        return;
+      }
+      this.speakViaWebSpeech(spokenText, entry.item.speakerRole, synth, handleComplete);
+    };
+
+    // Wait 65ms after PTT/squelch cue so the opening syllable is never clipped
+    if (entry.onBeforeSpeak) {
+      this.clearLeadInTimer();
+      this.leadInTimer = setTimeout(() => {
+        this.leadInTimer = null;
+        beginSynthesis();
+      }, PTT_LEAD_IN_MS);
+    } else {
+      beginSynthesis();
     }
-    this.speakViaWebSpeech(spokenText, entry.item.speakerRole, synth, handleComplete);
   }
 
   private speakViaWebSpeech(
@@ -561,11 +785,25 @@ export class AtosRadioVoice {
 
     const prosody = ROLE_PROSODY[role] ?? ROLE_PROSODY.DISPATCH;
     const voice = this.resolveVoiceForRole(role);
+    const roleTier = voice
+      ? classifyVoiceQualityTier({
+          voiceURI: voice.voiceURI,
+          name: voice.name,
+          lang: voice.lang,
+          default: voice.default,
+          localService: voice.localService,
+        })
+      : 'STANDARD';
+
     utterance.lang = 'ja-JP';
     if (voice) {
       utterance.voice = voice;
     }
-    utterance.pitch = prosody.pitch;
+
+    // Keep pitch strictly at native 1.0 on NEURAL/HIGH voices or multi-cast voices
+    // so Web Speech never introduces robotic formant distortion.
+    const keepNativePitch = roleTier !== 'STANDARD' || this.isDistinctMultiCast();
+    utterance.pitch = keepNativePitch ? 1.0 : prosody.standardFallbackPitch;
     utterance.rate = clamp(
       this.rate * prosody.rateFactor,
       UTTERANCE_MIN_RATE,
@@ -613,6 +851,7 @@ export class AtosRadioVoice {
     if (!enabled) {
       this.cancelAll();
     }
+    this.persistPrefs();
   }
 
   setVolume(volume: number): void {
@@ -624,10 +863,12 @@ export class AtosRadioVoice {
 
   setRate(rate: number): void {
     this.rate = clamp(rate, MIN_RATE, MAX_RATE, this.rate);
+    this.persistPrefs();
   }
 
   cancelAll(): void {
     this.clearPauseTimer();
+    this.clearLeadInTimer();
     this.activeToken += 1;
     this.stopVoicevoxBuffer();
     this.queue = [];
@@ -655,7 +896,9 @@ export class AtosRadioVoice {
       multiVoiceCasting: this.multiVoiceCasting,
       voicevoxEnabled: this.voicevoxEnabled,
       voicevoxBaseUrl: this.voicevoxBaseUrl,
+      voicevoxRadioFilter: this.voicevoxRadioFilter,
       selectedVoiceName: this.selectedVoice?.name ?? null,
+      selectedVoiceTier: this.selectedVoiceTier,
     };
   }
 
@@ -776,20 +1019,20 @@ export class AtosRadioVoice {
     }
   }
 
-  /** Previews a realistic 2-way Dispatcher <-> Driver exchange */
+  /** Previews a realistic, natural 2-way Dispatcher <-> Driver exchange */
   speakCallResponseTest(onCue?: (cue: AudioEvent) => void): void {
     this.cancelAll();
     this.enqueueDialogue([
       {
         speakerRole: 'DISPATCH',
-        text: '104G、新宿15番線、発車よろしい。',
+        text: '104G、新宿15番線、発車よろしいです。',
         pauseAfterMs: 320,
         onBeforeSpeak: () => onCue?.('RADIO_SQUELCH_IN'),
         onAfterSpeak: () => onCue?.('RADIO_ROGER_BEEP'),
       },
       {
         speakerRole: 'DRIVER',
-        text: '104G了解、出発進行。ドア閉めます。',
+        text: '104G了解、出発進行。ドアを閉めます。',
         onBeforeSpeak: () => onCue?.('RADIO_SQUELCH_IN'),
         onAfterSpeak: () => onCue?.('RADIO_SQUELCH_OUT'),
       },

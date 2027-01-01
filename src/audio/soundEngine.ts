@@ -540,15 +540,15 @@ export class AtosSoundEngine {
 
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 350;
+      hp.frequency.value = 420;
 
       const lp = ctx.createBiquadFilter();
       lp.type = 'lowpass';
-      lp.frequency.value = 2800;
+      lp.frequency.value = 2500;
 
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-      gain.gain.linearRampToValueAtTime(0.014, ctx.currentTime + 0.04);
+      gain.gain.linearRampToValueAtTime(0.008, ctx.currentTime + 0.04);
 
       src.connect(hp);
       hp.connect(lp);

@@ -113,6 +113,15 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
   const [multiVoice, setMultiVoice] = useState(true);
   const [voicevoxEnabled, setVoicevoxEnabled] = useState(false);
   const [voicevoxUrl, setVoicevoxUrl] = useState('http://127.0.0.1:50021');
+  const [voicevoxRadioFilter, setVoicevoxRadioFilter] = useState(true);
+  const [roleOverrides, setRoleOverrides] = useState<
+    Partial<Record<SpeechQueueItem['speakerRole'], string>>
+  >({});
+  const [voicevoxTestState, setVoicevoxTestState] = useState<{
+    testing: boolean;
+    ok?: boolean;
+    message?: string;
+  }>({ testing: false });
   const [voiceSettingsOpen, setVoiceSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [speakingState, setSpeakingState] = useState<{
@@ -128,12 +137,21 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
   const [randFreq, setRandFreq] = useState<RandomIncidentFrequency>('MEDIUM');
   const [randImpact, setRandImpact] = useState<RandomIncidentImpact>('MINOR');
 
-  // Initialize audio engines once
+  // Initialize audio engines once & hydrate persisted voice settings
   useEffect(() => {
     const sound = new AtosSoundEngine();
     const voice = new AtosRadioVoice();
     soundRef.current = sound;
     voiceRef.current = voice;
+
+    const vSet = voice.getSettings();
+    setVoiceEnabled(vSet.enabled);
+    setVoiceRate(vSet.rate);
+    setMultiVoice(vSet.multiVoiceCasting);
+    setVoicevoxEnabled(vSet.voicevoxEnabled);
+    setVoicevoxUrl(vSet.voicevoxBaseUrl);
+    setVoicevoxRadioFilter(vSet.voicevoxRadioFilter);
+    setRoleOverrides(voice.getRoleVoiceOverrides());
 
     voice.setStateListener((st) => {
       setSpeakingState({
@@ -316,11 +334,56 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
     voiceRef.current?.setMultiVoiceCasting(enabled);
   }, []);
 
-  const handleVoicevoxChange = useCallback((enabled: boolean, url: string) => {
-    setVoicevoxEnabled(enabled);
-    setVoicevoxUrl(url);
-    voiceRef.current?.setVoicevoxConfig({ enabled, baseUrl: url });
-  }, []);
+  const handleVoicevoxChange = useCallback(
+    (enabled: boolean, url: string, radioFilter = voicevoxRadioFilter) => {
+      setVoicevoxEnabled(enabled);
+      setVoicevoxUrl(url);
+      setVoicevoxRadioFilter(radioFilter);
+      setVoicevoxTestState({ testing: false });
+      voiceRef.current?.setVoicevoxConfig({ enabled, baseUrl: url, radioFilter });
+    },
+    [voicevoxRadioFilter],
+  );
+
+  const handleRoleVoiceOverride = useCallback(
+    (role: SpeechQueueItem['speakerRole'], voiceURI: string) => {
+      const next = voiceURI || null;
+      voiceRef.current?.setRoleVoiceOverride(role, next);
+      setRoleOverrides((prev) => {
+        const copy = { ...prev };
+        if (!next) delete copy[role];
+        else copy[role] = next;
+        return copy;
+      });
+    },
+    [],
+  );
+
+  const handleTestVoicevoxConnection = useCallback(async () => {
+    const voice = voiceRef.current;
+    if (!voice) return;
+    setVoicevoxTestState({ testing: true });
+    voice.setVoicevoxConfig({
+      enabled: voicevoxEnabled,
+      baseUrl: voicevoxUrl,
+      radioFilter: voicevoxRadioFilter,
+    });
+    const res = await voice.testVoicevoxConnection();
+    if (res.ok) {
+      const sample = res.sampleNames.length > 0 ? `（例: ${res.sampleNames.join('・')}）` : '';
+      setVoicevoxTestState({
+        testing: false,
+        ok: true,
+        message: `接続成功：${res.speakerCount} 話者検出${sample}`,
+      });
+    } else {
+      setVoicevoxTestState({
+        testing: false,
+        ok: false,
+        message: `未起動 / 接続失敗：${res.error ?? 'サーバーが見つかりません'}`,
+      });
+    }
+  }, [voicevoxEnabled, voicevoxUrl, voicevoxRadioFilter]);
 
   const handleTestDialogue = useCallback(() => {
     soundRef.current?.unlock();
@@ -908,7 +971,7 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
             </div>
             <div className="atos-lite-modal-body">
               <label className="atos-lite-setting-row">
-                <span>無線音声読み上げ（駅名漢字・列番コールサイン辞書対応）</span>
+                <span>無線音声読み上げ（漢字アクセント保持・列番最適化）</span>
                 <input
                   type="checkbox"
                   checked={voiceEnabled}
@@ -917,7 +980,7 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
               </label>
 
               <label className="atos-lite-setting-row">
-                <span>マルチボイス自動配役（指令・運転士・駅長・ATOSの声分け）</span>
+                <span>マルチボイス自動配役（同品質帯の声のみを厳選）</span>
                 <input
                   type="checkbox"
                   checked={multiVoice}
@@ -938,17 +1001,70 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
               </label>
 
               <div className="atos-lite-voice-info">
-                検出された日本語音声：{availableVoices.length} 件
-                {availableVoices.length > 0 && (
-                  <div className="atos-lite-voice-top">
-                    自動選定トップ：{availableVoices[0].name}
-                  </div>
-                )}
+                <div>検出された日本語音声：{availableVoices.length} 件</div>
+                {availableVoices.length > 0 && (() => {
+                  const top = availableVoices[0];
+                  const tierLabel =
+                    top.tier === 'NEURAL'
+                      ? '高品質ニューラル'
+                      : top.tier === 'HIGH'
+                        ? '高品質'
+                        : 'OS標準';
+                  const tierCls =
+                    top.tier === 'NEURAL'
+                      ? 'is-neural'
+                      : top.tier === 'HIGH'
+                        ? 'is-high'
+                        : 'is-standard';
+                  const allStandard = availableVoices.every((v) => v.tier === 'STANDARD');
+                  return (
+                    <>
+                      <div className="atos-lite-voice-top">
+                        <span>自動選定トップ：{top.name}</span>
+                        <span className={`atos-lite-voice-tier ${tierCls}`}>{tierLabel}</span>
+                      </div>
+                      {allStandard && (
+                        <div className="atos-lite-voice-tip">
+                          ※ 現在の音声はOS標準のため抑揚が硬くなりやすいです。Microsoft Edge（Nanami/Keita Natural）、Google Chrome（Google 日本語）、または下のローカル連携（VOICEVOX / AivisSpeech）を使うと劇的に自然になります。
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
+
+              {availableVoices.length >= 2 && (
+                <div className="atos-lite-voice-roles" aria-label="役職別の声割り当て">
+                  {(
+                    [
+                      ['DISPATCH', '指令'],
+                      ['DRIVER', '運転士'],
+                      ['CONDUCTOR', '車掌'],
+                      ['STATION', '駅長'],
+                      ['ATOS', 'ATOS'],
+                    ] as Array<[SpeechQueueItem['speakerRole'], string]>
+                  ).map(([roleKey, roleLabel]) => (
+                    <label key={roleKey} className="atos-lite-voice-role-item">
+                      <span>{roleLabel}</span>
+                      <select
+                        value={roleOverrides[roleKey] ?? ''}
+                        onChange={(e) => handleRoleVoiceOverride(roleKey, e.target.value)}
+                      >
+                        <option value="">自動（高品質優先）</option>
+                        {availableVoices.map((v) => (
+                          <option key={v.voiceURI} value={v.voiceURI}>
+                            {v.name} ({v.tier === 'NEURAL' ? '高品質N' : v.tier === 'HIGH' ? '高品質' : '標準'})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ))}
+                </div>
+              )}
 
               <div className="atos-lite-voicevox-box">
                 <label className="atos-lite-setting-row">
-                  <span>ローカル VOICEVOX 連携（上級者向け・初期OFF）</span>
+                  <span>ローカル高自然音声連携（VOICEVOX / AivisSpeech・初期OFF）</span>
                   <input
                     type="checkbox"
                     checked={voicevoxEnabled}
@@ -956,13 +1072,58 @@ export const LiteApp: React.FC<LiteAppProps> = ({ onSwitchToPro }) => {
                   />
                 </label>
                 {voicevoxEnabled && (
-                  <input
-                    type="text"
-                    className="atos-lite-text-input"
-                    value={voicevoxUrl}
-                    onChange={(e) => handleVoicevoxChange(true, e.target.value)}
-                    placeholder="http://127.0.0.1:50021"
-                  />
+                  <>
+                    <div className="atos-lite-voice-presets">
+                      <button
+                        type="button"
+                        className={`atos-lite-voice-preset-btn${voicevoxUrl.includes(':50021') ? ' is-active' : ''}`}
+                        onClick={() => handleVoicevoxChange(true, 'http://127.0.0.1:50021')}
+                      >
+                        VOICEVOX :50021
+                      </button>
+                      <button
+                        type="button"
+                        className={`atos-lite-voice-preset-btn${voicevoxUrl.includes(':10101') ? ' is-active' : ''}`}
+                        onClick={() => handleVoicevoxChange(true, 'http://127.0.0.1:10101')}
+                      >
+                        AivisSpeech :10101
+                      </button>
+                      <button
+                        type="button"
+                        className="atos-lite-voice-preset-btn"
+                        disabled={voicevoxTestState.testing}
+                        onClick={() => {
+                          void handleTestVoicevoxConnection();
+                        }}
+                      >
+                        {voicevoxTestState.testing ? '確認中…' : '接続テスト'}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      className="atos-lite-text-input"
+                      value={voicevoxUrl}
+                      onChange={(e) => handleVoicevoxChange(true, e.target.value)}
+                      placeholder="http://127.0.0.1:50021"
+                    />
+                    <label className="atos-lite-setting-row" style={{ fontSize: 11, fontWeight: 600 }}>
+                      <span>無線帯域フィルター（VHF無線っぽさを付加）</span>
+                      <input
+                        type="checkbox"
+                        checked={voicevoxRadioFilter}
+                        onChange={(e) =>
+                          handleVoicevoxChange(true, voicevoxUrl, e.target.checked)
+                        }
+                      />
+                    </label>
+                    {voicevoxTestState.message && (
+                      <div
+                        className={`atos-lite-voice-status ${voicevoxTestState.ok ? 'is-ok' : 'is-err'}`}
+                      >
+                        {voicevoxTestState.message}
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
 

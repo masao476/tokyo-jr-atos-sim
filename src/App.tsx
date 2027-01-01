@@ -777,8 +777,14 @@ export function App({ onSwitchToLite }: AppProps = {}): React.ReactElement {
   );
 
   const handleTestVoice = useCallback(() => {
-    handleSpeakText('ATOS総合指令です。列車無線音声チェック、感度良好です。', 'ATOS');
-  }, [handleSpeakText]);
+    const sound = soundRef.current;
+    const voice = voiceRef.current;
+    if (!voice || !sound) return;
+    sound.unlock();
+    voice.speakCallResponseTest((cue) => {
+      soundRef.current?.play(cue);
+    });
+  }, []);
 
   const handleSpeakLog = useCallback(
     (entry: RadioLogEntry) => {

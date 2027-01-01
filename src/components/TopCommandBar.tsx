@@ -29,6 +29,7 @@ export interface VoiceSettingsView {
   volume: number;
   rate: number;
   supported: boolean;
+  selectedVoiceName?: string | null;
 }
 
 export interface TopCommandBarProps {
@@ -535,6 +536,11 @@ export const TopCommandBar: React.FC<TopCommandBarProps> = ({
                           onChange={(e) => onSetVoiceRate?.(Number(e.target.value))}
                           aria-label="読み上げ速度"
                         />
+                        {voiceSettings.selectedVoiceName && (
+                          <div style={{ fontSize: 10, color: '#94a3b8', marginBottom: 4, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            音声: {voiceSettings.selectedVoiceName}
+                          </div>
+                        )}
                         <button
                           type="button"
                           className="atos-btn atos-btn--xs atos-btn--active"

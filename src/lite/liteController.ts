@@ -476,6 +476,10 @@ export class LiteController {
     return { id: null, label: `${LINES[train.lineId].shortName}ホーム` };
   }
 
+  private shortPlatformName(label: string): string {
+    return label.replace(/\s*[（(].*$/, '').trim() || label;
+  }
+
   tick(realDeltaSec: number): void {
     if (this.status !== 'RUNNING') return;
     const beforeSim = this.engine.getSnapshot().simTimeSec;
@@ -796,6 +800,7 @@ export class LiteController {
 
     const safety = this.getSafetyBlocker(train);
     const platLabel = this.resolveFocusPlatform(train, action.platformId).label;
+    const shortPlat = this.shortPlatformName(platLabel);
 
     if (action.kind === 'WAIT_SAFETY') {
       const msg = `${train.trainNumber}、ただいま${safety.reason ?? '現場安全確認中'}のため発車を保留しています。あと約${safety.remainingSec ?? 30}秒お待ちください。`;
@@ -838,8 +843,8 @@ export class LiteController {
           callsign: train.trainNumber,
           text:
             action.kind === 'CHANGE_PLATFORM_AND_APPROACH'
-              ? `${train.trainNumber}、${stName}${platLabel}へ転線し進入よろしい。`
-              : `${train.trainNumber}、${stName}${platLabel}、場内進行。進入よろしい。`,
+              ? `${train.trainNumber}、${stName}${shortPlat}へ変更して進入よろしいです。`
+              : `${train.trainNumber}、${stName}${shortPlat}、場内進行。進入よろしいです。`,
           priority: 'HIGH',
           pauseAfterMs: 280,
           tone: 'NORMAL',
@@ -850,7 +855,7 @@ export class LiteController {
           speakerRole: 'DRIVER',
           speakerLabel: ROLE_LABEL.DRIVER,
           callsign: train.trainNumber,
-          text: `${train.trainNumber}了解、${stName}${platLabel}へ進入します。`,
+          text: `${train.trainNumber}了解、${stName}${shortPlat}へ進入します。`,
           priority: 'HIGH',
           tone: 'POSITIVE',
           audioBefore: 'RADIO_SQUELCH_IN',
@@ -871,7 +876,7 @@ export class LiteController {
           speakerRole: 'DISPATCH',
           speakerLabel: ROLE_LABEL.DISPATCH,
           callsign: train.trainNumber,
-          text: `${train.trainNumber}、乗降完了しだい${stName}${platLabel}発車よろしい。`,
+          text: `${train.trainNumber}、乗降が完了しだい、${stName}${shortPlat}から発車よろしいです。`,
           priority: 'HIGH',
           pauseAfterMs: 260,
           tone: 'NORMAL',
@@ -920,13 +925,12 @@ export class LiteController {
       this.streak += 1;
       this.score += (isOnTime ? 150 : 100) + Math.min(100, this.streak * 15);
       this.safetyMeter = Math.min(100, this.safetyMeter + 2);
-      this.pendingAudioCues.push('DEPARTURE_MELODY');
       this.queueDialogue([
         {
           speakerRole: 'DISPATCH',
           speakerLabel: ROLE_LABEL.DISPATCH,
           callsign: train.trainNumber,
-          text: `${train.trainNumber}、${stName}${platLabel}、発車よろしい。`,
+          text: `${train.trainNumber}、${stName}${shortPlat}、発車よろしいです。`,
           priority: 'HIGH',
           pauseAfterMs: 320,
           tone: 'NORMAL',
@@ -937,7 +941,7 @@ export class LiteController {
           speakerRole: 'DRIVER',
           speakerLabel: ROLE_LABEL.DRIVER,
           callsign: train.trainNumber,
-          text: `${train.trainNumber}了解、出発進行！ドア閉めます。`,
+          text: `${train.trainNumber}了解、出発進行。ドアを閉めます。`,
           priority: 'HIGH',
           tone: 'POSITIVE',
           audioBefore: 'DEPARTURE_MELODY',
@@ -959,7 +963,7 @@ export class LiteController {
           speakerRole: 'DISPATCH',
           speakerLabel: ROLE_LABEL.DISPATCH,
           callsign: train.trainNumber,
-          text: `${train.trainNumber}、間隔調整のため${stName}${platLabel}で少々待機してください。`,
+          text: `${train.trainNumber}、間隔調整のため${stName}${shortPlat}で少々待機してください。`,
           priority: 'NORMAL',
           pauseAfterMs: 260,
           tone: 'NORMAL',
